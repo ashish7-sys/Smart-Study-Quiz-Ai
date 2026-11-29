@@ -18,6 +18,36 @@ const ENV_API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, '') || '';
 
 let backendOfflineUntilMs = 0;
+let warmUpTriggered = false;
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    if (/signal is aborted|aborted|timed?\s*out|aborterror/i.test(err.message)) return true;
+  }
+  const str = String(err);
+  return /signal is aborted|aborterror|timed?\s*out/i.test(str);
+}
+
+/** Silently wakes up Render free-tier server as soon as the app opens so AI Chat & Scan reply fast */
+export function warmUpAiServerInBackground(): void {
+  if (warmUpTriggered || typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const base = getActiveApiBaseUrl();
+  if (!base) return;
+  warmUpTriggered = true;
+  void fetch(`${base}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {
+    // Silent warm-up only; ignore offline/network errors
+  });
+}
+
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => warmUpAiServerInBackground(), 800);
+}
 
 export function getActiveApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
@@ -70,7 +100,7 @@ export async function testApiServerConnection(
   const target = base ? `${base}/api/health` : '/api/health';
   const started = Date.now();
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 12_000);
+  const timer = window.setTimeout(() => controller.abort(new Error('Health check timed out')), 25_000);
   try {
     const res = await fetch(target, {
       method: 'GET',
@@ -98,13 +128,12 @@ export async function testApiServerConnection(
     backendOfflineUntilMs = 0;
     return { ok: true, url: base, latencyMs: Date.now() - started };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
     return {
       ok: false,
       url: base,
       latencyMs: Date.now() - started,
-      error: msg.includes('AbortError')
-        ? 'Connection timed out (free servers can take ~20s to wake up — tap Test again).'
+      error: isAbortOrTimeoutError(err)
+        ? 'Connection timed out (free servers can take ~30-50s to wake up — tap Test again).'
         : 'Could not connect to that URL. Verify it starts with https:// and is publicly deployed.',
     };
   } finally {
@@ -141,7 +170,10 @@ async function fetchJsonWithTimeout<T>(
     url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = window.setTimeout(
+    () => controller.abort(new Error('Request timed out')),
+    timeoutMs
+  );
 
   try {
     const res = await fetch(resolvedUrl, {
@@ -167,6 +199,11 @@ async function fetchJsonWithTimeout<T>(
       throw new Error(message);
     }
     return data as T;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) {
+      throw new Error('Request timed out while waiting for StudyQuiz AI server.');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
   }
@@ -184,14 +221,16 @@ async function requestAiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      return await fetchJsonWithTimeout<T>(url, init, attempt === 1 ? 40_000 : 50_000);
+      // Generous timeout so Render free-tier cold starts (35-55s) succeed smoothly without aborting
+      return await fetchJsonWithTimeout<T>(url, init, attempt === 1 ? 65_000 : 75_000);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : '';
       const isTransient =
+        isAbortOrTimeoutError(err) ||
         msg.includes('Failed to fetch') ||
         msg.includes('NetworkError') ||
-        msg.includes('AbortError') ||
+        msg.includes('Load failed') ||
         msg.includes('Non-JSON response') ||
         msg.includes('502') ||
         msg.includes('503') ||
@@ -199,13 +238,13 @@ async function requestAiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
       // Retry once cleanly to handle Render free-tier cold start or brief mobile network handoff
       if (isTransient && attempt < maxAttempts) {
-        await new Promise((resolve) => window.setTimeout(resolve, 2500));
+        await new Promise((resolve) => window.setTimeout(resolve, 2000));
         continue;
       }
 
       if (isTransient) {
         throw new Error(
-          'StudyQuiz AI cloud server is waking up or temporarily unreachable. Please check your Mobile Data / Wi-Fi and try again in a few seconds.'
+          'StudyQuiz AI cloud server is waking up (free servers take ~30–50s on first message). Please send your message once more — it will reply fast now!'
         );
       }
       throw err;
@@ -236,120 +275,55 @@ async function withLocalFallback<T>(
 }
 
 export const api = {
-  listQuizzes(): Promise<{
+  async listQuizzes(): Promise<{
     quizzes: QuizFile[];
     stats: StudyProfileStats;
     settings: AppSettings;
   }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{
-          quizzes: QuizFile[];
-          stats: StudyProfileStats;
-          settings: AppSettings;
-        }>('/api/quizzes'),
-      () => localOfflineStore.listQuizzes(),
-      (data) => syncServerSnapshotToLocal(data)
-    );
+    // Strictly isolated per signed-in Firebase UID (or RAM-only blank guest session).
+    // NEVER pull another user's data from the shared Render server JSON file!
+    return localOfflineStore.listQuizzes();
   },
 
-  saveUserName(userName: string, studentClass?: string): Promise<{ stats: StudyProfileStats }> {
+  async saveUserName(userName: string, studentClass?: string): Promise<{ stats: StudyProfileStats }> {
     const payload = { userName, ...(studentClass !== undefined ? { studentClass } : {}) };
-    const localRes = localOfflineStore.saveUserProfile(payload);
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ stats: StudyProfileStats }>('/api/profile', {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        }),
-      () => localRes,
-      (data) => syncServerSnapshotToLocal({ stats: data.stats })
-    );
+    return localOfflineStore.saveUserProfile(payload);
   },
 
-  saveUserProfile(payload: {
+  async saveUserProfile(payload: {
     userName?: string;
     studentClass?: string;
   }): Promise<{ stats: StudyProfileStats }> {
-    // Always persist locally FIRST so profile save works offline & never fails with "Failed to fetch"
-    const localRes = localOfflineStore.saveUserProfile(payload);
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ stats: StudyProfileStats }>('/api/profile', {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        }),
-      () => localRes,
-      (data) => syncServerSnapshotToLocal({ stats: data.stats })
-    );
+    return localOfflineStore.saveUserProfile(payload);
   },
 
-  resetUserName(): Promise<{ stats: StudyProfileStats }> {
-    const localRes = localOfflineStore.resetUserName();
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ stats: StudyProfileStats }>('/api/profile', {
-          method: 'DELETE',
-        }),
-      () => localRes
-    );
+  async resetUserName(): Promise<{ stats: StudyProfileStats }> {
+    return localOfflineStore.resetUserName();
   },
 
-  updateSettings(patch: Partial<AppSettings>): Promise<{ settings: AppSettings }> {
-    const localRes = localOfflineStore.updateSettings(patch);
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ settings: AppSettings }>('/api/settings', {
-          method: 'PATCH',
-          body: JSON.stringify(patch),
-        }),
-      () => localRes,
-      (data) => syncServerSnapshotToLocal({ settings: data.settings })
-    );
+  async updateSettings(patch: Partial<AppSettings>): Promise<{ settings: AppSettings }> {
+    return localOfflineStore.updateSettings(patch);
   },
 
-  downloadBackup(): Promise<Record<string, unknown>> {
-    return withLocalFallback(
-      () => fetchJsonWithTimeout<Record<string, unknown>>('/api/backup'),
-      () => localOfflineStore.downloadBackup()
-    );
+  async downloadBackup(): Promise<Record<string, unknown>> {
+    return localOfflineStore.downloadBackup();
   },
 
-  restoreBackup(payload: unknown): Promise<{
+  async restoreBackup(payload: unknown): Promise<{
     quizzes: QuizFile[];
     stats: StudyProfileStats;
     settings: AppSettings;
   }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{
-          quizzes: QuizFile[];
-          stats: StudyProfileStats;
-          settings: AppSettings;
-        }>('/api/backup/restore', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
-      () => localOfflineStore.restoreBackup(payload),
-      (data) => syncServerSnapshotToLocal(data)
-    );
+    return localOfflineStore.restoreBackup(payload);
   },
 
-  createQuiz(payload: {
+  async createQuiz(payload: {
     title: string;
     subject: string;
     isShared?: boolean;
     sourceSummary?: string;
   }): Promise<{ quiz: QuizFile; stats: StudyProfileStats }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ quiz: QuizFile; stats: StudyProfileStats }>('/api/quizzes', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
-      () => localOfflineStore.createQuiz(payload),
-      (data) => syncServerSnapshotToLocal({ quizzes: [data.quiz], stats: data.stats })
-    );
+    return localOfflineStore.createQuiz(payload);
   },
 
   createWeakPracticeQuiz(
@@ -361,7 +335,7 @@ export const api = {
     });
   },
 
-  submitWeakPracticeAttempt(payload: {
+  async submitWeakPracticeAttempt(payload: {
     questionIds: string[];
     durationSeconds: number;
     answers: Array<{ questionId: string; selectedIndex: number }>;
@@ -371,62 +345,22 @@ export const api = {
     masteredCount: number;
     stats: StudyProfileStats;
   }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{
-          quizzes: QuizFile[];
-          attempt: QuizAttemptSummary;
-          masteredCount: number;
-          stats: StudyProfileStats;
-        }>('/api/weak-bank/practice-submit', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
-      () => localOfflineStore.submitWeakPracticeAttempt(payload),
-      (data) => syncServerSnapshotToLocal({ quizzes: data.quizzes, stats: data.stats })
-    );
+    return localOfflineStore.submitWeakPracticeAttempt(payload);
   },
 
-  cloneQuiz(quizId: string): Promise<{ quiz: QuizFile; stats: StudyProfileStats }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ quiz: QuizFile; stats: StudyProfileStats }>(
-          `/api/quizzes/${encodeURIComponent(quizId)}/clone`,
-          { method: 'POST' }
-        ),
-      () => localOfflineStore.cloneQuiz(quizId),
-      (data) => syncServerSnapshotToLocal({ quizzes: [data.quiz], stats: data.stats })
-    );
+  async cloneQuiz(quizId: string): Promise<{ quiz: QuizFile; stats: StudyProfileStats }> {
+    return localOfflineStore.cloneQuiz(quizId);
   },
 
-  updateQuiz(
+  async updateQuiz(
     id: string,
     patch: Partial<Pick<QuizFile, 'title' | 'subject' | 'pinned' | 'isShared'>>
   ): Promise<{ quiz: QuizFile; stats: StudyProfileStats }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ quiz: QuizFile; stats: StudyProfileStats }>(
-          `/api/quizzes/${encodeURIComponent(id)}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify(patch),
-          }
-        ),
-      () => localOfflineStore.updateQuiz(id, patch),
-      (data) => syncServerSnapshotToLocal({ quizzes: [data.quiz], stats: data.stats })
-    );
+    return localOfflineStore.updateQuiz(id, patch);
   },
 
-  deleteQuiz(id: string): Promise<{ deleted: boolean; stats: StudyProfileStats }> {
-    const localRes = localOfflineStore.deleteQuiz(id);
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ deleted: boolean; stats: StudyProfileStats }>(
-          `/api/quizzes/${encodeURIComponent(id)}`,
-          { method: 'DELETE' }
-        ),
-      () => localRes
-    );
+  async deleteQuiz(id: string): Promise<{ deleted: boolean; stats: StudyProfileStats }> {
+    return localOfflineStore.deleteQuiz(id);
   },
 
   async extractQuestions(
@@ -455,6 +389,7 @@ export const api = {
     poolUsed?: string;
     stats: StudyProfileStats;
   }> {
+    const currentProfile = localOfflineStore.listQuizzes().stats;
     const res = await requestAiJson<{
       quiz: QuizFile;
       addedQuestions: QuizQuestion[];
@@ -465,15 +400,21 @@ export const api = {
       stats: StudyProfileStats;
     }>(`/api/quizzes/${encodeURIComponent(quizId)}/extract`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        studentClass: currentProfile.studentClass ?? undefined,
+      }),
     });
     if (res?.quiz) {
-      syncServerSnapshotToLocal({ quizzes: [res.quiz], stats: res.stats });
+      syncServerSnapshotToLocal({ quizzes: [res.quiz] });
     }
-    return res;
+    return {
+      ...res,
+      stats: localOfflineStore.listQuizzes().stats,
+    };
   },
 
-  recordAttempt(
+  async recordAttempt(
     quizId: string,
     payload: {
       mode: 'practice' | 'exam';
@@ -485,22 +426,10 @@ export const api = {
     attempt: QuizAttemptSummary;
     stats: StudyProfileStats;
   }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{
-          quiz: QuizFile;
-          attempt: QuizAttemptSummary;
-          stats: StudyProfileStats;
-        }>(`/api/quizzes/${encodeURIComponent(quizId)}/attempt`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
-      () => localOfflineStore.recordAttempt(quizId, payload),
-      (data) => syncServerSnapshotToLocal({ quizzes: [data.quiz], stats: data.stats })
-    );
+    return localOfflineStore.recordAttempt(quizId, payload);
   },
 
-  updateQuestion(
+  async updateQuestion(
     questionId: string,
     patch: {
       bookmarked?: boolean;
@@ -508,28 +437,11 @@ export const api = {
       answeredCorrect?: boolean;
     }
   ): Promise<{ quizId: string; question: QuizQuestion; stats: StudyProfileStats }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ quizId: string; question: QuizQuestion; stats: StudyProfileStats }>(
-          `/api/questions/${encodeURIComponent(questionId)}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify(patch),
-          }
-        ),
-      () => localOfflineStore.updateQuestion(questionId, patch)
-    );
+    return localOfflineStore.updateQuestion(questionId, patch);
   },
 
-  deleteQuestion(questionId: string): Promise<{ deleted: boolean; stats: StudyProfileStats }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{ deleted: boolean; stats: StudyProfileStats }>(
-          `/api/questions/${encodeURIComponent(questionId)}`,
-          { method: 'DELETE' }
-        ),
-      () => localOfflineStore.deleteQuestion(questionId)
-    );
+  async deleteQuestion(questionId: string): Promise<{ deleted: boolean; stats: StudyProfileStats }> {
+    return localOfflineStore.deleteQuestion(questionId);
   },
 
   explainQuestionFull(payload: {
@@ -597,6 +509,7 @@ export const api = {
     modelLabel: string;
     poolUsed: string;
   }> {
+    const currentProfile = localOfflineStore.listQuizzes().stats;
     const res = await requestAiJson<{
       mode: 'chat' | 'quiz';
       reply: string;
@@ -607,12 +520,19 @@ export const api = {
       poolUsed: string;
     }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        userName: currentProfile.userName ?? undefined,
+        studentClass: currentProfile.studentClass ?? undefined,
+      }),
     });
     if (res?.createdQuiz) {
-      syncServerSnapshotToLocal({ quizzes: [res.createdQuiz], stats: res.stats });
+      syncServerSnapshotToLocal({ quizzes: [res.createdQuiz] });
     }
-    return res;
+    return {
+      ...res,
+      stats: localOfflineStore.listQuizzes().stats,
+    };
   },
 
   getAiModels(): Promise<{

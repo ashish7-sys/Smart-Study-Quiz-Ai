@@ -270,22 +270,24 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
 // ---------------------------------------------------------------------------
 
 const MODEL_COOLDOWN_MS = 60_000;
+const MODEL_404_COOLDOWN_MS = 30 * 60_000;
+const CHAT_TIMEOUT_MS = 22_000;
 const GENERATE_TIMEOUT_MS = 35_000;
 const BATCH_GENERATE_TIMEOUT_MS = 55_000;
 const LIVE_SESSION_TIMEOUT_MS = 15_000;
 const MAX_QUIZ_QUESTIONS_PER_REQUEST = 200;
 const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 
-// Strongest free-tier Gemini models prioritized for conversational AI Chat
+// Fast, rock-solid GA Gemini Flash models prioritized first for snappy AI Chat replies
 const CHAT_PREFERRED_MODEL_IDS = [
+  'gemini-2.5-flash',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-3-flash-preview',
-  'gemini-2.5-flash',
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash-lite',
 ];
 
 interface CooldownRecord {
@@ -307,8 +309,9 @@ function getCooldownRemainingSec(modelId: string): number {
 }
 
 function markModelCooldown(modelId: string, reason: string): void {
+  const isNotFound = /\b404\b|not found|is not supported/i.test(reason);
   modelCooldowns.set(modelId, {
-    untilMs: Date.now() + MODEL_COOLDOWN_MS,
+    untilMs: Date.now() + (isNotFound ? MODEL_404_COOLDOWN_MS : MODEL_COOLDOWN_MS),
     lastError: reason.slice(0, 180),
   });
 }
@@ -2147,7 +2150,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
             contents: multiTurnContents,
             config,
           }),
-          GENERATE_TIMEOUT_MS,
+          CHAT_TIMEOUT_MS,
           spec.id
         );
         const text = (response.text ?? '').trim();
@@ -2176,7 +2179,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
             model: spec.id,
             contents: gemmaContents,
           }),
-          GENERATE_TIMEOUT_MS,
+          CHAT_TIMEOUT_MS,
           spec.id
         );
         const text = (response.text ?? '').trim();

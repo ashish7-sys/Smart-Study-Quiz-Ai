@@ -14,7 +14,12 @@ import type {
   WorkspaceTab,
 } from './types';
 import { api, getActiveApiBaseUrl } from './services/api';
-import { localOfflineStore, syncServerSnapshotToLocal } from './services/localOfflineStore';
+import {
+  localOfflineStore,
+  resetGuestSessionStorage,
+  setActiveStorageUser,
+  syncServerSnapshotToLocal,
+} from './services/localOfflineStore';
 import {
   isNativeAndroidOverlayAvailable,
   nativeFloatingOverlay,
@@ -76,8 +81,6 @@ import {
   type AppUpdateReleaseInfo,
 } from './services/appUpdater';
 
-const USER_NAME_STORAGE_KEY = 'studyvault_user_name';
-const USER_CLASS_STORAGE_KEY = 'studyvault_user_class';
 const PROFILE_ONBOARDED_PREFIX = 'studyquiz_profile_onboarded_';
 const TOOLTIP_DISMISSED_KEY = 'studyquiz_finder_tooltip_dismissed';
 const FINDER_PERMISSION_GRANTED_KEY = 'studyquiz_finder_permission_granted';
@@ -94,10 +97,10 @@ type PushNotificationOptions = {
   dedupKey?: string;
 };
 
-function loadSavedNotifications(): NotificationItem[] {
-  if (typeof window === 'undefined') return [];
+function loadSavedNotifications(uid: string | null): NotificationItem[] {
+  if (typeof window === 'undefined' || !uid) return [];
   try {
-    const raw = window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(`${NOTIFICATIONS_STORAGE_KEY}_${uid}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -185,24 +188,25 @@ function StudyQuizMainApp() {
   // One-time onboarding name modal
   const [showNameModal, setShowNameModal] = useState(false);
 
-  // Real Notifications popover (persisted in localStorage, strictly zero fake/hardcoded items)
+  // Real Notifications popover (persisted strictly per signed-in user UID; ephemeral in Guest mode)
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(loadSavedNotifications);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const notificationsEnabledRef = useRef<boolean>(settings.notificationsEnabled);
   notificationsEnabledRef.current = settings.notificationsEnabled;
   const seenCommunityQuizIdsRef = useRef<Set<string>>(new Set());
   const communityNotifReadyRef = useRef<boolean>(false);
 
   useEffect(() => {
+    if (!firebaseUser?.uid) return;
     try {
       window.localStorage.setItem(
-        NOTIFICATIONS_STORAGE_KEY,
+        `${NOTIFICATIONS_STORAGE_KEY}_${firebaseUser.uid}`,
         JSON.stringify(notifications.slice(0, 30))
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [notifications]);
+  }, [firebaseUser?.uid, notifications]);
 
   // Admin vault modal (token kept strictly in React memory)
   const [adminModalOpen, setAdminModalOpen] = useState(false);
@@ -391,79 +395,52 @@ function StudyQuizMainApp() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
-  const fetchInitialData = useCallback(async () => {
+  const loadIsolatedWorkspaceForUser = useCallback((uid: string | null) => {
     setLoading(true);
     setLoadError(null);
-    try {
-      const data = await api.listQuizzes();
-      setQuizzes(data.quizzes);
-      setStats(data.stats);
-      if (data.settings) {
-        setSettings(data.settings);
-      }
-
-      const savedLocalName = window.localStorage.getItem(USER_NAME_STORAGE_KEY)?.trim() || '';
-      const savedLocalClass = window.localStorage.getItem(USER_CLASS_STORAGE_KEY)?.trim() || '';
-      const serverName = data.stats.userName?.trim() || '';
-      const serverClass = data.stats.studentClass?.trim() || '';
-      const params = new URLSearchParams(window.location.search);
-      const autostart = params.get('autostart') === '1';
-
-      if (serverName) {
-        window.localStorage.setItem(USER_NAME_STORAGE_KEY, serverName);
-        if (serverClass) {
-          window.localStorage.setItem(USER_CLASS_STORAGE_KEY, serverClass);
-          setShowNameModal(false);
-        } else if (savedLocalClass) {
-          setShowNameModal(false);
-          void api
-            .saveUserProfile({ studentClass: savedLocalClass })
-            .then((res) => setStats(res.stats))
-            .catch(() => {});
-        } else {
-          // Existing user has name saved, don't nag again unless they want to set class in Settings
-          setShowNameModal(false);
-        }
-      } else if (savedLocalName) {
-        setShowNameModal(false);
-        void api
-          .saveUserProfile({
-            userName: savedLocalName,
-            ...(savedLocalClass ? { studentClass: savedLocalClass } : {}),
-          })
-          .then((res) => setStats(res.stats))
-          .catch(() => {});
-      } else if (!autostart) {
-        setShowNameModal(true);
-      }
-
-      if (data.quizzes.length > 0) {
-        const firstOwn = data.quizzes.find((q) => !q.isCommunity) ?? data.quizzes[0];
-        setActiveQuizId((prev) =>
-          prev && data.quizzes.some((q) => q.id === prev) ? prev : firstOwn.id
-        );
-      }
-    } catch {
-      // Never lock out the app offline or in Android APK — load seamlessly from on-device offline storage
-      const offlineData = localOfflineStore.listQuizzes();
-      setQuizzes(offlineData.quizzes);
-      setStats(offlineData.stats);
-      setSettings(offlineData.settings);
-      setLoadError(null);
-      if (offlineData.quizzes.length > 0) {
-        const firstOwn = offlineData.quizzes.find((q) => !q.isCommunity) ?? offlineData.quizzes[0];
-        setActiveQuizId((prev) =>
-          prev && offlineData.quizzes.some((q) => q.id === prev) ? prev : firstOwn.id
-        );
-      }
-    } finally {
+    if (!uid) {
+      // Brand-new blank ephemeral Guest app (ZERO leftover data from any user or previous guest session)
+      resetGuestSessionStorage();
+      const freshGuest = localOfflineStore.listQuizzes();
+      quizzesRef.current = [];
+      setQuizzes([]);
+      setCloudMyQuizzes([]);
+      setCloudSharedQuizzes([]);
+      setStats(freshGuest.stats);
+      setSettings(freshGuest.settings);
+      setActiveQuizId(null);
+      setEphemeralWeakQuiz(null);
+      setChatMessages([]);
+      setNotifications([]);
+      setShowNameModal(false);
       setLoading(false);
+      return;
     }
+
+    // Signed-in Firebase user: load ONLY this user's private UID-scoped offline cache (Firebase cloud listener overlays live data)
+    setActiveStorageUser(uid);
+    const userLocalData = localOfflineStore.listQuizzes();
+    quizzesRef.current = userLocalData.quizzes;
+    setQuizzes(userLocalData.quizzes);
+    setStats(userLocalData.stats);
+    setSettings(userLocalData.settings);
+    setNotifications(loadSavedNotifications(uid));
+    if (userLocalData.quizzes.length > 0) {
+      const firstOwn =
+        userLocalData.quizzes.find((q) => !q.isCommunity) ?? userLocalData.quizzes[0];
+      setActiveQuizId((prev) =>
+        prev && userLocalData.quizzes.some((q) => q.id === prev) ? prev : firstOwn.id
+      );
+    } else {
+      setActiveQuizId(null);
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    void fetchInitialData();
-  }, [fetchInitialData]);
+    if (!authReady) return;
+    loadIsolatedWorkspaceForUser(firebaseUser?.uid ?? null);
+  }, [authReady, firebaseUser?.uid, loadIsolatedWorkspaceForUser]);
 
   useEffect(() => {
     return () => {
@@ -514,13 +491,12 @@ function StudyQuizMainApp() {
           // Brand-new login: ask for Name & optional Class once right after signing in
           setShowNameModal(true);
         } else if (cloudProfile.userName) {
-          // Returning cloud user: restore saved Name & Class quietly without re-asking
+          // Returning cloud user: restore saved Name & Class quietly into this UID's isolated store
           window.localStorage.setItem(`${PROFILE_ONBOARDED_PREFIX}${firebaseUser.uid}`, '1');
-          window.localStorage.setItem(USER_NAME_STORAGE_KEY, cloudProfile.userName);
-          if (cloudProfile.studentClass) {
-            window.localStorage.setItem(USER_CLASS_STORAGE_KEY, cloudProfile.studentClass);
-          }
-          if (cloudProfile.userName !== stats?.userName) {
+          if (
+            cloudProfile.userName !== stats?.userName ||
+            (cloudProfile.studentClass && cloudProfile.studentClass !== stats?.studentClass)
+          ) {
             void api
               .saveUserProfile({
                 userName: cloudProfile.userName,
@@ -819,6 +795,7 @@ function StudyQuizMainApp() {
 
   const handleAuthComplete = useCallback(
     (user: FirebaseUser) => {
+      setActiveStorageUser(user.uid);
       setFirebaseUser(user);
       setSkippedAuthThisSession(false);
       if (user.emailVerified) {
@@ -829,27 +806,35 @@ function StudyQuizMainApp() {
       }
       const alreadyOnboarded =
         window.localStorage.getItem(`${PROFILE_ONBOARDED_PREFIX}${user.uid}`) === '1';
-      const savedLocalName = window.localStorage.getItem(USER_NAME_STORAGE_KEY)?.trim() || '';
-      if (!alreadyOnboarded && !savedLocalName) {
+      const userDb = localOfflineStore.listQuizzes();
+      if (!alreadyOnboarded && !userDb.stats.userName) {
         setShowNameModal(true);
       }
     },
     [pushNotification]
   );
 
+  const handleSkipForNow = useCallback(() => {
+    // Always open a 100% clean, fresh blank app with zero persisted data on every "Skip for now"
+    loadIsolatedWorkspaceForUser(null);
+    setActiveTab('home');
+    setSkippedAuthThisSession(true);
+  }, [loadIsolatedWorkspaceForUser]);
+
   const handleSignOutGoogle = useCallback(async () => {
     setCloudSyncing(true);
     setCloudError(null);
     try {
       await signOutFirebase();
+      loadIsolatedWorkspaceForUser(null);
       setSkippedAuthThisSession(false);
-      pushNotification('Signed Out', 'You have signed out safely.');
+      setActiveTab('home');
     } catch (err) {
       setCloudError(err instanceof Error ? err.message : 'Could not sign out.');
     } finally {
       setCloudSyncing(false);
     }
-  }, [pushNotification]);
+  }, [loadIsolatedWorkspaceForUser]);
 
   const handleCheckEmailVerified = useCallback(async (): Promise<boolean> => {
     const refreshed = await reloadCurrentUser();
@@ -894,9 +879,7 @@ function StudyQuizMainApp() {
   const handleSaveProfile = async (name: string, studentClass: string) => {
     const normalizedName = name.trim();
     const normalizedClass = studentClass.trim() || 'All Classes';
-    // Always save locally FIRST so Complete Profile works 100% offline & never shows "Failed to fetch"
-    window.localStorage.setItem(USER_NAME_STORAGE_KEY, normalizedName);
-    window.localStorage.setItem(USER_CLASS_STORAGE_KEY, normalizedClass);
+    // Only persist profile metadata when signed in; Guest mode stays strictly RAM-only!
     if (firebaseUser) {
       window.localStorage.setItem(`${PROFILE_ONBOARDED_PREFIX}${firebaseUser.uid}`, '1');
     }
@@ -906,12 +889,6 @@ function StudyQuizMainApp() {
     });
     setStats(localRes.stats);
     setShowNameModal(false);
-
-    // Mirror to backend and Firebase Cloud quietly in background
-    void api
-      .saveUserProfile({ userName: normalizedName, studentClass: normalizedClass })
-      .then((res) => setStats(res.stats))
-      .catch(() => {});
 
     if (isCloudAuthenticated && firebaseUser) {
       void ensureCloudUserProfile(firebaseUser, {
@@ -926,8 +903,6 @@ function StudyQuizMainApp() {
 
   const handleResetProfile = async () => {
     const res = await api.resetUserName();
-    window.localStorage.removeItem(USER_NAME_STORAGE_KEY);
-    window.localStorage.removeItem(USER_CLASS_STORAGE_KEY);
     if (firebaseUser) {
       window.localStorage.removeItem(`${PROFILE_ONBOARDED_PREFIX}${firebaseUser.uid}`);
     }
@@ -2599,7 +2574,7 @@ function StudyQuizMainApp() {
     return (
       <AuthWelcomeScreen
         onAuthenticated={handleAuthComplete}
-        onSkipForNow={() => setSkippedAuthThisSession(true)}
+        onSkipForNow={handleSkipForNow}
       />
     );
   }
@@ -2879,7 +2854,11 @@ function StudyQuizMainApp() {
               <p className="mt-1 text-sm text-slate-600 dark:text-indigo-200/75">{loadError}</p>
               <button
                 type="button"
-                onClick={() => void fetchInitialData()}
+                onClick={() =>
+                  void loadIsolatedWorkspaceForUser(
+                    isCloudAuthenticated && firebaseUser ? firebaseUser.uid : null
+                  )
+                }
                 className="mt-4 rounded-xl bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-500"
               >
                 Retry Connection

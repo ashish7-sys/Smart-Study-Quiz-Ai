@@ -376,7 +376,10 @@ async function startServer() {
         new Set([...serverExistingQuestions, ...clientExistingQuestions])
       ).slice(-200);
 
-      const profileStats = getStudyProfileStats();
+      const callerStudentClass =
+        typeof body.studentClass === 'string' && body.studentClass.trim()
+          ? body.studentClass.trim().slice(0, 60)
+          : null;
       const extracted = await extractQuestionsWithGemini({
         subject: quiz.subject,
         topicHint: quiz.title,
@@ -386,7 +389,7 @@ async function startServer() {
         images: sanitizedImages,
         existingQuestions: mergedExistingQuestions,
         questionCount,
-        studentClass: profileStats.studentClass,
+        studentClass: callerStudentClass,
       });
 
       const appended = appendExtractedQuestions(
@@ -526,20 +529,27 @@ async function startServer() {
       }
 
       const settings = getAppSettings();
-      const stats = getStudyProfileStats();
       const forceQuiz = body.forceQuiz === true;
       const questionCount =
         typeof body.questionCount === 'number' && Number.isFinite(body.questionCount)
           ? Math.min(200, Math.max(1, Math.round(body.questionCount)))
           : undefined;
+      const callerUserName =
+        typeof body.userName === 'string' && body.userName.trim()
+          ? body.userName.trim().slice(0, 60)
+          : null;
+      const callerStudentClass =
+        typeof body.studentClass === 'string' && body.studentClass.trim()
+          ? body.studentClass.trim().slice(0, 60)
+          : null;
 
       const chatResult = await chatWithStudyAiRouter({
         messages: sanitizedMessages,
         images: sanitizedImages,
         forceQuiz,
         questionCount,
-        userName: stats.userName,
-        studentClass: stats.studentClass,
+        userName: callerUserName,
+        studentClass: callerStudentClass,
       });
 
       if (
@@ -547,26 +557,29 @@ async function startServer() {
         chatResult.extracted &&
         chatResult.extracted.questions.length > 0
       ) {
-        const created = createQuizFile({
+        const nowIso = new Date().toISOString();
+        const quizId = `quiz-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const createdQuiz = {
+          id: quizId,
           title: chatResult.extracted.suggestedTitle || 'AI Chat Study Quiz',
           subject: chatResult.extracted.detectedSubject || 'General',
           language: chatResult.extracted.detectedLanguage || 'auto',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          pinned: false,
           isShared: settings.autoShareQuizzes,
+          authorName: callerUserName || 'Student',
+          authorClass: callerStudentClass || 'All Classes',
+          isCommunity: false,
           sourceSummary: sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat',
-        });
+          questions: chatResult.extracted.questions,
+          attemptHistory: [],
+        };
 
-        appendExtractedQuestions(
-          created.id,
-          chatResult.extracted.questions,
-          chatResult.extracted.suggestedTitle
-        );
-
-        const refreshedQuiz = getQuizById(created.id) ?? created;
         res.json({
           mode: 'quiz',
           reply: chatResult.reply,
-          createdQuiz: refreshedQuiz,
-          stats: getStudyProfileStats(),
+          createdQuiz,
           modelUsed: chatResult.modelUsed,
           modelLabel: chatResult.modelLabel,
           poolUsed: chatResult.poolUsed,

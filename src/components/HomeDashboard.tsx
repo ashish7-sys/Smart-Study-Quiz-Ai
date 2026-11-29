@@ -182,9 +182,12 @@ export function HomeDashboard({
                 onClick={onOpenAiChat}
                 aria-label="Open StudyQuiz AI Chat"
                 title="Tap to chat with StudyQuiz AI"
-                className="shrink-0 cursor-pointer rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
+                className="group flex shrink-0 cursor-pointer flex-col items-center rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
               >
                 <AiStudentRobotMascot className="h-32 w-32 sm:h-44 sm:w-44" />
+                <span className="-mt-1 text-xs font-semibold tracking-wide text-cyan-200 transition-colors group-hover:text-white sm:text-sm">
+                  Chat with me
+                </span>
               </button>
             </div>
           </section>

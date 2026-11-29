@@ -8,7 +8,15 @@ import type {
 } from '../types';
 import { computeSpacedRepetition, evaluateCbtQuiz } from '../utils/quizLogic';
 
-const OFFLINE_DB_KEY = 'studyquiz_offline_db_v1';
+const LEGACY_OFFLINE_DB_KEY = 'studyquiz_offline_db_v1';
+const USER_OFFLINE_DB_PREFIX = 'studyquiz_offline_db_u_';
+
+let activeStorageUid: string | null = null;
+let memoryGuestDb: LocalOfflineDb | null = null;
+
+function getStorageKeyForUid(uid: string): string {
+  return `${USER_OFFLINE_DB_PREFIX}${uid}`;
+}
 
 export interface LocalOfflineDb {
   version: number;
@@ -43,21 +51,12 @@ export function getDefaultOfflineSettings(): AppSettings {
   };
 }
 
-function createInitialLocalDb(): LocalOfflineDb {
+function createBlankFreshDb(): LocalOfflineDb {
   const today = new Date().toISOString().slice(0, 10);
-  const savedName =
-    typeof window !== 'undefined'
-      ? window.localStorage.getItem('studyvault_user_name')?.trim() || null
-      : null;
-  const savedClass =
-    typeof window !== 'undefined'
-      ? window.localStorage.getItem('studyvault_user_class')?.trim() || null
-      : null;
-
   return {
     version: 1,
-    userName: savedName,
-    studentClass: savedClass,
+    userName: null,
+    studentClass: null,
     streakDays: 0,
     lastStudyDate: today,
     settings: getDefaultOfflineSettings(),
@@ -66,12 +65,55 @@ function createInitialLocalDb(): LocalOfflineDb {
   };
 }
 
+/**
+ * Switch storage scope:
+ * - uid !== null: persists offline cache under that signed-in user's private localStorage key.
+ * - uid === null (Guest / Skip for now): strictly RAM-only fresh session (never saved to disk).
+ */
+export function setActiveStorageUser(uid: string | null): void {
+  const normalized = uid?.trim() || null;
+  activeStorageUid = normalized;
+  if (!normalized) {
+    memoryGuestDb = createBlankFreshDb();
+  } else {
+    memoryGuestDb = null;
+  }
+}
+
+/**
+ * Completely wipes guest RAM state and removes any legacy unscoped keys so every
+ * "Skip for now" launch starts as a brand-new, empty app on every device.
+ */
+export function resetGuestSessionStorage(): void {
+  activeStorageUid = null;
+  memoryGuestDb = createBlankFreshDb();
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(LEGACY_OFFLINE_DB_KEY);
+      window.localStorage.removeItem('studyvault_user_name');
+      window.localStorage.removeItem('studyvault_user_class');
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
 export function loadLocalDb(): LocalOfflineDb {
-  if (typeof window === 'undefined') return createInitialLocalDb();
+  if (typeof window === 'undefined') return createBlankFreshDb();
+
+  // Guest / unauthenticated mode: 100% ephemeral RAM-only, never read or persisted to localStorage
+  if (!activeStorageUid) {
+    if (!memoryGuestDb) {
+      memoryGuestDb = createBlankFreshDb();
+    }
+    return memoryGuestDb;
+  }
+
   try {
-    const raw = window.localStorage.getItem(OFFLINE_DB_KEY);
+    const key = getStorageKeyForUid(activeStorageUid);
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
-      const initial = createInitialLocalDb();
+      const initial = createBlankFreshDb();
       saveLocalDb(initial);
       return initial;
     }
@@ -81,11 +123,11 @@ export function loadLocalDb(): LocalOfflineDb {
       userName:
         typeof parsed.userName === 'string' && parsed.userName.trim()
           ? parsed.userName.trim()
-          : window.localStorage.getItem('studyvault_user_name')?.trim() || null,
+          : null,
       studentClass:
         typeof parsed.studentClass === 'string' && parsed.studentClass.trim()
           ? parsed.studentClass.trim()
-          : window.localStorage.getItem('studyvault_user_class')?.trim() || null,
+          : null,
       streakDays: typeof parsed.streakDays === 'number' ? parsed.streakDays : 0,
       lastStudyDate:
         typeof parsed.lastStudyDate === 'string' && parsed.lastStudyDate
@@ -100,15 +142,20 @@ export function loadLocalDb(): LocalOfflineDb {
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
   } catch {
-    return createInitialLocalDb();
+    return createBlankFreshDb();
   }
 }
 
 export function saveLocalDb(db: LocalOfflineDb): void {
+  db.updatedAt = new Date().toISOString();
+  // Guest mode stays strictly in RAM so closing & reopening the app starts completely fresh
+  if (!activeStorageUid) {
+    memoryGuestDb = db;
+    return;
+  }
   if (typeof window === 'undefined') return;
   try {
-    db.updatedAt = new Date().toISOString();
-    window.localStorage.setItem(OFFLINE_DB_KEY, JSON.stringify(db));
+    window.localStorage.setItem(getStorageKeyForUid(activeStorageUid), JSON.stringify(db));
   } catch {
     // Ignore storage quota errors gracefully
   }
@@ -120,13 +167,6 @@ export function syncServerSnapshotToLocal(payload: {
   settings?: AppSettings;
 }): void {
   const db = loadLocalDb();
-  if (payload.stats) {
-    if (payload.stats.userName) db.userName = payload.stats.userName;
-    if (payload.stats.studentClass) db.studentClass = payload.stats.studentClass;
-    if (typeof payload.stats.streakDays === 'number') {
-      db.streakDays = Math.max(db.streakDays, payload.stats.streakDays);
-    }
-  }
   if (payload.settings) {
     db.settings = { ...db.settings, ...payload.settings };
   }
