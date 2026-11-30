@@ -7,7 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
-  Download,
+  FileText,
   Home,
   Loader2,
   MessageSquare,
@@ -16,18 +16,20 @@ import {
   Send,
   Sparkles,
   Square,
+  Trophy,
   Volume2,
   XCircle,
 } from 'lucide-react';
-import type { QuizFile, QuizQuestion } from '../types';
+import type { ExamMarkingScheme, FriendChallenge, QuizFile, QuizQuestion } from '../types';
 import { api } from '../services/api';
 import {
   evaluateCbtQuiz,
-  exportQuizToMarkdown,
+  formatMarkValue,
   type CbtEvaluationResult,
 } from '../utils/quizLogic';
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
 import { TopicPerformanceBarChart } from './AnalyticsCharts';
+import { QuizShareExportModal } from './QuizShareExportModal';
 
 type AnswerFilter = 'all' | 'correct' | 'wrong' | 'skipped';
 
@@ -49,6 +51,8 @@ interface QuizResultAnalysisProps {
   answers: Record<string, number>;
   durationSeconds: number;
   userName: string | null;
+  markingScheme?: ExamMarkingScheme;
+  activeChallenge?: FriendChallenge | null;
   onRetakeQuiz: () => void;
   onBackToQuizzes: () => void;
   onGoHome: () => void;
@@ -82,11 +86,14 @@ export function QuizResultAnalysis({
   answers,
   durationSeconds,
   userName,
+  markingScheme,
+  activeChallenge = null,
   onRetakeQuiz,
   onBackToQuizzes,
   onGoHome,
 }: QuizResultAnalysisProps) {
   const [filter, setFilter] = useState<AnswerFilter>('all');
+  const [shareModalTab, setShareModalTab] = useState<'pdf' | 'challenge' | null>(null);
 
   // "Full Explain" Post-Quiz Doubt Solver state (strictly post-quiz, cached per question)
   const [fullExplainCache, setFullExplainCache] = useState<Record<string, FullExplainEntry>>({});
@@ -108,8 +115,8 @@ export function QuizResultAnalysis({
   const [tutorErrorMap, setTutorErrorMap] = useState<Record<string, string>>({});
 
   const evaluation = useMemo(
-    () => evaluateCbtQuiz(quiz.questions, answers, quiz.subject),
-    [quiz.questions, answers, quiz.subject]
+    () => evaluateCbtQuiz(quiz.questions, answers, quiz.subject, markingScheme),
+    [quiz.questions, answers, quiz.subject, markingScheme]
   );
 
   const filteredQuestions = useMemo(() => {
@@ -122,17 +129,6 @@ export function QuizResultAnalysis({
       })
       .filter((item) => (filter === 'all' ? true : item.status === filter));
   }, [quiz.questions, answers, filter]);
-
-  const handleExportMarkdown = () => {
-    const md = exportQuizToMarkdown(quiz);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${quiz.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'study-quiz'}.md`;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
 
   const handleFullExplain = async (q: QuizQuestion, picked: number | undefined, forceRefresh = false) => {
     // Instant toggle from cache without another API call
@@ -288,11 +284,19 @@ export function QuizResultAnalysis({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleExportMarkdown}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-purple-500/30 dark:bg-[#0b0822] dark:text-indigo-100 dark:hover:bg-purple-950/40"
+              onClick={() => setShareModalTab('pdf')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-purple-400 hover:bg-slate-50 whitespace-nowrap dark:border-purple-500/30 dark:bg-[#0b0822] dark:text-indigo-100 dark:hover:bg-purple-950/40"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Export Answer Key</span>
+              <FileText className="h-3.5 w-3.5 text-purple-500 dark:text-cyan-400" aria-hidden="true" />
+              <span>Export PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShareModalTab('challenge')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-purple-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:from-rose-500 hover:to-purple-500 whitespace-nowrap"
+            >
+              <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Challenge Friends</span>
             </button>
             <button
               type="button"
@@ -321,13 +325,18 @@ export function QuizResultAnalysis({
           </div>
         </div>
 
-        {/* 6-Metric Score Strip */}
+        {/* 6-Metric Exam Report Card Strip (with Negative Marking breakdown when active) */}
         <div className="mt-6 grid grid-cols-2 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-3 lg:grid-cols-6 dark:border-purple-500/20">
           <div>
-            <p className="text-xs text-slate-500 dark:text-indigo-200/75">Total Score</p>
+            <p className="text-xs text-slate-500 dark:text-indigo-200/75">Net Score</p>
             <p className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50">
-              {evaluation.score} / {evaluation.totalCount}
+              {formatMarkValue(evaluation.score)} / {formatMarkValue(evaluation.maxScore)}
             </p>
+            {evaluation.negativeMarksPerQuestion > 0 && (
+              <p className="mt-0.5 font-mono text-[11px] tabular-nums text-rose-600 dark:text-rose-400">
+                +{formatMarkValue(evaluation.positiveMarks)} / -{formatMarkValue(evaluation.penaltyMarks)} neg
+              </p>
+            )}
           </div>
           <div>
             <p className="text-xs text-slate-500 dark:text-indigo-200/75">Percentage</p>
@@ -358,13 +367,91 @@ export function QuizResultAnalysis({
             </p>
           </div>
           <div>
-            <p className="text-xs text-slate-500 dark:text-indigo-200/75">Skipped</p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-600 dark:text-slate-300">
-              {evaluation.skippedCount}
+            <p className="text-xs text-slate-500 dark:text-indigo-200/75">
+              {evaluation.negativeMarksPerQuestion > 0 ? 'Neg. Deducted' : 'Skipped'}
+            </p>
+            <p
+              className={`mt-1 font-mono text-lg font-semibold tabular-nums ${
+                evaluation.negativeMarksPerQuestion > 0 && evaluation.penaltyMarks > 0
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {evaluation.negativeMarksPerQuestion > 0
+                ? `-${formatMarkValue(evaluation.penaltyMarks)}`
+                : evaluation.skippedCount}
             </p>
           </div>
         </div>
       </section>
+
+      {/* Friend Challenge Head-to-Head & Live Leaderboard */}
+      {activeChallenge && (
+        <section
+          aria-label="Friend challenge leaderboard"
+          className="mt-6 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-500/10 via-white to-purple-500/10 p-5 dark:from-amber-950/35 dark:via-[#110d2e] dark:to-purple-950/35"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-300">
+                <Trophy className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Friend Challenge Leaderboard · {activeChallenge.code}
+                </h2>
+                {activeChallenge.challengerScore && (
+                  <p className="text-xs text-slate-600 dark:text-indigo-200/80">
+                    {evaluation.scorePercent > activeChallenge.challengerScore.scorePercent
+                      ? `You beat ${activeChallenge.challengerName}'s score (${activeChallenge.challengerScore.scorePercent}%)!`
+                      : evaluation.scorePercent === activeChallenge.challengerScore.scorePercent
+                        ? `You tied with ${activeChallenge.challengerName} (${activeChallenge.challengerScore.scorePercent}%)!`
+                        : `${activeChallenge.challengerName} leads with ${activeChallenge.challengerScore.scorePercent}% — retake to beat it!`}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {activeChallenge.leaderboard.length > 0 && (
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 dark:border-purple-500/25 dark:text-indigo-200/70">
+                    <th className="py-2 pr-3 font-semibold">#</th>
+                    <th className="py-2 pr-3 font-semibold">Student</th>
+                    <th className="py-2 pr-3 font-semibold">Score</th>
+                    <th className="py-2 pr-3 font-semibold">Accuracy</th>
+                    <th className="py-2 font-semibold">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/60 dark:divide-purple-500/15">
+                  {activeChallenge.leaderboard.slice(0, 10).map((row, idx) => (
+                    <tr key={`${row.playerName}-${row.completedAt}-${idx}`}>
+                      <td className="py-2 pr-3 font-mono font-bold tabular-nums text-amber-600 dark:text-amber-300">
+                        {idx + 1}
+                      </td>
+                      <td className="py-2 pr-3 font-semibold text-slate-900 dark:text-white">
+                        {row.playerName}
+                      </td>
+                      <td className="py-2 pr-3 font-mono font-semibold tabular-nums text-purple-700 dark:text-cyan-300">
+                        {formatMarkValue(row.score)} / {formatMarkValue(row.maxScore)} (
+                        {row.scorePercent}%)
+                      </td>
+                      <td className="py-2 pr-3 font-mono tabular-nums text-slate-700 dark:text-indigo-200">
+                        {row.accuracyPercent}%
+                      </td>
+                      <td className="py-2 font-mono tabular-nums text-slate-600 dark:text-indigo-200/75">
+                        {formatDuration(row.durationSeconds)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Topic-wise Performance Chart */}
       <section
@@ -452,7 +539,11 @@ export function QuizResultAnalysis({
                       <span>{q.conceptTag}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono">
-                        {status === 'correct' ? '+1 Mark' : '0 Marks'}
+                        {status === 'correct'
+                          ? `+${formatMarkValue(evaluation.correctMarksPerQuestion)} Marks`
+                          : status === 'wrong' && evaluation.negativeMarksPerQuestion > 0
+                            ? `-${formatMarkValue(evaluation.negativeMarksPerQuestion)} Marks`
+                            : '0 Marks'}
                       </span>
                     </div>
 
@@ -741,6 +832,26 @@ export function QuizResultAnalysis({
           </div>
         )}
       </section>
+
+      {shareModalTab && (
+        <QuizShareExportModal
+          quiz={quiz}
+          initialTab={shareModalTab}
+          userName={userName}
+          markingScheme={markingScheme}
+          scoreSummary={{
+            score: evaluation.score,
+            maxScore: evaluation.maxScore,
+            scorePercent: evaluation.scorePercent,
+            accuracyPercent: evaluation.accuracyPercent,
+            correctCount: evaluation.correctCount,
+            wrongCount: evaluation.wrongCount,
+            skippedCount: evaluation.skippedCount,
+            durationSeconds,
+          }}
+          onClose={() => setShareModalTab(null)}
+        />
+      )}
     </div>
   );
 }

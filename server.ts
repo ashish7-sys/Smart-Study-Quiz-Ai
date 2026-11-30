@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   claimFirstRunAdminPassword,
@@ -904,6 +906,10 @@ async function startServer() {
       const studentClass =
         typeof body.studentClass === 'string' ? body.studentClass.trim().slice(0, 60) : '';
       const chapter = typeof body.chapter === 'string' ? body.chapter.trim().slice(0, 120) : '';
+      const language =
+        typeof body.language === 'string' && body.language.trim()
+          ? body.language.trim().slice(0, 60)
+          : 'Hindi';
       const rawCount = Number(body.questionCount);
       const questionCount = Number.isFinite(rawCount)
         ? Math.min(100, Math.max(1, Math.round(rawCount)))
@@ -924,6 +930,7 @@ async function startServer() {
         studentClass,
         chapter,
         questionCount,
+        languageHint: language,
         availableChapters,
       });
 
@@ -961,7 +968,7 @@ async function startServer() {
         questions,
         suggestedTitle: generated.suggestedTitle,
         detectedSubject: generated.detectedSubject,
-        detectedLanguage: generated.detectedLanguage || 'auto',
+        detectedLanguage: generated.detectedLanguage || language,
         summary: generated.summary,
         modelUsed: generated.modelUsed,
         modelLabel: generated.modelLabel,
@@ -1214,6 +1221,260 @@ async function startServer() {
       stats: getStudyProfileStats(),
       adminStats: getAdminStorageStats(),
     });
+  });
+
+  // --- Friend Challenge Link & Leaderboard Store ---
+  const CHALLENGES_FILE = path.resolve(process.cwd(), 'data', 'friend-challenges.json');
+  interface StoredChallengeEntry {
+    code: string;
+    challengerName: string;
+    challengerScore: {
+      score: number;
+      maxScore: number;
+      scorePercent: number;
+      accuracyPercent: number;
+      durationSeconds: number;
+    } | null;
+    markingScheme: {
+      presetId: string;
+      label: string;
+      correctMarks: number;
+      negativeMarks: number;
+      timerMode: 'timed' | 'untimed';
+      durationMinutes: number;
+      instantFeedback?: boolean;
+    };
+    quiz: Record<string, unknown>;
+    leaderboard: Array<{
+      playerName: string;
+      score: number;
+      maxScore: number;
+      scorePercent: number;
+      accuracyPercent: number;
+      durationSeconds: number;
+      completedAt: string;
+    }>;
+    createdAt: string;
+  }
+
+  const challengeStore = new Map<string, StoredChallengeEntry>();
+  try {
+    if (fs.existsSync(CHALLENGES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CHALLENGES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.code === 'string') {
+            challengeStore.set(item.code.toUpperCase(), item as StoredChallengeEntry);
+          }
+        }
+      }
+    }
+  } catch {
+    // start with fresh map if file missing or unreadable
+  }
+
+  const persistChallenges = () => {
+    try {
+      const dir = path.dirname(CHALLENGES_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const entries = Array.from(challengeStore.values()).slice(-400);
+      fs.writeFileSync(CHALLENGES_FILE, JSON.stringify(entries), 'utf8');
+    } catch {
+      // non-fatal on ephemeral filesystems
+    }
+  };
+
+  const generateChallengeCode = (): string => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const bytes = crypto.randomBytes(6);
+      let code = 'SQ-';
+      for (let i = 0; i < 6; i++) {
+        code += alphabet[bytes[i] % alphabet.length];
+      }
+      if (!challengeStore.has(code)) return code;
+    }
+    return `SQ-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+  };
+
+  app.post('/api/challenges', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const quiz = body.quiz;
+      if (!quiz || typeof quiz !== 'object' || !Array.isArray(quiz.questions) || quiz.questions.length === 0) {
+        res.status(400).json({ error: 'A valid quiz with at least 1 question is required.' });
+        return;
+      }
+
+      const challengerName =
+        typeof body.challengerName === 'string' && body.challengerName.trim()
+          ? body.challengerName.trim().slice(0, 48)
+          : 'StudyQuiz Student';
+
+      const rawScheme = body.markingScheme ?? {};
+      const correctMarks =
+        typeof rawScheme.correctMarks === 'number' && rawScheme.correctMarks > 0
+          ? Math.min(10, rawScheme.correctMarks)
+          : 1;
+      const negativeMarks =
+        typeof rawScheme.negativeMarks === 'number' && rawScheme.negativeMarks >= 0
+          ? Math.min(10, rawScheme.negativeMarks)
+          : 0;
+      const durationMinutes =
+        typeof rawScheme.durationMinutes === 'number' && rawScheme.durationMinutes >= 1
+          ? Math.min(240, Math.round(rawScheme.durationMinutes))
+          : Math.max(10, quiz.questions.length * 2);
+
+      const markingScheme = {
+        presetId: typeof rawScheme.presetId === 'string' ? rawScheme.presetId : 'board',
+        label: typeof rawScheme.label === 'string' ? rawScheme.label.slice(0, 60) : 'Exam Mode',
+        correctMarks,
+        negativeMarks,
+        timerMode: (rawScheme.timerMode === 'untimed' ? 'untimed' : 'timed') as 'timed' | 'untimed',
+        durationMinutes,
+        instantFeedback: Boolean(rawScheme.instantFeedback),
+      };
+
+      let challengerScore: StoredChallengeEntry['challengerScore'] = null;
+      const leaderboard: StoredChallengeEntry['leaderboard'] = [];
+      if (body.challengerScore && typeof body.challengerScore === 'object') {
+        const s = body.challengerScore;
+        challengerScore = {
+          score: Number(s.score) || 0,
+          maxScore: Number(s.maxScore) || quiz.questions.length * correctMarks,
+          scorePercent: Math.max(0, Math.min(100, Math.round(Number(s.scorePercent) || 0))),
+          accuracyPercent: Math.max(0, Math.min(100, Math.round(Number(s.accuracyPercent) || 0))),
+          durationSeconds: Math.max(1, Math.round(Number(s.durationSeconds) || 1)),
+        };
+        leaderboard.push({
+          playerName: challengerName,
+          ...challengerScore,
+          completedAt: new Date().toISOString(),
+        });
+      }
+
+      const sanitizedQuestions = quiz.questions.slice(0, 100).map((q: Record<string, unknown>, idx: number) => {
+        const rawOptions = Array.isArray(q.options) ? q.options : null;
+        return {
+        id: typeof q.id === 'string' ? q.id : `ch-q-${idx + 1}`,
+        question: String(q.question ?? '').slice(0, 600),
+        options: rawOptions
+          ? [0, 1, 2, 3].map((i) => String(rawOptions[i] ?? '').slice(0, 280))
+          : ['A', 'B', 'C', 'D'],
+        correctIndex: Math.min(3, Math.max(0, Number(q.correctIndex) || 0)),
+        explanation: String(q.explanation ?? '').slice(0, 700),
+        hint: String(q.hint ?? '').slice(0, 240),
+        importance: q.importance === 'high' ? 'high' : 'medium',
+        conceptTag: String(q.conceptTag ?? quiz.subject ?? 'General').slice(0, 80),
+        sourceLabel: String(q.sourceLabel ?? 'Friend Challenge').slice(0, 80),
+        sourceType: 'notes',
+        flashcardFront: String(q.flashcardFront ?? q.question ?? '').slice(0, 240),
+        flashcardBack: String(q.flashcardBack ?? '').slice(0, 240),
+        bookmarked: false,
+        attempts: 0,
+        wrongCount: 0,
+        skippedCount: 0,
+        lastAnsweredCorrect: null,
+        spacedRepetition: {
+          intervalDays: 1,
+          easeFactor: 2.5,
+          repetitions: 0,
+          nextReviewAt: new Date().toISOString(),
+        },
+        createdAt: new Date().toISOString(),
+        };
+      });
+
+      const code = generateChallengeCode();
+      const nowIso = new Date().toISOString();
+      const entry: StoredChallengeEntry = {
+        code,
+        challengerName,
+        challengerScore,
+        markingScheme,
+        quiz: {
+          id: `challenge-${code.toLowerCase()}`,
+          title: String(quiz.title ?? 'Friend Challenge Quiz').slice(0, 120),
+          subject: String(quiz.subject ?? 'General').slice(0, 60),
+          language: String(quiz.language ?? 'Hindi').slice(0, 40),
+          pinned: false,
+          captureCount: 1,
+          questions: sanitizedQuestions,
+          attemptHistory: [],
+          bestScorePercent: null,
+          authorName: challengerName,
+          isCommunity: false,
+          isShared: false,
+          sourceSummary: `Friend Challenge by ${challengerName} (${code})`,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        leaderboard,
+        createdAt: nowIso,
+      };
+
+      challengeStore.set(code, entry);
+      if (challengeStore.size > 400) {
+        const oldestKey = challengeStore.keys().next().value;
+        if (oldestKey) challengeStore.delete(oldestKey);
+      }
+      persistChallenges();
+
+      res.json({ challenge: entry });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to create friend challenge.',
+      });
+    }
+  });
+
+  app.get('/api/challenges/:code', (req, res) => {
+    const rawCode = String(req.params.code || '').trim().toUpperCase();
+    const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
+    const entry = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
+    if (!entry) {
+      res.status(404).json({
+        error: `Challenge "${rawCode}" was not found or has expired. Ask your friend to generate a fresh link.`,
+      });
+      return;
+    }
+    res.json({ challenge: entry });
+  });
+
+  app.post('/api/challenges/:code/score', (req, res) => {
+    const rawCode = String(req.params.code || '').trim().toUpperCase();
+    const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
+    const entry = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
+    if (!entry) {
+      res.status(404).json({ error: 'Challenge not found.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const playerName =
+      typeof body.playerName === 'string' && body.playerName.trim()
+        ? body.playerName.trim().slice(0, 48)
+        : 'Challenger';
+    const nextRow = {
+      playerName,
+      score: Number(body.score) || 0,
+      maxScore: Number(body.maxScore) || 10,
+      scorePercent: Math.max(0, Math.min(100, Math.round(Number(body.scorePercent) || 0))),
+      accuracyPercent: Math.max(0, Math.min(100, Math.round(Number(body.accuracyPercent) || 0))),
+      durationSeconds: Math.max(1, Math.round(Number(body.durationSeconds) || 1)),
+      completedAt: new Date().toISOString(),
+    };
+
+    entry.leaderboard.push(nextRow);
+    entry.leaderboard.sort(
+      (a, b) =>
+        b.scorePercent - a.scorePercent ||
+        b.score - a.score ||
+        a.durationSeconds - b.durationSeconds
+    );
+    entry.leaderboard = entry.leaderboard.slice(0, 50);
+    persistChallenges();
+
+    res.json({ challenge: entry });
   });
 
   if (process.env.NODE_ENV === 'production') {

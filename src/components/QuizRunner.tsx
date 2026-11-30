@@ -1,25 +1,46 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Award,
   Bookmark,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   Eraser,
+  FileText,
   Flag,
   LayoutGrid,
   Loader2,
+  Play,
   Send,
+  ShieldAlert,
+  Sliders,
+  Trophy,
   X,
 } from 'lucide-react';
-import type { CbtQuestionStatus, QuizAttemptSummary, QuizFile } from '../types';
-import { computeCbtStatusCounts, getCbtQuestionStatus } from '../utils/quizLogic';
+import type {
+  CbtQuestionStatus,
+  ExamMarkingScheme,
+  ExamPresetId,
+  FriendChallenge,
+  QuizAttemptSummary,
+  QuizFile,
+} from '../types';
+import { api } from '../services/api';
+import {
+  computeCbtStatusCounts,
+  evaluateCbtQuiz,
+  formatMarkValue,
+  getCbtQuestionStatus,
+} from '../utils/quizLogic';
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
 import { QuizResultAnalysis } from './QuizResultAnalysis';
+import { QuizShareExportModal } from './QuizShareExportModal';
 
 interface QuizRunnerProps {
   quiz: QuizFile;
   userName: string | null;
+  activeChallenge?: FriendChallenge | null;
   onToggleBookmark: (questionId: string, bookmarked: boolean) => Promise<void>;
   onRecordAttempt: (payload: {
     mode: 'practice' | 'exam';
@@ -42,6 +63,58 @@ const FONT_SIZE_STEPS = [
   { label: 'Extra Large', question: 'text-2xl sm:text-[26px]', option: 'text-lg sm:text-xl' },
 ] as const;
 
+function buildDefaultScheme(presetId: ExamPresetId, questionCount: number): ExamMarkingScheme {
+  const safeCount = Math.max(1, questionCount);
+  switch (presetId) {
+    case 'practice':
+      return {
+        presetId: 'practice',
+        label: 'Practice Mode (+1 / 0)',
+        correctMarks: 1,
+        negativeMarks: 0,
+        timerMode: 'untimed',
+        durationMinutes: Math.max(10, safeCount * 2),
+      };
+    case 'ssc':
+      return {
+        presetId: 'ssc',
+        label: 'SSC / Banking (+2 / -0.5)',
+        correctMarks: 2,
+        negativeMarks: 0.5,
+        timerMode: 'timed',
+        durationMinutes: Math.max(5, Math.ceil(safeCount * 1)),
+      };
+    case 'neet_jee':
+      return {
+        presetId: 'neet_jee',
+        label: 'NEET / JEE (+4 / -1)',
+        correctMarks: 4,
+        negativeMarks: 1,
+        timerMode: 'timed',
+        durationMinutes: Math.max(5, Math.ceil(safeCount * 1.2)),
+      };
+    case 'custom':
+      return {
+        presetId: 'custom',
+        label: 'Custom Mock Test',
+        correctMarks: 1,
+        negativeMarks: 0.25,
+        timerMode: 'timed',
+        durationMinutes: Math.max(5, Math.ceil(safeCount * 1.5)),
+      };
+    case 'board':
+    default:
+      return {
+        presetId: 'board',
+        label: 'Board Exam (+1 / 0)',
+        correctMarks: 1,
+        negativeMarks: 0,
+        timerMode: 'timed',
+        durationMinutes: Math.max(5, Math.ceil(safeCount * 1.5)),
+      };
+  }
+}
+
 function formatClock(sec: number): string {
   const safe = Math.max(0, sec);
   const mins = Math.floor(safe / 60);
@@ -52,18 +125,28 @@ function formatClock(sec: number): string {
 export function QuizRunner({
   quiz,
   userName,
+  activeChallenge = null,
   onToggleBookmark,
   onRecordAttempt,
   onBackToCapture,
   onBackToQuizzes,
   onGoHome,
 }: QuizRunnerProps) {
+  // Exam / Mock Test Mode Configuration (pre-start setup screen)
+  const [examStarted, setExamStarted] = useState<boolean>(false);
+  const [markingScheme, setMarkingScheme] = useState<ExamMarkingScheme>(() =>
+    activeChallenge?.markingScheme
+      ? { ...activeChallenge.markingScheme }
+      : buildDefaultScheme('board', quiz.questions.length)
+  );
+  const [shareModalTab, setShareModalTab] = useState<'pdf' | 'challenge' | null>(null);
+  const [liveChallenge, setLiveChallenge] = useState<FriendChallenge | null>(activeChallenge);
+
   const totalExamSeconds = useMemo(
-    () => Math.max(15, quiz.questions.length * 2) * 60,
-    [quiz.questions.length]
+    () => Math.max(60, Math.round(markingScheme.durationMinutes * 60)),
+    [markingScheme.durationMinutes]
   );
 
-  const [timerMode, setTimerMode] = useState<'timed' | 'untimed'>('timed');
   const [remainingSeconds, setRemainingSeconds] = useState<number>(totalExamSeconds);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
 
@@ -87,14 +170,19 @@ export function QuizRunner({
   const startedAtRef = useRef<number>(Date.now());
   const submittedRef = useRef<boolean>(false);
 
-  // Reset exam cleanly whenever quiz file changes
+  // Reset exam cleanly whenever quiz file or activeChallenge changes
   useEffect(() => {
-    const initialSec = Math.max(15, quiz.questions.length * 2) * 60;
+    const nextScheme = activeChallenge?.markingScheme
+      ? { ...activeChallenge.markingScheme }
+      : buildDefaultScheme('board', quiz.questions.length);
+    setLiveChallenge(activeChallenge);
+    setMarkingScheme(nextScheme);
+    setExamStarted(false);
     setCurrentIndex(0);
     setAnswers({});
     setMarkedIds(new Set());
     setVisitedIds(quiz.questions[0] ? new Set([quiz.questions[0].id]) : new Set());
-    setRemainingSeconds(initialSec);
+    setRemainingSeconds(Math.max(60, Math.round(nextScheme.durationMinutes * 60)));
     setElapsedSeconds(0);
     setPaletteFilter('all');
     setSelectedTopicFilter('all');
@@ -102,20 +190,29 @@ export function QuizRunner({
     setSubmitted(false);
     submittedRef.current = false;
     startedAtRef.current = Date.now();
-  }, [quiz.id, quiz.questions.length]);
+  }, [quiz.id, quiz.questions.length, activeChallenge]);
 
   const currentQuestion = quiz.questions[currentIndex];
 
   // Mark current question as visited whenever index changes
   useEffect(() => {
-    if (!currentQuestion) return;
+    if (!currentQuestion || !examStarted) return;
     setVisitedIds((prev) => {
       if (prev.has(currentQuestion.id)) return prev;
       const next = new Set(prev);
       next.add(currentQuestion.id);
       return next;
     });
-  }, [currentQuestion?.id]);
+  }, [currentQuestion?.id, examStarted]);
+
+  const handleStartExam = () => {
+    setRemainingSeconds(Math.max(60, Math.round(markingScheme.durationMinutes * 60)));
+    setElapsedSeconds(0);
+    startedAtRef.current = Date.now();
+    submittedRef.current = false;
+    setSubmitted(false);
+    setExamStarted(true);
+  };
 
   const handleFinalSubmit = useCallback(async () => {
     if (submittedRef.current || quiz.questions.length === 0) return;
@@ -132,25 +229,50 @@ export function QuizRunner({
         selectedIndex,
       }));
       await onRecordAttempt({
-        mode: timerMode === 'timed' ? 'exam' : 'practice',
+        mode: markingScheme.timerMode === 'timed' ? 'exam' : 'practice',
         durationSeconds: duration,
         answers: payloadAnswers,
       });
+
+      // If this attempt belongs to a Friend Challenge, submit live score to challenge leaderboard
+      if (liveChallenge?.code) {
+        const evalResult = evaluateCbtQuiz(quiz.questions, answers, quiz.subject, markingScheme);
+        const updated = await api.submitChallengeScore(liveChallenge.code, {
+          playerName: userName?.trim() || 'You',
+          score: evalResult.score,
+          maxScore: evalResult.maxScore,
+          scorePercent: evalResult.scorePercent,
+          accuracyPercent: evalResult.accuracyPercent,
+          durationSeconds: duration,
+        });
+        if (updated) {
+          setLiveChallenge(updated);
+        }
+      }
+
       setSubmitted(true);
     } catch {
       submittedRef.current = false;
     } finally {
       setSubmitting(false);
     }
-  }, [answers, onRecordAttempt, quiz.questions.length, timerMode]);
+  }, [
+    answers,
+    liveChallenge?.code,
+    markingScheme,
+    onRecordAttempt,
+    quiz.questions,
+    quiz.subject,
+    userName,
+  ]);
 
-  // Live countdown / elapsed timer with auto-submit at 00:00 in Timed mode
+  // Live countdown / elapsed timer with auto-submit at 00:00 in Timed Exam Mode
   useEffect(() => {
-    if (submitted || quiz.questions.length === 0) return;
+    if (!examStarted || submitted || quiz.questions.length === 0) return;
 
     const interval = window.setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
-      if (timerMode === 'timed') {
+      if (markingScheme.timerMode === 'timed') {
         setRemainingSeconds((prev) => {
           if (prev <= 1) {
             window.clearInterval(interval);
@@ -163,12 +285,12 @@ export function QuizRunner({
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [submitted, quiz.questions.length, timerMode, handleFinalSubmit]);
+  }, [examStarted, submitted, quiz.questions.length, markingScheme.timerMode, handleFinalSubmit]);
 
   // Keyboard shortcuts: 1-4 select option, Left/Right navigate Previous/Next
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (submitted || submitModalOpen || !currentQuestion) return;
+      if (!examStarted || submitted || submitModalOpen || !currentQuestion) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -189,7 +311,7 @@ export function QuizRunner({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [submitted, submitModalOpen, currentQuestion, currentIndex, quiz.questions.length]);
+  }, [examStarted, submitted, submitModalOpen, currentQuestion, currentIndex, quiz.questions.length]);
 
   const statusCounts = useMemo(
     () => computeCbtStatusCounts(quiz.questions, answers, markedIds, visitedIds),
@@ -216,7 +338,11 @@ export function QuizRunner({
           return item.status === 'marked' || item.status === 'answered_marked';
         }
         if (paletteFilter === 'unanswered') {
-          return item.status === 'not_answered' || item.status === 'not_visited' || item.status === 'marked';
+          return (
+            item.status === 'not_answered' ||
+            item.status === 'not_visited' ||
+            item.status === 'marked'
+          );
         }
         if (paletteFilter === 'topic' && selectedTopicFilter !== 'all') {
           return item.question.conceptTag === selectedTopicFilter;
@@ -253,7 +379,6 @@ export function QuizRunner({
 
   const handleSaveAndNext = () => {
     if (!currentQuestion) return;
-    // Remove review flag if user explicitly clicks Save & Next
     setMarkedIds((prev) => {
       if (!prev.has(currentQuestion.id)) return prev;
       const next = new Set(prev);
@@ -272,11 +397,11 @@ export function QuizRunner({
     setMarkedIds(new Set());
     setVisitedIds(quiz.questions[0] ? new Set([quiz.questions[0].id]) : new Set());
     setCurrentIndex(0);
-    setRemainingSeconds(totalExamSeconds);
+    setRemainingSeconds(Math.max(60, Math.round(markingScheme.durationMinutes * 60)));
     setElapsedSeconds(0);
     setSubmitted(false);
     submittedRef.current = false;
-    startedAtRef.current = Date.now();
+    setExamStarted(false);
   };
 
   if (quiz.questions.length === 0) {
@@ -286,14 +411,14 @@ export function QuizRunner({
           This quiz file has no questions yet
         </h2>
         <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-          Capture a lecture screen, upload textbook photos or videos, or paste notes to generate Hindi exam questions automatically.
+          Capture a lecture screen, upload textbook photos or videos, or generate an AI quiz to start practicing.
         </p>
         <button
           type="button"
           onClick={onBackToCapture}
           className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
         >
-          Open Study Capture
+          Open Start Studying
         </button>
       </div>
     );
@@ -306,6 +431,8 @@ export function QuizRunner({
         answers={answers}
         durationSeconds={finalDurationSec}
         userName={userName}
+        markingScheme={markingScheme}
+        activeChallenge={liveChallenge}
         onRetakeQuiz={handleRetake}
         onBackToQuizzes={onBackToQuizzes}
         onGoHome={onGoHome}
@@ -313,12 +440,393 @@ export function QuizRunner({
     );
   }
 
+  // --- Pre-Start Exam / Mock Test Mode Setup Screen ---
+  if (!examStarted) {
+    const maxMarks = Math.round(quiz.questions.length * markingScheme.correctMarks * 100) / 100;
+    const isLockedByChallenge = Boolean(liveChallenge);
+
+    const presets: Array<{
+      id: ExamPresetId;
+      title: string;
+      subtitle: string;
+      rule: string;
+    }> = [
+      {
+        id: 'board',
+        title: 'Board Exam',
+        subtitle: 'Standard timed exam paper',
+        rule: '+1 / 0 · Timed',
+      },
+      {
+        id: 'neet_jee',
+        title: 'NEET / JEE Mock',
+        subtitle: 'NTA negative marking pattern',
+        rule: '+4 / -1 · Timed',
+      },
+      {
+        id: 'ssc',
+        title: 'SSC / Banking',
+        subtitle: '1/4th negative marking',
+        rule: '+2 / -0.5 · Timed',
+      },
+      {
+        id: 'practice',
+        title: 'Practice Mode',
+        subtitle: 'No countdown, relaxed revision',
+        rule: '+1 / 0 · Untimed',
+      },
+      {
+        id: 'custom',
+        title: 'Custom Exam',
+        subtitle: 'Pick your own marks & timer',
+        rule: 'Custom rules',
+      },
+    ];
+
+    return (
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 pb-28 sm:px-6 lg:pb-16">
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onBackToQuizzes}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-purple-500/30 dark:bg-[#110d2e] dark:text-indigo-100 dark:hover:bg-purple-900/40"
+          >
+            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Back</span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShareModalTab('pdf')}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-purple-400 dark:border-purple-500/30 dark:bg-[#110d2e] dark:text-indigo-100"
+            >
+              <FileText className="h-3.5 w-3.5 text-purple-500 dark:text-cyan-400" />
+              <span>Export PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShareModalTab('challenge')}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              <span>Challenge Friend</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Friend Challenge Banner when opened via Challenge Link/Code */}
+        {liveChallenge && (
+          <div className="mb-4 rounded-2xl border border-amber-400/45 bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-purple-500/15 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/20 text-amber-500 dark:text-amber-300">
+                  <Trophy className="h-5 w-5" aria-hidden="true" />
+                </span>
+                <div>
+                  <p className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                    Friend Challenge · Code {liveChallenge.code}
+                  </p>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {liveChallenge.challengerName} challenged you to beat their score!
+                  </p>
+                </div>
+              </div>
+              {liveChallenge.challengerScore && (
+                <div className="rounded-xl bg-black/25 px-3 py-1.5 text-right">
+                  <p className="text-[10px] font-medium text-amber-200">Target Score</p>
+                  <p className="font-mono text-sm font-bold tabular-nums text-white">
+                    {formatMarkValue(liveChallenge.challengerScore.score)} /{' '}
+                    {formatMarkValue(liveChallenge.challengerScore.maxScore)} (
+                    {liveChallenge.challengerScore.scorePercent}%)
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Main Exam Configuration Card */}
+        <section className="glass-card overflow-hidden rounded-3xl border border-slate-200 p-5 shadow-xl sm:p-6 dark:border-purple-500/30">
+          <div className="border-b border-slate-200 pb-4 dark:border-purple-500/20">
+            <p className="text-xs font-medium text-slate-500 dark:text-indigo-200/75">
+              {quiz.subject} · {quiz.questions.length} Questions · Max {formatMarkValue(maxMarks)} Marks
+            </p>
+            <h1 className="mt-1 font-display text-xl font-bold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
+              {quiz.title}
+            </h1>
+          </div>
+
+          {/* Exam Preset Selector */}
+          <div className="mt-5">
+            <div className="mb-2.5 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 font-display text-sm font-bold text-slate-900 dark:text-white">
+                <Award className="h-4 w-4 text-purple-500 dark:text-cyan-400" aria-hidden="true" />
+                <span>Select Exam / Mock Test Mode</span>
+              </h2>
+              {isLockedByChallenge && (
+                <span className="text-[11px] font-medium text-amber-600 dark:text-amber-300">
+                  Locked to challenge rules
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {presets.map((preset) => {
+                const isSelected = markingScheme.presetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={isLockedByChallenge}
+                    onClick={() =>
+                      setMarkingScheme(buildDefaultScheme(preset.id, quiz.questions.length))
+                    }
+                    className={`flex flex-col items-start rounded-2xl border p-3.5 text-left transition-all disabled:opacity-65 ${
+                      isSelected
+                        ? 'btn-selected-red-glow border-rose-400'
+                        : 'border-slate-200 bg-white hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#0d0928] dark:hover:border-cyan-400/50'
+                    }`}
+                  >
+                    <span
+                      className={`text-xs font-bold ${
+                        isSelected ? 'text-white' : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
+                      {preset.title}
+                    </span>
+                    <span
+                      className={`mt-0.5 text-[11px] ${
+                        isSelected ? 'text-rose-100/90' : 'text-slate-500 dark:text-indigo-200/70'
+                      }`}
+                    >
+                      {preset.subtitle}
+                    </span>
+                    <span
+                      className={`mt-2 font-mono text-[11px] font-semibold tabular-nums ${
+                        isSelected ? 'text-amber-200' : 'text-purple-600 dark:text-cyan-300'
+                      }`}
+                    >
+                      {preset.rule}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Fine-Tune Controls (always editable when not locked by a Friend Challenge) */}
+          {!isLockedByChallenge && (
+            <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50/80 p-4 dark:border-purple-500/20 dark:bg-[#0a0720]">
+              <div className="mb-3 flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-indigo-100">
+                <Sliders className="h-3.5 w-3.5 text-purple-500 dark:text-cyan-400" />
+                <span>Timer &amp; Negative Marking Settings</span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {/* Correct Marks */}
+                <div>
+                  <label
+                    htmlFor="exam-correct-marks"
+                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-indigo-200/80"
+                  >
+                    Marks per Correct
+                  </label>
+                  <select
+                    id="exam-correct-marks"
+                    value={markingScheme.correctMarks}
+                    onChange={(e) => {
+                      const val = Number(e.target.value) || 1;
+                      setMarkingScheme((prev) => ({
+                        ...prev,
+                        presetId: 'custom',
+                        label: `Custom (+${formatMarkValue(val)} / ${
+                          prev.negativeMarks > 0 ? `-${formatMarkValue(prev.negativeMarks)}` : '0'
+                        })`,
+                        correctMarks: val,
+                      }));
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/35 dark:bg-[#130e35] dark:text-white"
+                  >
+                    <option value={1}>+1 Mark</option>
+                    <option value={2}>+2 Marks</option>
+                    <option value={4}>+4 Marks (NEET/JEE)</option>
+                  </select>
+                </div>
+
+                {/* Negative Marking */}
+                <div>
+                  <label
+                    htmlFor="exam-negative-marks"
+                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-indigo-200/80"
+                  >
+                    Negative Marking (Wrong)
+                  </label>
+                  <select
+                    id="exam-negative-marks"
+                    value={markingScheme.negativeMarks}
+                    onChange={(e) => {
+                      const val = Number(e.target.value) || 0;
+                      setMarkingScheme((prev) => ({
+                        ...prev,
+                        presetId: 'custom',
+                        label: `Custom (+${formatMarkValue(prev.correctMarks)} / ${
+                          val > 0 ? `-${formatMarkValue(val)}` : '0'
+                        })`,
+                        negativeMarks: val,
+                      }));
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/35 dark:bg-[#130e35] dark:text-white"
+                  >
+                    <option value={0}>No Negative Marking (0)</option>
+                    <option value={0.25}>-0.25 (1/4th Deduction)</option>
+                    <option value={0.33}>-0.33 (1/3rd UPSC/RRB)</option>
+                    <option value={0.5}>-0.50 (SSC/Banking)</option>
+                    <option value={1}>-1.00 (NEET/JEE)</option>
+                  </select>
+                </div>
+
+                {/* Exam Countdown Timer */}
+                <div>
+                  <label
+                    htmlFor="exam-timer-select"
+                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-indigo-200/80"
+                  >
+                    Countdown Timer
+                  </label>
+                  <select
+                    id="exam-timer-select"
+                    value={markingScheme.timerMode === 'untimed' ? 0 : markingScheme.durationMinutes}
+                    onChange={(e) => {
+                      const mins = Number(e.target.value);
+                      if (mins <= 0) {
+                        setMarkingScheme((prev) => ({
+                          ...prev,
+                          timerMode: 'untimed',
+                        }));
+                      } else {
+                        setMarkingScheme((prev) => ({
+                          ...prev,
+                          timerMode: 'timed',
+                          durationMinutes: mins,
+                        }));
+                      }
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/35 dark:bg-[#130e35] dark:text-white"
+                  >
+                    <option value={0}>Untimed (Stopwatch)</option>
+                    <option value={5}>5 Minutes</option>
+                    <option value={10}>10 Minutes</option>
+                    <option value={15}>15 Minutes</option>
+                    <option value={20}>20 Minutes</option>
+                    <option value={30}>30 Minutes</option>
+                    <option value={45}>45 Minutes</option>
+                    <option value={60}>60 Minutes</option>
+                    <option value={90}>90 Minutes</option>
+                    <option value={120}>120 Minutes</option>
+                    {![0, 5, 10, 15, 20, 30, 45, 60, 90, 120].includes(
+                      markingScheme.durationMinutes
+                    ) && (
+                      <option value={markingScheme.durationMinutes}>
+                        {markingScheme.durationMinutes} Minutes (Auto)
+                      </option>
+                    )}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Exam Rules Summary Strip */}
+          <div className="mt-4 grid grid-cols-3 gap-2.5 rounded-2xl border border-slate-200 bg-white p-3.5 text-center dark:border-purple-500/20 dark:bg-[#0c0824]">
+            <div>
+              <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">Marking</p>
+              <p className="mt-0.5 font-mono text-sm font-bold tabular-nums">
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  +{formatMarkValue(markingScheme.correctMarks)}
+                </span>
+                <span className="mx-1 text-slate-400">/</span>
+                <span
+                  className={
+                    markingScheme.negativeMarks > 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-indigo-200'
+                  }
+                >
+                  {markingScheme.negativeMarks > 0
+                    ? `-${formatMarkValue(markingScheme.negativeMarks)}`
+                    : '0'}
+                </span>
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">Time Limit</p>
+              <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                {markingScheme.timerMode === 'timed'
+                  ? `${markingScheme.durationMinutes} min`
+                  : 'Untimed'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">Max Score</p>
+              <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-purple-600 dark:text-cyan-400">
+                {formatMarkValue(maxMarks)}
+              </p>
+            </div>
+          </div>
+
+          {markingScheme.negativeMarks > 0 && (
+            <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-500" aria-hidden="true" />
+              <span>
+                Negative marking active: Each wrong answer deducts{' '}
+                <strong>-{formatMarkValue(markingScheme.negativeMarks)}</strong> marks. Skipped
+                questions carry 0 penalty. Answers reveal after final submission.
+              </span>
+            </div>
+          )}
+
+          {/* Start CTA */}
+          <button
+            type="button"
+            onClick={handleStartExam}
+            className="start-studying-card mt-5 flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl px-5 py-3.5 font-display text-base font-bold text-white shadow-lg transition active:scale-[0.99]"
+          >
+            <Play className="h-5 w-5 fill-current" aria-hidden="true" />
+            <span>
+              {liveChallenge
+                ? 'Accept Challenge & Start Test'
+                : markingScheme.timerMode === 'timed'
+                  ? 'Start Timed Mock Test'
+                  : 'Start Practice Quiz'}
+            </span>
+          </button>
+        </section>
+
+        {shareModalTab && (
+          <QuizShareExportModal
+            quiz={quiz}
+            initialTab={shareModalTab}
+            userName={userName}
+            markingScheme={markingScheme}
+            onClose={() => setShareModalTab(null)}
+          />
+        )}
+      </div>
+    );
+  }
+
   const fontStyle = FONT_SIZE_STEPS[fontStep];
-  const isRedTimer = timerMode === 'timed' && remainingSeconds < 5 * 60;
-  const isAmberTimer = timerMode === 'timed' && !isRedTimer && remainingSeconds < 10 * 60;
+  const isRedTimer =
+    markingScheme.timerMode === 'timed' &&
+    remainingSeconds < Math.min(300, Math.max(60, Math.round(totalExamSeconds * 0.15)));
+  const isAmberTimer =
+    markingScheme.timerMode === 'timed' &&
+    !isRedTimer &&
+    remainingSeconds < Math.round(totalExamSeconds * 0.3);
 
   const timerColorClass = isRedTimer
-    ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300'
+    ? 'border-red-400 bg-red-50 text-red-700 dark:border-red-700 dark:bg-red-950/70 dark:text-red-300'
     : isAmberTimer
       ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
       : 'border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100';
@@ -403,7 +911,7 @@ export function QuizRunner({
         </div>
       </div>
 
-      {/* Filter Pills: All, Topic/Subject, Marked, Unanswered */}
+      {/* Filter Controls */}
       <div className="space-y-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
@@ -426,7 +934,7 @@ export function QuizRunner({
               className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                 paletteFilter === f.id
                   ? 'bg-slate-900 text-white dark:bg-blue-600 dark:text-white'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 dark:bg-slate-950 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'
               }`}
             >
               {f.label}
@@ -501,9 +1009,8 @@ export function QuizRunner({
     <div className="flex min-h-full flex-col bg-white dark:bg-slate-950">
       {/* Top Sticky NTA / Board Exam Header */}
       <div className="sticky top-0 z-20 flex flex-col gap-2 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 sm:px-6 sm:py-2.5 dark:border-slate-800 dark:bg-slate-950/95">
-        {/* Row 1 on mobile: Quiz Title + Attempt Counter + Mobile Submit Test */}
         <div className="flex min-w-0 items-center justify-between gap-2 sm:justify-start sm:gap-3">
-          <h1 className="truncate font-display text-sm font-semibold text-slate-900 sm:text-base dark:text-slate-50 max-w-[220px] sm:max-w-[280px]">
+          <h1 className="max-w-[220px] truncate font-display text-sm font-semibold text-slate-900 sm:max-w-[280px] sm:text-base dark:text-slate-50">
             {quiz.title}
           </h1>
           <span className="hidden font-mono text-xs font-medium tabular-nums text-slate-600 md:inline dark:text-slate-300">
@@ -519,47 +1026,24 @@ export function QuizRunner({
           </button>
         </div>
 
-        {/* Row 2 on mobile / Right cluster on desktop: Timer Toggle + Live Clock + A-/A+ + Palette + Desktop Submit */}
         <div className="flex items-center justify-between gap-1.5 sm:justify-end sm:gap-2">
           <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* Compact Timed / Untimed Toggle */}
-            <div
-              role="group"
-              aria-label="Timer mode"
-              className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-slate-900"
-            >
-              <button
-                type="button"
-                onClick={() => setTimerMode('timed')}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  timerMode === 'timed'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-              >
-                Timed
-              </button>
-              <button
-                type="button"
-                onClick={() => setTimerMode('untimed')}
-                className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  timerMode === 'untimed'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-              >
-                Untimed
-              </button>
-            </div>
+            <span className="hidden text-[11px] font-semibold text-slate-500 sm:inline dark:text-indigo-200/75">
+              {markingScheme.label}
+            </span>
 
             {/* Live Countdown / Elapsed Clock */}
             <div
-              aria-label={timerMode === 'timed' ? 'Time remaining' : 'Time elapsed'}
+              aria-label={
+                markingScheme.timerMode === 'timed' ? 'Time remaining' : 'Time elapsed'
+              }
               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-xs font-semibold tabular-nums sm:gap-1.5 sm:px-2.5 sm:py-1.5 ${timerColorClass}`}
             >
               <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>
-                {timerMode === 'timed' ? formatClock(remainingSeconds) : formatClock(elapsedSeconds)}
+                {markingScheme.timerMode === 'timed'
+                  ? formatClock(remainingSeconds)
+                  : formatClock(elapsedSeconds)}
               </span>
             </div>
           </div>
@@ -621,18 +1105,21 @@ export function QuizRunner({
         <div className="flex min-w-0 flex-1 flex-col justify-between px-4 py-6 sm:px-8">
           {currentQuestion && (
             <div className="mx-auto w-full max-w-3xl">
-              {/* Meta Bar: Question X / N, Subject/Topic Badge, Marking Scheme */}
+              {/* Meta Bar: Question X / N, Subject/Topic, Dynamic Marking Scheme */}
               <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3.5 dark:border-slate-800">
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
                   <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-50">
                     Question {currentIndex + 1} / {quiz.questions.length}
                   </span>
-                  <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 font-medium text-blue-700 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300">
-                    {quiz.subject} · {currentQuestion.conceptTag}
+                  <span className="text-slate-400" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-medium text-blue-700 dark:text-cyan-300">
+                    {quiz.subject} / {currentQuestion.conceptTag}
                   </span>
                   {markedIds.has(currentQuestion.id) && (
                     <span className="font-medium text-purple-700 dark:text-purple-400">
-                      Marked for Review
+                      · Marked for Review
                     </span>
                   )}
                 </div>
@@ -640,10 +1127,21 @@ export function QuizRunner({
                 <div className="flex items-center gap-3 text-xs">
                   <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
                     <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                      Correct: +1
+                      Correct: +{formatMarkValue(markingScheme.correctMarks)}
                     </span>
                     <span className="mx-1.5 text-slate-300 dark:text-slate-700">|</span>
-                    <span>Wrong: 0</span>
+                    <span
+                      className={
+                        markingScheme.negativeMarks > 0
+                          ? 'font-semibold text-rose-600 dark:text-rose-400'
+                          : ''
+                      }
+                    >
+                      Wrong:{' '}
+                      {markingScheme.negativeMarks > 0
+                        ? `-${formatMarkValue(markingScheme.negativeMarks)}`
+                        : '0'}
+                    </span>
                   </span>
 
                   <button
@@ -669,7 +1167,7 @@ export function QuizRunner({
                 </div>
               </div>
 
-              {/* Hindi Question Text (Devanagari Typography) */}
+              {/* Question Text */}
               <h2
                 className={`font-devanagari font-semibold text-slate-900 dark:text-slate-50 ${fontStyle.question}`}
               >
@@ -680,7 +1178,7 @@ export function QuizRunner({
                 Source: {currentQuestion.sourceLabel}
               </p>
 
-              {/* 4 Full-Width Clickable Hindi Option Cards (A, B, C, D) */}
+              {/* 4 Full-Width Clickable Option Cards (A, B, C, D) */}
               <div
                 className="mt-6 space-y-3"
                 role="radiogroup"
@@ -772,7 +1270,9 @@ export function QuizRunner({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
               >
                 <span>
-                  {currentIndex < quiz.questions.length - 1 ? 'Save & Next' : 'Save & Review Submit'}
+                  {currentIndex < quiz.questions.length - 1
+                    ? 'Save & Next'
+                    : 'Save & Review Submit'}
                 </span>
                 <ChevronRight className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -791,7 +1291,11 @@ export function QuizRunner({
 
       {/* Mobile Question Palette Slide-Over Drawer */}
       {mobilePaletteOpen && (
-        <div className="fixed inset-0 z-40 flex justify-end lg:hidden" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-40 flex justify-end lg:hidden"
+          role="dialog"
+          aria-modal="true"
+        >
           <div
             className="fixed inset-0 bg-slate-950/55 backdrop-blur-[1px]"
             onClick={() => setMobilePaletteOpen(false)}
@@ -819,7 +1323,14 @@ export function QuizRunner({
               Submit Test?
             </h2>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-              Review your attempt summary before finalizing. You will immediately see your score report and detailed Hindi explanations.
+              Review your attempt summary before finalizing. Marking scheme:{' '}
+              <strong>
+                +{formatMarkValue(markingScheme.correctMarks)} /{' '}
+                {markingScheme.negativeMarks > 0
+                  ? `-${formatMarkValue(markingScheme.negativeMarks)}`
+                  : '0'}
+              </strong>
+              .
             </p>
 
             <div className="mt-5 grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-950/60">

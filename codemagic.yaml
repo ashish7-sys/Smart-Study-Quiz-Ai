@@ -155,6 +155,10 @@ workflows:
 
           echo "Verifying final signed APK certificate and signature integrity..."
           "$APKSIGNER" verify --verbose --print-certs "$FINAL_APK"
+          echo "-------------------------------------------------------------------"
+          echo "Firebase Android App SHA-1 Fingerprint (Package: com.studyquiz.ai):"
+          keytool -printcert -jarfile "$FINAL_APK" | grep -iE "SHA1:|SHA256:" || true
+          echo "-------------------------------------------------------------------"
           ls -lh "$FINAL_APK"
 
       - name: Auto-publish signed APK to GitHub Releases for instant In-App Updates

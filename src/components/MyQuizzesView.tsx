@@ -1,27 +1,36 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   BookOpen,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  FileText,
   Globe,
+  Loader2,
   Pencil,
   Pin,
   Plus,
   Search,
   Trash2,
+  Trophy,
   User,
   Users,
+  X,
 } from 'lucide-react';
-import type { QuizFile } from '../types';
+import type { FriendChallenge, QuizFile } from '../types';
+import { api } from '../services/api';
+import { QuizShareExportModal } from './QuizShareExportModal';
 
 interface MyQuizzesViewProps {
   quizzes: QuizFile[];
+  userName?: string | null;
   autoShareEnabled: boolean;
   onSelectQuiz: (quizId: string) => void;
   onViewPerformance: (quizId: string) => void;
   onNewSession: () => void;
+  onOpenFriendChallenge: (challenge: FriendChallenge) => void;
   onRenameQuiz: (quizId: string, newTitle: string) => Promise<void>;
   onTogglePinQuiz: (quizId: string, pinned: boolean) => Promise<void>;
   onToggleShareQuiz: (quizId: string, isShared: boolean) => Promise<void>;
@@ -42,10 +51,12 @@ function formatUpdatedLabel(iso: string): string {
 
 export function MyQuizzesView({
   quizzes,
+  userName,
   autoShareEnabled,
   onSelectQuiz,
   onViewPerformance,
   onNewSession,
+  onOpenFriendChallenge,
   onRenameQuiz,
   onTogglePinQuiz,
   onToggleShareQuiz,
@@ -60,6 +71,14 @@ export function MyQuizzesView({
   const [draftTitle, setDraftTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [cloningId, setCloningId] = useState<string | null>(null);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [joinInput, setJoinInput] = useState('');
+  const [joinLoading, setJoinLoading] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [shareModal, setShareModal] = useState<{
+    quiz: QuizFile;
+    tab: 'pdf' | 'challenge';
+  } | null>(null);
 
   // Strictly show AI-generated personal quizzes (Camera, Photos, Screen Study, Orb, AI Chat) — never Weak Bank practice sessions
   const myQuizzes = useMemo(
@@ -144,6 +163,41 @@ export function MyQuizzesView({
     }
   };
 
+  const handleJoinChallengeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = joinInput.trim();
+    if (!raw) {
+      setJoinError('Enter a challenge code (e.g. SQ-7K9P2M) or paste a challenge link.');
+      return;
+    }
+    let code = raw;
+    try {
+      if (raw.includes('challenge=')) {
+        const match = raw.match(/[?&]challenge=([A-Za-z0-9-]+)/i);
+        if (match?.[1]) code = match[1];
+      }
+    } catch {
+      // Fall back to raw code
+    }
+    code = code.trim().toUpperCase();
+    setJoinLoading(true);
+    setJoinError(null);
+    try {
+      const challenge = await api.getFriendChallenge(code);
+      setJoinOpen(false);
+      setJoinInput('');
+      onOpenFriendChallenge(challenge);
+    } catch (err) {
+      setJoinError(
+        err instanceof Error
+          ? err.message
+          : 'Challenge not found. Check the code and try again.'
+      );
+    } finally {
+      setJoinLoading(false);
+    }
+  };
+
   return (
     <div className="mx-auto w-full max-w-5xl px-4 pt-4 pb-28 sm:px-6 lg:px-8 lg:pb-24">
       {/* Page Header */}
@@ -153,19 +207,95 @@ export function MyQuizzesView({
             Quiz Library
           </h1>
           <p className="mt-0.5 text-xs text-slate-600 dark:text-indigo-200/75 sm:text-sm">
-            Click any quiz file to open the Hindi CBT Exam interface directly.
+            Open any quiz for Exam Mode, export clean PDFs, or challenge friends.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onNewSession}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)] hover:from-purple-500 hover:to-indigo-500 whitespace-nowrap"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          <span>New Study Session</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setJoinOpen((prev) => !prev);
+              setJoinError(null);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/45 bg-amber-500/15 px-3 py-2.5 text-xs font-semibold text-amber-700 hover:bg-amber-500/25 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25 whitespace-nowrap"
+          >
+            <Trophy className="h-4 w-4" aria-hidden="true" />
+            <span>Join Challenge</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onNewSession}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)] hover:from-purple-500 hover:to-indigo-500 whitespace-nowrap"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>New Study Session</span>
+          </button>
+        </div>
       </div>
+
+      {/* Join Friend Challenge Bar */}
+      {joinOpen && (
+        <form
+          onSubmit={(e) => void handleJoinChallengeSubmit(e)}
+          className="mb-4 rounded-2xl border border-amber-500/35 bg-amber-50/70 p-3.5 dark:border-amber-400/30 dark:bg-[#19112c]"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
+              <Trophy className="h-4 w-4 text-amber-500" aria-hidden="true" />
+              <span>Join a Friend&apos;s Challenge</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setJoinOpen(false);
+                setJoinError(null);
+              }}
+              aria-label="Close join challenge"
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-200/70 dark:text-indigo-200/70 dark:hover:bg-purple-900/40"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              value={joinInput}
+              onChange={(e) => {
+                setJoinInput(e.target.value);
+                if (joinError) setJoinError(null);
+              }}
+              placeholder="Enter code (e.g. SQ-7K9P2M) or paste challenge link"
+              aria-label="Friend challenge code or link"
+              className="w-full flex-1 rounded-xl border border-amber-400/40 bg-white px-3.5 py-2.5 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-amber-500 focus:outline-none dark:border-amber-400/30 dark:bg-[#0d0924] dark:text-white dark:placeholder:text-indigo-300/50"
+            />
+            <button
+              type="submit"
+              disabled={joinLoading}
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:from-amber-400 hover:to-rose-500 disabled:opacity-60 whitespace-nowrap"
+            >
+              {joinLoading ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Loading...</span>
+                </>
+              ) : (
+                <>
+                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Open Challenge</span>
+                </>
+              )}
+            </button>
+          </div>
+          {joinError && (
+            <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-300">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{joinError}</span>
+            </p>
+          )}
+        </form>
+      )}
 
       {/* TWO PRIMARY SWITCHER BUTTONS BELOW HEADER: "My Quizzes" (auto-selected) & "Others' Quizzes" */}
       <div
@@ -463,6 +593,25 @@ export function MyQuizzesView({
                         <Globe className="h-3.5 w-3.5" />
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() => setShareModal({ quiz, tab: 'pdf' })}
+                        aria-label={`Export ${quiz.title} as PDF`}
+                        title="Export PDF"
+                        className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-indigo-600 dark:text-indigo-200/70 dark:hover:bg-purple-900/40 dark:hover:text-cyan-300"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShareModal({ quiz, tab: 'challenge' })}
+                        aria-label={`Challenge friends with ${quiz.title}`}
+                        title="Challenge Friends"
+                        className="rounded-lg p-2 text-slate-500 hover:bg-amber-50 hover:text-amber-600 dark:text-indigo-200/70 dark:hover:bg-amber-900/30 dark:hover:text-amber-300"
+                      >
+                        <Trophy className="h-3.5 w-3.5" />
+                      </button>
+
                       {isDeleting ? (
                         <div className="flex items-center gap-1">
                           <button
@@ -496,15 +645,35 @@ export function MyQuizzesView({
                       )}
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={cloningId === quiz.id}
-                      onClick={(e) => void handleClone(quiz.id, e)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-purple-400 hover:text-purple-600 disabled:opacity-50 dark:border-purple-500/30 dark:text-indigo-200 dark:hover:border-cyan-400 dark:hover:text-cyan-300"
-                    >
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{cloningId === quiz.id ? 'Saving...' : 'Save to My Quizzes'}</span>
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={cloningId === quiz.id}
+                        onClick={(e) => void handleClone(quiz.id, e)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-purple-400 hover:text-purple-600 disabled:opacity-50 dark:border-purple-500/30 dark:text-indigo-200 dark:hover:border-cyan-400 dark:hover:text-cyan-300"
+                      >
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{cloningId === quiz.id ? 'Saving...' : 'Save'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShareModal({ quiz, tab: 'pdf' })}
+                        aria-label={`Export ${quiz.title} as PDF`}
+                        title="Export PDF"
+                        className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-indigo-600 dark:text-indigo-200/70 dark:hover:bg-purple-900/40 dark:hover:text-cyan-300"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShareModal({ quiz, tab: 'challenge' })}
+                        aria-label={`Challenge friends with ${quiz.title}`}
+                        title="Challenge Friends"
+                        className="rounded-lg p-2 text-slate-500 hover:bg-amber-50 hover:text-amber-600 dark:text-indigo-200/70 dark:hover:bg-amber-900/30 dark:hover:text-amber-300"
+                      >
+                        <Trophy className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   )}
 
                   <button
@@ -512,7 +681,7 @@ export function MyQuizzesView({
                     onClick={() => onSelectQuiz(quiz.id)}
                     className="inline-flex items-center gap-1 rounded-xl bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-500 whitespace-nowrap"
                   >
-                    <span>Start CBT Quiz</span>
+                    <span>Start Exam</span>
                     <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
@@ -520,6 +689,15 @@ export function MyQuizzesView({
             );
           })}
         </div>
+      )}
+
+      {shareModal && (
+        <QuizShareExportModal
+          quiz={shareModal.quiz}
+          initialTab={shareModal.tab}
+          userName={userName}
+          onClose={() => setShareModal(null)}
+        />
       )}
     </div>
   );

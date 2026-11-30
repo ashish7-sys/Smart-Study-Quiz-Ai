@@ -15,6 +15,7 @@ import {
   GraduationCap,
   HelpCircle,
   Image as ImageIcon,
+  Languages,
   Lightbulb,
   Loader2,
   PlusCircle,
@@ -30,6 +31,7 @@ import type { QuizFile, QuizQuestion, SourceType, StudyProfileStats } from '../t
 import {
   QUESTION_COUNT_OPTIONS,
   STUDY_CLASSES,
+  STUDY_LANGUAGES,
   STUDY_SUBJECTS,
   getChaptersForSubjectAndClass,
 } from '../data/curriculumCatalog';
@@ -136,6 +138,8 @@ export function StudyCaptureWorkspace({
   const [customChapter, setCustomChapter] = useState<string>('');
   const [questionCountOption, setQuestionCountOption] = useState<string>('10');
   const [customQuestionCount, setCustomQuestionCount] = useState<string>('25');
+  const [language, setLanguage] = useState<string>('Hindi');
+  const [customLanguage, setCustomLanguage] = useState<string>('');
 
   const [generatingQuiz, setGeneratingQuiz] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
@@ -552,6 +556,7 @@ export function StudyCaptureWorkspace({
     const effectiveSubject = subject === 'Other' ? customSubject.trim() : subject;
     const effectiveClass = studentClass === 'Other' ? customClass.trim() : studentClass;
     const effectiveChapter = chapter === 'Other' ? customChapter.trim() : chapter;
+    const effectiveLanguage = language === 'Other' ? customLanguage.trim() : language;
     const parsedCount =
       questionCountOption === 'Other'
         ? Number.parseInt(customQuestionCount, 10)
@@ -569,6 +574,10 @@ export function StudyCaptureWorkspace({
       setGenerateError('Please enter your custom Chapter name.');
       return;
     }
+    if (!effectiveLanguage) {
+      setGenerateError('Please enter your custom Language.');
+      return;
+    }
     if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 100) {
       setGenerateError('Please enter a valid number of questions between 1 and 100.');
       return;
@@ -581,6 +590,7 @@ export function StudyCaptureWorkspace({
         studentClass: effectiveClass,
         chapter: effectiveChapter,
         questionCount: parsedCount,
+        language: effectiveLanguage,
         availableChapters: chapterOptions,
       });
 
@@ -592,8 +602,8 @@ export function StudyCaptureWorkspace({
       const { quiz, stats } = api.saveNewQuizWithQuestions({
         title: res.suggestedTitle,
         subject: res.detectedSubject || effectiveSubject,
-        language: res.detectedLanguage || 'auto',
-        sourceSummary: `AI Quiz · ${effectiveClass} · ${effectiveSubject} · ${effectiveChapter}`,
+        language: res.detectedLanguage || effectiveLanguage,
+        sourceSummary: `AI Quiz · ${effectiveClass} · ${effectiveSubject} · ${effectiveChapter} · ${effectiveLanguage}`,
         questions: res.questions,
       });
 
@@ -1093,7 +1103,7 @@ export function StudyCaptureWorkspace({
                 <h2 className="font-display text-lg font-bold text-white">Create a Quiz</h2>
               </div>
               <p className="mt-2 max-w-xs text-xs leading-relaxed text-rose-100/80 sm:text-sm">
-                Generate a quiz with your preferred subject, class and chapter.
+                Generate a quiz with your preferred subject, class, chapter and language.
               </p>
             </div>
             <CrimsonTargetGraphic className="-mt-1 h-16 w-16 shrink-0" />
@@ -1265,6 +1275,48 @@ export function StudyCaptureWorkspace({
                   value={customQuestionCount}
                   onChange={(e) => setCustomQuestionCount(e.target.value)}
                   placeholder="Enter number of questions (1 – 100)"
+                  className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
+                />
+              )}
+            </div>
+
+            {/* 5. SELECT LANGUAGE (Default: Hindi) */}
+            <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="study-language-select"
+                  className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                >
+                  <Languages className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                  <span>Select Language</span>
+                </label>
+
+                <div className="relative min-w-0 flex-1 max-w-[56%]">
+                  <select
+                    id="study-language-select"
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
+                    className="w-full appearance-none bg-transparent py-1 pr-6 text-right text-xs font-semibold text-rose-100 focus:outline-none sm:text-sm"
+                  >
+                    {STUDY_LANGUAGES.map((lang) => (
+                      <option key={lang} value={lang} className="bg-[#18040c] text-white">
+                        {lang}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-rose-300"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              {language === 'Other' && (
+                <input
+                  type="text"
+                  value={customLanguage}
+                  onChange={(e) => setCustomLanguage(e.target.value)}
+                  placeholder="Enter custom language (e.g., Bhojpuri, Nepali, Kannada, French)"
                   className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
                 />
               )}

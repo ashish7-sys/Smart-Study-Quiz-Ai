@@ -19,6 +19,7 @@ const javaFiles = [
   'FloatingOverlayPlugin.java',
   'FloatingOverlayService.java',
   'AppUpdaterPlugin.java',
+  'GoogleAuthPlugin.java',
 ];
 
 for (const fileName of javaFiles) {
@@ -78,22 +79,41 @@ if (!xml.includes('android:scheme="com.studyquiz.ai"')) {
 fs.writeFileSync(manifestPath, xml, 'utf8');
 console.log('Patched AndroidManifest.xml with overlay, MediaProjection foreground service, Google Auth deep link, and in-app update install permissions.');
 
-// Sync Android app versionCode & versionName from public/version.json so installed APK matches the manifest
+// Sync Android app versionCode/versionName AND inject Native Google Sign-In (Credential Manager) dependencies
 const versionJsonPath = path.join(rootDir, 'public', 'version.json');
 const appBuildGradlePath = path.join(rootDir, 'android', 'app', 'build.gradle');
-if (fs.existsSync(versionJsonPath) && fs.existsSync(appBuildGradlePath)) {
-  const versionMeta = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
-  const targetVersionCode = Number(versionMeta.versionCode);
-  const targetVersionName = String(versionMeta.versionName || '').trim();
+if (fs.existsSync(appBuildGradlePath)) {
   let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
-  if (Number.isInteger(targetVersionCode) && targetVersionCode > 0) {
-    gradle = gradle.replace(/\bversionCode\s+\d+/, `versionCode ${targetVersionCode}`);
+
+  if (fs.existsSync(versionJsonPath)) {
+    const versionMeta = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
+    const targetVersionCode = Number(versionMeta.versionCode);
+    const targetVersionName = String(versionMeta.versionName || '').trim();
+    if (Number.isInteger(targetVersionCode) && targetVersionCode > 0) {
+      gradle = gradle.replace(/\bversionCode\s+\d+/, `versionCode ${targetVersionCode}`);
+    }
+    if (targetVersionName) {
+      gradle = gradle.replace(/\bversionName\s+"[^"]*"/, `versionName "${targetVersionName}"`);
+    }
+    console.log(`Synced android/app/build.gradle -> versionName "${targetVersionName}", versionCode ${targetVersionCode}`);
   }
-  if (targetVersionName) {
-    gradle = gradle.replace(/\bversionName\s+"[^"]*"/, `versionName "${targetVersionName}"`);
+
+  const nativeGoogleDeps = [
+    'implementation "androidx.credentials:credentials:1.5.0"',
+    'implementation "androidx.credentials:credentials-play-services-auth:1.5.0"',
+    'implementation "com.google.android.libraries.identity.googleid:googleid:1.1.1"',
+  ];
+
+  const missingDeps = nativeGoogleDeps.filter((dep) => !gradle.includes(dep));
+  if (missingDeps.length > 0 && gradle.includes('dependencies {')) {
+    gradle = gradle.replace(
+      'dependencies {',
+      `dependencies {\n    ${missingDeps.join('\n    ')}`
+    );
+    console.log('Injected Jetpack Credential Manager + Google ID dependencies into android/app/build.gradle.');
   }
+
   fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
-  console.log(`Synced android/app/build.gradle -> versionName "${targetVersionName}", versionCode ${targetVersionCode}`);
 }
 
 const nativeResDir = path.join(nativeSourceDir, 'res');

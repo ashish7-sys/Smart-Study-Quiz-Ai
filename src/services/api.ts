@@ -726,6 +726,7 @@ export const api = {
     studentClass: string;
     chapter: string;
     questionCount: number;
+    language?: string;
     availableChapters?: string[];
   }): Promise<{
     questions: QuizQuestion[];
@@ -746,7 +747,8 @@ export const api = {
       if (!is404) throw err;
 
       const currentProfile = localOfflineStore.listQuizzes().stats;
-      const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Avoid duplicate questions and include verified answers and explanations.`;
+      const targetLang = (payload.language || 'Hindi').trim();
+      const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Language: Write ALL questions, options, answers, and explanations strictly in ${targetLang}. Avoid duplicate questions and include verified answers and explanations.`;
       const chatRes = await requestAiJson<{
         createdQuiz: QuizFile | null;
         reply: string;
@@ -773,7 +775,7 @@ export const api = {
             ? `${payload.subject} (${payload.studentClass}) – Full Syllabus`
             : `${payload.chapter} (${payload.studentClass})`,
         detectedSubject: payload.subject,
-        detectedLanguage: quiz.language || 'auto',
+        detectedLanguage: quiz.language || targetLang,
         summary: chatRes.reply || `Generated ${quiz.questions.length} questions.`,
         modelUsed: chatRes.modelUsed,
         modelLabel: chatRes.modelLabel,
@@ -927,5 +929,102 @@ export const api = {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
+  },
+
+  buildChallengeShareUrl(code: string): string {
+    const cleanCode = code.trim().toUpperCase();
+    if (
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      /^https?:\/\//i.test(window.location.origin) &&
+      !window.location.hostname.includes('localhost')
+    ) {
+      return `${window.location.origin}/?challenge=${encodeURIComponent(cleanCode)}`;
+    }
+    const base = getActiveApiBaseUrl() || DEFAULT_PRODUCTION_API_URL;
+    return `${base.replace(/\/+$/, '')}/?challenge=${encodeURIComponent(cleanCode)}`;
+  },
+
+  async createFriendChallenge(payload: {
+    quiz: QuizFile;
+    challengerName: string;
+    markingScheme: import('../types').ExamMarkingScheme;
+    challengerScore?: {
+      score: number;
+      maxScore: number;
+      scorePercent: number;
+      accuracyPercent: number;
+      durationSeconds: number;
+    } | null;
+  }): Promise<{ challenge: import('../types').FriendChallenge; shareUrl: string }> {
+    const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+      '/api/challenges',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+    try {
+      window.localStorage.setItem(
+        `sq_challenge_${res.challenge.code}`,
+        JSON.stringify(res.challenge)
+      );
+    } catch {
+      // ignore storage quota
+    }
+    return {
+      challenge: res.challenge,
+      shareUrl: api.buildChallengeShareUrl(res.challenge.code),
+    };
+  },
+
+  async getFriendChallenge(code: string): Promise<import('../types').FriendChallenge> {
+    const clean = code.trim().toUpperCase();
+    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
+    try {
+      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+        `/api/challenges/${encodeURIComponent(normalized)}`,
+        { method: 'GET' }
+      );
+      return res.challenge;
+    } catch (err) {
+      try {
+        const cached =
+          window.localStorage.getItem(`sq_challenge_${normalized}`) ??
+          window.localStorage.getItem(`sq_challenge_${clean}`);
+        if (cached) {
+          return JSON.parse(cached) as import('../types').FriendChallenge;
+        }
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  },
+
+  async submitChallengeScore(
+    code: string,
+    entry: {
+      playerName: string;
+      score: number;
+      maxScore: number;
+      scorePercent: number;
+      accuracyPercent: number;
+      durationSeconds: number;
+    }
+  ): Promise<import('../types').FriendChallenge | null> {
+    try {
+      const clean = code.trim().toUpperCase();
+      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+        `/api/challenges/${encodeURIComponent(clean)}/score`,
+        {
+          method: 'POST',
+          body: JSON.stringify(entry),
+        }
+      );
+      return res.challenge;
+    } catch {
+      return null;
+    }
   },
 };

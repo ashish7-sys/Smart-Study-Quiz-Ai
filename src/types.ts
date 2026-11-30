@@ -97,6 +97,44 @@ export interface QuizFile {
   updatedAt: string;
 }
 
+export type ExamPresetId = 'practice' | 'board' | 'ssc' | 'neet_jee' | 'custom';
+
+export interface ExamMarkingScheme {
+  presetId: ExamPresetId;
+  label: string;
+  correctMarks: number;
+  negativeMarks: number;
+  timerMode: 'timed' | 'untimed';
+  durationMinutes: number;
+  instantFeedback?: boolean;
+}
+
+export interface ChallengeLeaderboardEntry {
+  playerName: string;
+  score: number;
+  maxScore: number;
+  scorePercent: number;
+  accuracyPercent: number;
+  durationSeconds: number;
+  completedAt: string;
+}
+
+export interface FriendChallenge {
+  code: string;
+  challengerName: string;
+  challengerScore?: {
+    score: number;
+    maxScore: number;
+    scorePercent: number;
+    accuracyPercent: number;
+    durationSeconds: number;
+  } | null;
+  markingScheme: ExamMarkingScheme;
+  quiz: QuizFile;
+  leaderboard: ChallengeLeaderboardEntry[];
+  createdAt: string;
+}
+
 export type ModelPoolId =
   | 'vision_quiz'
   | 'text_high_quota'

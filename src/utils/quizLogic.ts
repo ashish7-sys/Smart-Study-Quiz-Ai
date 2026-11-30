@@ -67,6 +67,11 @@ export function deduplicateQuestions<T extends { question: string }>(
 
 export interface CbtEvaluationResult {
   score: number;
+  maxScore: number;
+  positiveMarks: number;
+  penaltyMarks: number;
+  correctMarksPerQuestion: number;
+  negativeMarksPerQuestion: number;
   correctCount: number;
   wrongCount: number;
   skippedCount: number;
@@ -89,15 +94,30 @@ export function getPerformanceGrade(
   return 'Needs Improvement';
 }
 
+export function formatMarkValue(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/0$/, '');
+}
+
 /**
- * Evaluates a CBT quiz attempt (+1 for correct, 0 for wrong/skipped)
- * and builds per-topic breakdown for charts & analytics.
+ * Evaluates a CBT quiz attempt with optional positive & negative marking
+ * (defaults to +1 for correct, 0 for wrong/skipped) and builds per-topic breakdown.
  */
 export function evaluateCbtQuiz(
   questions: QuizQuestion[],
   selectedAnswers: Record<string, number>,
-  quizSubject: string
+  quizSubject: string,
+  markingScheme?: { correctMarks: number; negativeMarks: number }
 ): CbtEvaluationResult {
+  const correctMarksPerQuestion =
+    markingScheme && Number.isFinite(markingScheme.correctMarks) && markingScheme.correctMarks > 0
+      ? markingScheme.correctMarks
+      : 1;
+  const negativeMarksPerQuestion =
+    markingScheme && Number.isFinite(markingScheme.negativeMarks) && markingScheme.negativeMarks >= 0
+      ? markingScheme.negativeMarks
+      : 0;
+
   let correctCount = 0;
   let wrongCount = 0;
   let skippedCount = 0;
@@ -135,12 +155,22 @@ export function evaluateCbtQuiz(
 
   const attemptedCount = correctCount + wrongCount;
   const totalCount = questions.length;
-  const scorePercent = totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
+  const positiveMarks = Math.round(correctCount * correctMarksPerQuestion * 100) / 100;
+  const penaltyMarks = Math.round(wrongCount * negativeMarksPerQuestion * 100) / 100;
+  const netScore = Math.round((positiveMarks - penaltyMarks) * 100) / 100;
+  const maxScore = Math.round(totalCount * correctMarksPerQuestion * 100) / 100;
+  const scorePercent =
+    maxScore > 0 ? Math.max(0, Math.min(100, Math.round((netScore / maxScore) * 100))) : 0;
   const accuracyPercent =
     attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
 
   return {
-    score: correctCount,
+    score: netScore,
+    maxScore,
+    positiveMarks,
+    penaltyMarks,
+    correctMarksPerQuestion,
+    negativeMarksPerQuestion,
     correctCount,
     wrongCount,
     skippedCount,

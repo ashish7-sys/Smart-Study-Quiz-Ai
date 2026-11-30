@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(FloatingOverlayPlugin.class);
         registerPlugin(AppUpdaterPlugin.class);
+        registerPlugin(GoogleAuthPlugin.class);
         super.onCreate(savedInstanceState);
         FloatingOverlayPlugin.handleAuthDeepLink(getIntent());
     }

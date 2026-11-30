@@ -33,6 +33,23 @@ export const QUESTION_COUNT_OPTIONS = ['5', '10', '15', '20', '30', '50', 'Other
 
 export type QuestionCountOption = (typeof QUESTION_COUNT_OPTIONS)[number];
 
+export const STUDY_LANGUAGES = [
+  'Hindi',
+  'English',
+  'Hinglish',
+  'Sanskrit',
+  'Urdu',
+  'Bengali',
+  'Marathi',
+  'Tamil',
+  'Telugu',
+  'Gujarati',
+  'Punjabi',
+  'Other',
+] as const;
+
+export type StudyLanguageOption = (typeof STUDY_LANGUAGES)[number];
+
 const CHAPTER_CATALOG: Record<string, Record<string, string[]>> = {
   Mathematics: {
     'Class 6': [

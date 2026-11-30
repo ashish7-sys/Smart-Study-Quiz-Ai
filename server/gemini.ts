@@ -2535,8 +2535,10 @@ export async function generateStructuredQuizWithGemini(input: {
   const count = Math.min(100, Math.max(1, Math.round(input.questionCount || 10)));
   const isAllChapters = /^all\s+chapters?$/i.test(cleanChapter);
 
+  const cleanLanguage = (input.languageHint || '').trim();
   const isHindiSubject =
     /^hindi$/i.test(cleanSubject) || /[\u0900-\u097F]/.test(`${cleanSubject} ${cleanChapter}`);
+  const effectiveLanguage = cleanLanguage || (isHindiSubject ? 'Hindi' : 'English');
 
   const chapterScopeLine = isAllChapters
     ? `Scope: ALL CHAPTERS of ${cleanSubject} for ${cleanClass}.${
@@ -2549,11 +2551,13 @@ export async function generateStructuredQuizWithGemini(input: {
       }`
     : `Scope: Focus strictly on the chapter/topic "${cleanChapter}" of ${cleanSubject} (${cleanClass}).`;
 
-  const languageDirective = isHindiSubject
-    ? 'Language: Write ALL questions, 4 options, explanations, hints, and flashcards in natural, accurate Hindi (Devanagari script).'
-    : input.languageHint
-      ? `Language: Write all questions, options, explanations, hints, and flashcards in ${input.languageHint}.`
-      : 'Language: Write all questions, options, explanations, hints, and flashcards in clear, exam-grade English (unless the topic/chapter is in another language, in which case strictly match that language).';
+  const languageDirective = /^hindi$/i.test(effectiveLanguage)
+    ? 'Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards strictly in natural, exam-grade Hindi (Devanagari script — हिन्दी). Keep scientific symbols/formulas standard (e.g. H₂O, F = ma).'
+    : /^hinglish$/i.test(effectiveLanguage)
+      ? 'Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards in natural, easy-to-read Hinglish (Hindi written in Roman/English letters with standard English subject terms).'
+      : /^english$/i.test(effectiveLanguage)
+        ? 'Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards strictly in clear, exam-grade English.'
+        : `Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards strictly in natural, accurate ${effectiveLanguage} (using its standard script and exam terminology).`;
 
   const studyText = [
     `Generate a ${count}-question exam-ready multiple-choice quiz.`,
@@ -2588,6 +2592,7 @@ export async function generateStructuredQuizWithGemini(input: {
     ...result,
     suggestedTitle: fallbackTitle.slice(0, 110),
     detectedSubject: cleanSubject,
+    detectedLanguage: effectiveLanguage,
   };
 }
 

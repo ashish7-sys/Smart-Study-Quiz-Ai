@@ -5,6 +5,7 @@ import type {
   AiChatMessage,
   AppSettings,
   ExtractionQueueItem,
+  FriendChallenge,
   NotificationItem,
   QuizAttemptSummary,
   QuizFile,
@@ -163,31 +164,20 @@ function StudyQuizMainApp() {
   // Firebase Auth & Real-Time Firestore Cloud Sync state
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  // Smooth cinematic full-screen boot loader reveal (brief hold + silky dissolve once authReady)
-  const [bootMinElapsed, setBootMinElapsed] = useState(() =>
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-      ? true
-      : false
-  );
-  const [bootSplashGone, setBootSplashGone] = useState(() =>
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-      ? true
-      : false
-  );
+  // Single-mount Studio Intro v2 lifecycle (4.40s animation + 350ms fade-out managed inside StudyQuizLoadingScreen)
+  const [bootSplashGone, setBootSplashGone] = useState(false);
+  const handleBootSplashFinish = useCallback(() => {
+    setBootSplashGone(true);
+  }, []);
 
+  // Absolute outer failsafe: guarantees splash screen can NEVER block the app past 6s
   useEffect(() => {
-    if (bootMinElapsed) return;
-    const tid = window.setTimeout(() => setBootMinElapsed(true), 1350);
-    return () => window.clearTimeout(tid);
-  }, [bootMinElapsed]);
-
-  useEffect(() => {
-    if (!authReady || !bootMinElapsed || bootSplashGone) return;
-    const tid = window.setTimeout(() => setBootSplashGone(true), 480);
-    return () => window.clearTimeout(tid);
-  }, [authReady, bootMinElapsed, bootSplashGone]);
+    if (bootSplashGone) return;
+    const hardStop = window.setTimeout(() => {
+      setBootSplashGone(true);
+    }, 6000);
+    return () => window.clearTimeout(hardStop);
+  }, [bootSplashGone]);
 
   // Session-only skip flag (intentionally NOT persisted to localStorage so login appears again next open)
   const [skippedAuthThisSession, setSkippedAuthThisSession] = useState(false);
@@ -202,11 +192,44 @@ function StudyQuizMainApp() {
   const [activeQuizId, setActiveQuizId] = useState<string | null>(null);
   // Past Performance Modal target quiz ID (opened by clicking an attempted quiz's green tick mark)
   const [performanceQuizId, setPerformanceQuizId] = useState<string | null>(null);
-  // Transient Weak Bank practice CBT session (never saved to My Quizzes or Others' Quizzes)
+  // Transient Weak Bank practice CBT session or Friend Challenge quiz (never duplicates into My Quizzes)
   const [ephemeralWeakQuiz, setEphemeralWeakQuiz] = useState<QuizFile | null>(null);
+  // Active Friend Challenge session (from ?challenge=CODE link or Join Challenge UI)
+  const [activeChallenge, setActiveChallenge] = useState<FriendChallenge | null>(null);
   // Launch onto the futuristic mobile-first Home Page
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  // Auto-open shared Friend Challenge links (?challenge=SQ-XXXXXX) on boot
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const challengeCode = params.get('challenge')?.trim();
+    if (!challengeCode) return;
+
+    let cancelled = false;
+    void api
+      .getFriendChallenge(challengeCode)
+      .then((challenge) => {
+        if (cancelled) return;
+        setActiveChallenge(challenge);
+        setEphemeralWeakQuiz(challenge.quiz);
+        setSkippedAuthThisSession(true);
+        setActiveTab('quiz');
+        // Remove ?challenge= from URL cleanly without page reload
+        params.delete('challenge');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      })
+      .catch(() => {
+        // Ignore expired/invalid links silently so normal app launch continues
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Capture focus mode passed from Home Quick Actions (Camera / Photos / Screen)
   const [captureInitialFocus, setCaptureInitialFocus] = useState<'screen' | 'camera' | 'photos' | null>(
@@ -493,18 +516,39 @@ function StudyQuizMainApp() {
     };
   }, []);
 
-  // Listen to Firebase Auth state changes
+  // Listen to Firebase Auth state changes (with 3s failsafe so slow/blocked WebView storage never hangs on black screen)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (!user) {
-        setCloudMyQuizzes([]);
-        setCloudSharedQuizzes([]);
-        cloudMigratedUidRef.current = null;
+    let settled = false;
+    const authFallbackTimer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setAuthReady(true);
       }
-    });
-    return () => unsub();
+    }, 3000);
+
+    const unsub = onAuthStateChanged(
+      auth,
+      (user) => {
+        settled = true;
+        window.clearTimeout(authFallbackTimer);
+        setFirebaseUser(user);
+        setAuthReady(true);
+        if (!user) {
+          setCloudMyQuizzes([]);
+          setCloudSharedQuizzes([]);
+          cloudMigratedUidRef.current = null;
+        }
+      },
+      () => {
+        settled = true;
+        window.clearTimeout(authFallbackTimer);
+        setAuthReady(true);
+      }
+    );
+    return () => {
+      window.clearTimeout(authFallbackTimer);
+      unsub();
+    };
   }, []);
 
   // Attach real-time Firestore listeners ONLY when auth is ready and email is verified
@@ -2015,14 +2059,16 @@ function StudyQuizMainApp() {
   }, []);
 
   const handleNewSession = () => {
+    setActiveChallenge(null);
     setEphemeralWeakQuiz(null);
     setActiveQuizId(null);
     setActiveTab('capture');
     setCaptureError(null);
   };
 
-  // Direct Quiz Launch: clicking any saved quiz file opens CBT Quiz directly
+  // Direct Quiz Launch: clicking any saved quiz file opens CBT / Exam Quiz directly
   const handleSelectQuiz = (quizId: string) => {
+    setActiveChallenge(null);
     setEphemeralWeakQuiz(null);
     setActiveQuizId(quizId);
     const chosen = mergedQuizzes.find((q) => q.id === quizId);
@@ -2031,6 +2077,12 @@ function StudyQuizMainApp() {
     } else {
       setActiveTab('capture');
     }
+  };
+
+  const handleOpenFriendChallenge = (challenge: FriendChallenge) => {
+    setActiveChallenge(challenge);
+    setEphemeralWeakQuiz(challenge.quiz);
+    setActiveTab('quiz');
   };
 
   const handleCreateOrUpdateSession = async (input: {
@@ -2677,46 +2729,38 @@ function StudyQuizMainApp() {
   const captureQuizTitle =
     mergedQuizzes.find((q) => q.id === captureTargetQuizId)?.title ?? activeQuiz?.title ?? null;
 
-  // Full-screen Crimson · Electric Neon · Cosmic Purple kinetic loading experience
-  if (!authReady) {
-    return <StudyQuizLoadingScreen message="Loading StudyQuiz AI..." />;
-  }
+  // Single-mount Studio Intro v2 overlay rendered ONCE at root outside auth/main switches (zero double-mount, zero flash)
+  const bootSplashOverlay = !bootSplashGone ? (
+    <StudyQuizLoadingScreen
+      fullscreen
+      message="Loading StudyQuiz AI..."
+      readyToFinish={authReady}
+      onFinish={handleBootSplashFinish}
+    />
+  ) : null;
 
-  const showBootSplashOverlay = !bootSplashGone;
-  const bootSplashExiting = authReady && bootMinElapsed;
-
-  // Startup Login Screen FIRST whenever not signed in (reappears on next launch if user chose "Skip for now")
-  if (!firebaseUser && !skippedAuthThisSession) {
-    return (
-      <>
-        <AuthWelcomeScreen
-          onAuthenticated={handleAuthComplete}
-          onSkipForNow={handleSkipForNow}
-        />
-        {showBootSplashOverlay && (
-          <StudyQuizLoadingScreen
-            message="Loading StudyQuiz AI..."
-            exiting={bootSplashExiting}
-          />
-        )}
-        <AppUpdateModal
-          open={updateModalOpen}
-          currentVersionName={installedVersionName}
-          release={availableUpdate}
-          onClose={() => setUpdateModalOpen(false)}
-        />
-      </>
-    );
-  }
+  const showAuthScreen = authReady && !firebaseUser && !skippedAuthThisSession;
 
   return (
-    <div className="cosmic-canvas flex h-screen w-screen overflow-hidden text-slate-900 dark:text-slate-100">
-      {showBootSplashOverlay && (
-        <StudyQuizLoadingScreen
-          message="Loading StudyQuiz AI..."
-          exiting={bootSplashExiting}
-        />
-      )}
+    <>
+      {bootSplashOverlay}
+      {!authReady ? (
+        <div className="h-screen w-screen bg-[#02020b]" aria-hidden="true" />
+      ) : showAuthScreen ? (
+        <>
+          <AuthWelcomeScreen
+            onAuthenticated={handleAuthComplete}
+            onSkipForNow={handleSkipForNow}
+          />
+          <AppUpdateModal
+            open={updateModalOpen}
+            currentVersionName={installedVersionName}
+            release={availableUpdate}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        </>
+      ) : (
+        <div className="cosmic-canvas flex h-screen w-screen overflow-hidden text-slate-900 dark:text-slate-100">
       {/* Left ChatGPT / Gemini-style Slide-Out History Sidebar */}
       <Sidebar
         quizzes={mergedQuizzes}
@@ -3039,10 +3083,12 @@ function StudyQuizMainApp() {
           ) : activeTab === 'quizzes' ? (
             <MyQuizzesView
               quizzes={mergedQuizzes}
+              userName={effectiveStats?.userName ?? null}
               autoShareEnabled={settings.autoShareQuizzes}
               onSelectQuiz={handleSelectQuiz}
               onViewPerformance={(id) => setPerformanceQuizId(id)}
               onNewSession={handleNewSession}
+              onOpenFriendChallenge={handleOpenFriendChallenge}
               onRenameQuiz={handleRenameQuiz}
               onTogglePinQuiz={handleTogglePinQuiz}
               onToggleShareQuiz={handleToggleShareQuiz}
@@ -3092,19 +3138,26 @@ function StudyQuizMainApp() {
             <QuizRunner
               quiz={(ephemeralWeakQuiz ?? activeQuiz)!}
               userName={effectiveStats?.userName ?? null}
+              activeChallenge={activeChallenge}
               onToggleBookmark={handleToggleBookmark}
               onRecordAttempt={handleRecordAttempt}
               onBackToCapture={() => {
+                setActiveChallenge(null);
                 setEphemeralWeakQuiz(null);
                 setActiveTab('capture');
               }}
-                onBackToQuizzes={() => {
+              onBackToQuizzes={() => {
+                const wasChallenge = Boolean(activeChallenge);
                 const wasTransient = Boolean(ephemeralWeakQuiz?.isTransientSolve);
-                const wasWeak = Boolean(ephemeralWeakQuiz) && !wasTransient;
+                const wasWeak = Boolean(ephemeralWeakQuiz) && !wasTransient && !wasChallenge;
+                setActiveChallenge(null);
                 setEphemeralWeakQuiz(null);
-                setActiveTab(wasTransient ? 'capture' : wasWeak ? 'weak' : 'quizzes');
+                setActiveTab(
+                  wasChallenge ? 'quizzes' : wasTransient ? 'capture' : wasWeak ? 'weak' : 'quizzes'
+                );
               }}
               onGoHome={() => {
+                setActiveChallenge(null);
                 setEphemeralWeakQuiz(null);
                 setActiveTab('home');
               }}
@@ -3124,6 +3177,7 @@ function StudyQuizMainApp() {
               onBackHome={() => setActiveTab('home')}
               onOpenSettings={() => setActiveTab('settings')}
               onSolveExtractedQuiz={(transientQuiz) => {
+                setActiveChallenge(null);
                 setEphemeralWeakQuiz(transientQuiz);
                 setActiveTab('quiz');
               }}
@@ -3141,6 +3195,7 @@ function StudyQuizMainApp() {
                   }
                 );
                 if (options?.openImmediately) {
+                  setActiveChallenge(null);
                   setEphemeralWeakQuiz(null);
                   setActiveQuizId(createdQuiz.id);
                   setActiveTab('quiz');
@@ -3252,7 +3307,9 @@ function StudyQuizMainApp() {
         release={availableUpdate}
         onClose={() => setUpdateModalOpen(false)}
       />
-    </div>
+        </div>
+      )}
+    </>
   );
 }
 

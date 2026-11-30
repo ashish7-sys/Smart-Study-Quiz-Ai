@@ -1,5 +1,5 @@
-export const APP_VERSION_NAME = '1.2.0';
-export const APP_VERSION_CODE = 3;
+export const APP_VERSION_NAME = '1.3.0';
+export const APP_VERSION_CODE = 4;
 
 export const GITHUB_REPO_OWNER = 'ashish7-sys';
 export const GITHUB_REPO_NAME = 'Study-Quiz-Ai';

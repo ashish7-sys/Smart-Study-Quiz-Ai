@@ -24,15 +24,13 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import { DEFAULT_PRODUCTION_API_URL } from './config/appVersion';
 import {
-  isNativeAndroidOverlayAvailable,
-  nativeFloatingOverlay,
-} from './services/nativeFloatingOverlay';
+  isNativeAndroidGoogleAuthAvailable,
+  nativeGoogleAuth,
+} from './services/nativeGoogleAuth';
 
 const app = initializeApp(firebaseConfig);
 const MOBILE_GOOGLE_STATE_KEY = 'sq_mobile_google_auth_state';
-const CUSTOM_API_URL_KEY = 'studyquiz_custom_api_url';
 
 export function isNativeCapacitorApp(): boolean {
   try {
@@ -120,26 +118,7 @@ export function handleFirestoreError(
 export const FIREBASE_CONSOLE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
 export const FIREBASE_AUTH_PROVIDERS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`;
 export const FIREBASE_AUTH_DOMAINS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
-
-function getMobileGoogleBridgeOrigin(): string {
-  if (typeof window !== 'undefined') {
-    const custom = window.localStorage.getItem(CUSTOM_API_URL_KEY)?.trim().replace(/\/+$/, '');
-    if (custom && /^https:\/\//i.test(custom)) return custom;
-  }
-  const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, '');
-  if (envUrl && /^https:\/\//i.test(envUrl)) return envUrl;
-  return DEFAULT_PRODUCTION_API_URL;
-}
-
-function createAuthNonce(): string {
-  try {
-    const bytes = new Uint8Array(16);
-    window.crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  } catch {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-  }
-}
+export const FIREBASE_ANDROID_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/settings/general`;
 
 let activeMobileAuthCancel: (() => void) | null = null;
 
@@ -207,9 +186,9 @@ export async function completeGoogleAuthCallbackUrl(callbackUrl: string): Promis
 
 /**
  * Signs in with Google on BOTH Web (direct popup) and installed Android APK
- * (opens real Chrome browser so Google never shows 403 disallowed_useragent,
- * then returns cleanly via com.studyquiz.ai://google-auth deep link OR
- * automatic single-use server relay polling when the user returns to the app).
+ * (native Android Jetpack Credential Manager — opens the built-in Gmail account
+ * picker sheet directly inside the app with zero browser/Render redirects,
+ * then signs straight into Firebase Auth via GoogleAuthProvider.credential).
  */
 export async function signInWithGooglePopup(): Promise<User> {
   if (!isNativeCapacitorApp()) {
@@ -217,217 +196,44 @@ export async function signInWithGooglePopup(): Promise<User> {
     return result.user;
   }
 
-  if (!isNativeAndroidOverlayAvailable()) {
+  if (!isNativeAndroidGoogleAuthAvailable()) {
     const result = await signInWithPopup(auth, googleProvider);
     return result.user;
   }
 
-  // Cancel any stale prior attempt before starting a fresh one
+  const webClientId = String(
+    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || ''
+  ).trim();
+  if (!webClientId) {
+    throw new Error('Google Sign-In Web Client ID is missing from Firebase configuration.');
+  }
+
   cancelPendingMobileGoogleAuth();
 
-  const state = createAuthNonce();
-  window.sessionStorage.setItem(MOBILE_GOOGLE_STATE_KEY, state);
-  const bridgeOrigin = getMobileGoogleBridgeOrigin();
-  const authUrl = `${bridgeOrigin}/mobile-google-auth?mobileGoogleAuth=1&state=${encodeURIComponent(state)}`;
-  const pollUrl = `${bridgeOrigin}/api/mobile-auth/poll?state=${encodeURIComponent(state)}`;
+  let cancelledByUser = false;
+  const cancelThis = () => {
+    cancelledByUser = true;
+    void nativeGoogleAuth.cancelSignIn().catch(() => {});
+  };
+  activeMobileAuthCancel = cancelThis;
 
-  // Pre-warm the cloud auth bridge immediately so Chrome opens fast even on free-tier Render
-  void fetch(`${bridgeOrigin}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {});
-
-  return new Promise<User>((resolve, reject) => {
-    let settled = false;
-    let subHandle: { remove: () => Promise<void> } | null = null;
-    let wentBackground = false;
-    let resumeGraceTimerId: number | null = null;
-    let pollInFlight = false;
-    let exchangeInFlight: Promise<User> | null = null;
-
-    const cleanup = () => {
-      if (activeMobileAuthCancel === cancelThis) {
-        activeMobileAuthCancel = null;
-      }
-      window.removeEventListener('focus', handleAppResume);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.clearTimeout(timeoutId);
-      window.clearInterval(pollIntervalId);
-      if (resumeGraceTimerId !== null) {
-        window.clearTimeout(resumeGraceTimerId);
-        resumeGraceTimerId = null;
-      }
-      void subHandle?.remove().catch(() => {});
-    };
-
-    const finishSuccess = (user: User) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(user);
-    };
-
-    const finishError = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err instanceof Error ? err : new Error(String(err)));
-    };
-
-    const cancelThis = () => {
-      finishError(new Error('Firebase: Error (auth/popup-closed-by-user).'));
-    };
-    activeMobileAuthCancel = cancelThis;
-
-    const exchangeTokensOnce = async (idToken: string, accessToken: string): Promise<User> => {
-      if (!exchangeInFlight) {
-        exchangeInFlight = signInWithGoogleTokens(idToken, accessToken).finally(() => {
-          exchangeInFlight = null;
-        });
-      }
-      return exchangeInFlight;
-    };
-
-    const handleUrl = async (url: string) => {
-      if (!url || settled) return;
-      try {
-        if (exchangeInFlight) {
-          const user = await exchangeInFlight;
-          finishSuccess(user);
-          return;
-        }
-        if (!url.startsWith('com.studyquiz.ai://google-auth')) return;
-        const params = parseCallbackParams(url);
-        const errorParam = params.get('error');
-        if (errorParam) {
-          throw new Error(errorParam);
-        }
-        const returnedState = params.get('state') || '';
-        const expectedState = window.sessionStorage.getItem(MOBILE_GOOGLE_STATE_KEY) || '';
-        if (expectedState && returnedState && returnedState !== expectedState) {
-          throw new Error('Google Sign-In verification failed (state mismatch). Please try again.');
-        }
-        const idToken = params.get('idToken')?.trim() || '';
-        const accessToken = params.get('accessToken')?.trim() || '';
-        if (!idToken && !accessToken) {
-          throw new Error('Google Sign-In returned without a token. Please try again.');
-        }
-        const user = await exchangeTokensOnce(idToken, accessToken);
-        finishSuccess(user);
-      } catch (err) {
-        finishError(err);
-      }
-    };
-
-    const pollServerRelay = async (): Promise<boolean> => {
-      if (settled || pollInFlight || exchangeInFlight) return false;
-      pollInFlight = true;
-      try {
-        const controller = new AbortController();
-        const tid = window.setTimeout(() => controller.abort(), 8000);
-        const res = await fetch(pollUrl, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        window.clearTimeout(tid);
-        if (!res.ok || settled) return false;
-        const data = (await res.json()) as {
-          ready?: boolean;
-          idToken?: string;
-          accessToken?: string;
-        };
-        if (data?.ready && (data.idToken || data.accessToken)) {
-          const user = await exchangeTokensOnce(
-            (data.idToken || '').trim(),
-            (data.accessToken || '').trim()
-          );
-          finishSuccess(user);
-          return true;
-        }
-      } catch {
-        // transient network error — keep waiting until next poll or deep link
-      } finally {
-        pollInFlight = false;
-      }
-      return false;
-    };
-
-    const checkAllSourcesNow = () => {
-      if (settled) return;
-      void nativeFloatingOverlay
-        .getPendingAuthRedirect()
-        .then((url) => {
-          if (url) {
-            void handleUrl(url);
-          }
-        })
-        .catch(() => {});
-      void pollServerRelay();
-    };
-
-    const handleAppResume = () => {
-      if (settled || document.visibilityState === 'hidden') return;
-      checkAllSourcesNow();
-
-      // If the user came back to the app after visiting Chrome, retry polling repeatedly
-      // so slow 3G/4G networks or token exchange complete cleanly without premature timeout.
-      if (wentBackground && resumeGraceTimerId === null) {
-        window.setTimeout(() => checkAllSourcesNow(), 1000);
-        window.setTimeout(() => checkAllSourcesNow(), 2500);
-        window.setTimeout(() => checkAllSourcesNow(), 5000);
-        window.setTimeout(() => checkAllSourcesNow(), 8500);
-        resumeGraceTimerId = window.setTimeout(() => {
-          resumeGraceTimerId = null;
-          if (
-            !settled &&
-            !exchangeInFlight &&
-            document.visibilityState === 'visible'
-          ) {
-            finishError(
-              new Error(
-                'Google Sign-In did not finish. Please complete login in Chrome or tap "Continue with Google" again.'
-              )
-            );
-          }
-        }, 15_000);
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        wentBackground = true;
-        if (resumeGraceTimerId !== null) {
-          window.clearTimeout(resumeGraceTimerId);
-          resumeGraceTimerId = null;
-        }
-      } else {
-        handleAppResume();
-      }
-    };
-
-    const timeoutId = window.setTimeout(() => {
-      finishError(new Error('Google Sign-In timed out. Please try again or use Email & Password.'));
-    }, 180_000);
-
-    const pollIntervalId = window.setInterval(() => {
-      if (!settled) {
-        void pollServerRelay();
-      }
-    }, 2200);
-
-    window.addEventListener('focus', handleAppResume);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    void nativeFloatingOverlay
-      .onGoogleAuthRedirect(({ url }) => {
-        void handleUrl(url);
-      })
-      .then((handle) => {
-        subHandle = handle;
-        return nativeFloatingOverlay.openGoogleAuthInBrowser(authUrl);
-      })
-      .catch((err) => {
-        finishError(err);
-      });
-  });
+  try {
+    const nativeResult = await nativeGoogleAuth.signIn(webClientId);
+    if (cancelledByUser) {
+      throw new Error('USER_CANCELLED');
+    }
+    const idToken = (nativeResult?.idToken || '').trim();
+    if (!idToken) {
+      throw new Error('Google Sign-In did not return a valid token. Please try again.');
+    }
+    const credential = GoogleAuthProvider.credential(idToken);
+    const credResult = await signInWithCredential(auth, credential);
+    return credResult.user;
+  } finally {
+    if (activeMobileAuthCancel === cancelThis) {
+      activeMobileAuthCancel = null;
+    }
+  }
 }
 
 export async function triggerBrowserGoogleRedirect(): Promise<void> {
@@ -469,6 +275,9 @@ export async function sendPasswordReset(email: string): Promise<void> {
 }
 
 export async function signOutFirebase(): Promise<void> {
+  if (isNativeAndroidGoogleAuthAvailable()) {
+    await nativeGoogleAuth.signOut().catch(() => {});
+  }
   await signOut(auth);
 }
 
@@ -476,11 +285,25 @@ export function formatFirebaseAuthError(error: unknown): {
   message: string;
   needsConsoleEnable?: boolean;
   needsDomainAllowlist?: boolean;
+  needsAndroidSha1Setup?: boolean;
+  androidSha1?: string;
 } {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const codeMatch = raw.match(/\((auth\/[a-z0-9-]+)\)/i);
   const code = codeMatch ? codeMatch[1].toLowerCase() : '';
 
+  if (raw.includes('USER_CANCELLED')) {
+    return { message: 'Google Sign-In was cancelled.' };
+  }
+  if (raw.includes('SHA1_CONFIG_REQUIRED|')) {
+    const [, sha1 = ''] = raw.split('|');
+    return {
+      message:
+        'One-time Firebase setup needed for native Android Google Sign-In: Add Android app "com.studyquiz.ai" with the SHA-1 fingerprint below in Firebase Console → Project Settings.',
+      needsAndroidSha1Setup: true,
+      androidSha1: sha1.trim() || undefined,
+    };
+  }
   if (code === 'auth/unauthorized-domain' || raw.includes('auth/unauthorized-domain')) {
     return {
       message:

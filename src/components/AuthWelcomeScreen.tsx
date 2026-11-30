@@ -2,8 +2,10 @@ import React, { useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   ArrowRight,
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -16,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   cancelPendingMobileGoogleAuth,
+  FIREBASE_ANDROID_SETTINGS_URL,
   FIREBASE_AUTH_DOMAINS_URL,
   FIREBASE_AUTH_PROVIDERS_URL,
   formatFirebaseAuthError,
@@ -52,13 +55,41 @@ export function AuthWelcomeScreen({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showConsoleLink, setShowConsoleLink] = useState(false);
   const [showDomainLink, setShowDomainLink] = useState(false);
+  const [showAndroidSha1Setup, setShowAndroidSha1Setup] = useState(false);
+  const [androidSha1, setAndroidSha1] = useState<string | null>(null);
+  const [copiedSha1, setCopiedSha1] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  const handleCopySha1 = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedSha1(true);
+      window.setTimeout(() => setCopiedSha1(false), 2000);
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        setCopiedSha1(true);
+        window.setTimeout(() => setCopiedSha1(false), 2000);
+      } catch {
+        // ignore if clipboard blocked
+      }
+    }
+  };
 
   const handleGoogle = async () => {
     setErrorMsg(null);
     setInfoMsg(null);
     setShowConsoleLink(false);
     setShowDomainLink(false);
+    setShowAndroidSha1Setup(false);
+    setAndroidSha1(null);
     setBusyGoogle(true);
     try {
       const user = await signInWithGooglePopup();
@@ -68,6 +99,8 @@ export function AuthWelcomeScreen({
       setErrorMsg(formatted.message);
       setShowConsoleLink(Boolean(formatted.needsConsoleEnable));
       setShowDomainLink(Boolean(formatted.needsDomainAllowlist));
+      setShowAndroidSha1Setup(Boolean(formatted.needsAndroidSha1Setup));
+      setAndroidSha1(formatted.androidSha1 ?? null);
     } finally {
       setBusyGoogle(false);
     }
@@ -260,7 +293,7 @@ export function AuthWelcomeScreen({
           ) : (
             /* Standard Dual-Method Sign-In / Sign-Up Screen */
             <div className="space-y-4">
-              {/* Method 1: Continue with Google (Works on BOTH Web & installed Android APK via Chrome OAuth bridge) */}
+              {/* Method 1: Continue with Google (Direct native Android account picker on APK, popup on Web) */}
               <button
                 type="button"
                 disabled={busyGoogle || busyEmail}
@@ -289,12 +322,12 @@ export function AuthWelcomeScreen({
                     />
                   </svg>
                 )}
-                <span>{busyGoogle ? 'Connecting Google...' : 'Continue with Google'}</span>
+                <span>{busyGoogle ? 'Signing in with Google...' : 'Continue with Google'}</span>
               </button>
 
               {busyGoogle && (
                 <div className="flex items-center justify-between rounded-xl border border-purple-500/25 bg-purple-500/10 px-3.5 py-2 text-[11px] text-slate-600 dark:text-indigo-200/85">
-                  <span>Finish Google Sign-In in Chrome, then return here.</span>
+                  <span>Select your Google account from the popup...</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -449,6 +482,43 @@ export function AuthWelcomeScreen({
                         <span>Open Firebase Authorized Domains</span>
                         <ExternalLink className="h-3 w-3" />
                       </a>
+                    )}
+                    {showAndroidSha1Setup && (
+                      <div className="mt-2 space-y-2 rounded-lg border border-rose-500/30 bg-black/25 p-2.5 text-[11px]">
+                        {androidSha1 && (
+                          <div className="flex items-center justify-between gap-2">
+                            <code className="break-all font-mono text-[10px] text-amber-200">
+                              SHA-1: {androidSha1}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySha1(androidSha1)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[10px] font-bold text-white hover:bg-white/20"
+                            >
+                              {copiedSha1 ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
+                        <a
+                          href={FIREBASE_ANDROID_SETTINGS_URL}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-bold text-cyan-300 underline"
+                        >
+                          <span>Open Firebase Project Settings → Add Android App</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
                     )}
                   </div>
                 )}
