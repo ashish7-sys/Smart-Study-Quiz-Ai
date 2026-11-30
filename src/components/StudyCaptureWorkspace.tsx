@@ -1,1016 +1,1364 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  BookOpen,
   Camera,
+  Check,
   CheckCircle2,
-  Clock,
+  ChevronDown,
+  ChevronLeft,
+  CloudUpload,
+  Edit3,
   FileText,
-  Film,
-  ImagePlus,
+  FolderOpen,
+  GraduationCap,
+  HelpCircle,
+  Image as ImageIcon,
+  Lightbulb,
   Loader2,
-  Monitor,
-  Pause,
-  Play,
-  RotateCcw,
-  Scan,
-  Square,
+  PlusCircle,
+  Rocket,
+  Save,
+  Settings,
+  Sparkles,
   Trash2,
-  Upload,
+  Wand2,
+  X,
 } from 'lucide-react';
-import type { ExtractionQueueItem, QuizFile, SourceType } from '../types';
+import type { QuizFile, QuizQuestion, SourceType, StudyProfileStats } from '../types';
 import {
-  captureFrameFromVideoElement,
-  compressImageFile,
-  extractKeyFramesFromVideoFile,
-  loadImageUrlAsPayload,
-  type CapturedImagePayload,
-} from '../utils/mediaCapture';
+  QUESTION_COUNT_OPTIONS,
+  STUDY_CLASSES,
+  STUDY_SUBJECTS,
+  getChaptersForSubjectAndClass,
+} from '../data/curriculumCatalog';
+import { api } from '../services/api';
+import { isNativeCapacitorApp } from '../firebase';
+import { compressImageFile, extractKeyFramesFromVideoFile } from '../utils/mediaCapture';
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
-
-const CAMERA_PERMISSION_GRANTED_KEY = 'studyquiz_camera_permission_granted';
-
-const SUBJECT_OPTIONS = [
-  'Physics',
-  'Biology',
-  'Chemistry',
-  'Mathematics',
-  'History',
-  'Computer Science',
-  'Geography',
-  'Economics',
-  'General',
-];
-
-const SAMPLE_STUDY_SHEETS = [
-  {
-    id: 'sample-bio',
-    title: 'Chloroplast Photosynthesis Diagram',
-    subject: 'Biology',
-    imageUrl: '/src/assets/images/study_sample_photosynthesis_1795499823329.jpg',
-    caption: 'Light reactions & Calvin cycle diagram',
-  },
-  {
-    id: 'sample-phy',
-    title: "Newton's Laws Inclined Plane Board",
-    subject: 'Physics',
-    imageUrl: '/src/assets/images/study_sample_physics_1795499791576.jpg',
-    caption: 'Force vectors mg sinθ, N, and friction',
-  },
-];
+import {
+  CrimsonStudyRobotMascot,
+  CrimsonTargetGraphic,
+  StudyQuizLogoMark,
+} from './MascotAndIcons';
 
 interface StudyCaptureWorkspaceProps {
-  activeQuiz: QuizFile | null;
-  queue: ExtractionQueueItem[];
-  isCapturingScreen: boolean;
-  screenIntervalSec: number;
-  cameraAutoScanIntervalSec: number;
-  autoDetectChangesOnly: boolean;
-  questionsPerCapture: number;
-  initialFocusMode: 'screen' | 'camera' | 'photos' | null;
-  onConsumeInitialFocusMode: () => void;
-  lastCapturedPreview: string | null;
-  captureError: string | null;
-  onStartScreenCapture: (intervalSec: number, quizIdOverride?: string) => Promise<void>;
-  onSnapScreenFrameNow: () => Promise<void>;
-  onStopScreenCapture: () => void;
-  onChangeScreenInterval: (sec: number) => void;
-  onCreateOrUpdateSession: (input: {
-    title: string;
-    subject: string;
-    sourceSummary?: string;
-  }) => Promise<QuizFile>;
-  onEnqueueExtraction: (payload: {
-    quizId: string;
-    sourceType: SourceType;
-    sourceLabel: string;
-    studyText?: string;
-    images?: CapturedImagePayload[];
-    questionCount?: number;
-    manual?: boolean;
-  }) => Promise<void>;
-  onGoToQuiz: () => void;
-  onDeleteQuestion: (questionId: string) => Promise<void>;
-  onOpenServerSettings?: () => void;
+  initialFocusMode?: 'screen' | 'camera' | 'photos' | null;
+  onConsumeInitialFocusMode?: () => void;
+  onBackHome: () => void;
+  onOpenSettings: () => void;
+  onSolveExtractedQuiz: (transientQuiz: QuizFile) => void;
+  onQuizCreatedAndSaved: (
+    quiz: QuizFile,
+    stats: StudyProfileStats,
+    options?: { openImmediately?: boolean }
+  ) => void;
+}
+
+interface UploadedMediaPayload {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+  data: string;
+  label: string;
+}
+
+interface ExtractionPreviewState {
+  questions: QuizQuestion[];
+  suggestedTitle: string;
+  detectedSubject: string;
+  detectedLanguage: string;
+  summary: string;
+  sourceLabel: string;
+  sourceType: SourceType;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Could not read file "${file.name}".`));
+    reader.readAsDataURL(file);
+  });
 }
 
 export function StudyCaptureWorkspace({
-  activeQuiz,
-  queue,
-  isCapturingScreen,
-  screenIntervalSec,
-  cameraAutoScanIntervalSec,
-  autoDetectChangesOnly,
-  questionsPerCapture,
   initialFocusMode,
   onConsumeInitialFocusMode,
-  lastCapturedPreview,
-  captureError,
-  onStartScreenCapture,
-  onSnapScreenFrameNow,
-  onStopScreenCapture,
-  onChangeScreenInterval,
-  onCreateOrUpdateSession,
-  onEnqueueExtraction,
-  onGoToQuiz,
-  onDeleteQuestion,
-  onOpenServerSettings,
+  onBackHome,
+  onOpenSettings,
+  onSolveExtractedQuiz,
+  onQuizCreatedAndSaved,
 }: StudyCaptureWorkspaceProps) {
-  const [title, setTitle] = useState(activeQuiz?.title ?? '');
-  const [subject, setSubject] = useState(activeQuiz?.subject ?? 'General');
-  const [notesText, setNotesText] = useState('');
-  const [stagedImages, setStagedImages] = useState<CapturedImagePayload[]>([]);
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [isPreparingMedia, setIsPreparingMedia] = useState(false);
+  // Hidden native inputs for Camera fallback, Gallery (photos/videos), and Files (PDF/docs)
+  const cameraFileInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
 
-  // Manual Camera Scanner state (only scans when user taps "Scan It" to save API quota)
-  const [cameraOpen, setCameraOpen] = useState(false);
-  const [cameraScanningNow, setCameraScanningNow] = useState(false);
-  const [cameraScansCount, setCameraScansCount] = useState(0);
-  const [lastCameraPreview, setLastCameraPreview] = useState<string | null>(null);
-  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  // Live Camera modal state
+  const [cameraModalOpen, setCameraModalOpen] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
-  const cameraTargetQuizIdRef = useRef<string | null>(null);
 
-  const [pomodoroSeconds, setPomodoroSeconds] = useState(25 * 60);
-  const [pomodoroRunning, setPomodoroRunning] = useState(false);
+  // Section A: Upload Photo/Video/Files & Extraction Review State
+  const [extracting, setExtracting] = useState(false);
+  const [extractStatusText, setExtractStatusText] = useState<string>('');
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [selectedSourceLabels, setSelectedSourceLabels] = useState<string[]>([]);
+  const [extractionPreview, setExtractionPreview] = useState<ExtractionPreviewState | null>(null);
 
-  const photoInputRef = useRef<HTMLInputElement | null>(null);
-  const videoInputRef = useRef<HTMLInputElement | null>(null);
-  const uploadSectionRef = useRef<HTMLFormElement | null>(null);
+  // Inline Question Editor State (inside Extracted Review Panel)
+  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    question: string;
+    options: [string, string, string, string];
+    correctIndex: number;
+    explanation: string;
+  } | null>(null);
 
-  useEffect(() => {
-    setTitle(activeQuiz?.title ?? '');
-    setSubject(activeQuiz?.subject ?? 'General');
-  }, [activeQuiz?.id, activeQuiz?.title, activeQuiz?.subject]);
-
-  useEffect(() => {
-    if (!pomodoroRunning) return;
-    const timer = window.setInterval(() => {
-      setPomodoroSeconds((prev) => {
-        if (prev <= 1) {
-          setPomodoroRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [pomodoroRunning]);
-
-  const handleCloseCamera = useCallback(() => {
-    cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
-    cameraStreamRef.current = null;
-    setCameraScanningNow(false);
-    setCameraOpen(false);
-  }, []);
-
-  useEffect(() => {
-    let mounted = true;
-    let statusObj: PermissionStatus | null = null;
-    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
-      navigator.permissions
-        .query({ name: 'camera' as PermissionName })
-        .then((status) => {
-          if (!mounted) return;
-          statusObj = status;
-          if (status.state === 'granted') {
-            window.localStorage.setItem(CAMERA_PERMISSION_GRANTED_KEY, '1');
-          } else if (status.state === 'denied') {
-            window.localStorage.removeItem(CAMERA_PERMISSION_GRANTED_KEY);
-          }
-          status.onchange = () => {
-            if (status.state === 'granted') {
-              window.localStorage.setItem(CAMERA_PERMISSION_GRANTED_KEY, '1');
-            } else if (status.state === 'denied') {
-              window.localStorage.removeItem(CAMERA_PERMISSION_GRANTED_KEY);
-            }
-          };
-        })
-        .catch(() => {
-          // Permissions API for camera not supported in all browsers; getUserMedia handles grant memory
-        });
-    }
-    return () => {
-      mounted = false;
-      if (statusObj) statusObj.onchange = null;
-      handleCloseCamera();
-    };
-  }, [handleCloseCamera]);
-
-  const formatTimer = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  };
-
-  const ensureActiveQuiz = useCallback(
-    async (defaultTitle = 'New Study Session', sourceSummary = 'Study Session'): Promise<QuizFile> => {
-      if (activeQuiz) return activeQuiz;
-      return onCreateOrUpdateSession({
-        title: title.trim() || defaultTitle,
-        subject,
-        sourceSummary,
-      });
-    },
-    [activeQuiz, onCreateOrUpdateSession, subject, title]
+  // Add to Quiz modal / inline drawer state
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [quizNameInput, setQuizNameInput] = useState('');
+  const [savedQuizBanner, setSavedQuizBanner] = useState<{ id: string; title: string } | null>(
+    null
   );
 
-  const scanCameraFrameNow = useCallback(async () => {
-    if (!cameraVideoRef.current || cameraScanningNow) return;
-    setLocalError(null);
-    setCameraScanningNow(true);
-    try {
-      const label = `Camera Page Scan #${cameraScansCount + 1} (${new Date().toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      })})`;
-      const frame = captureFrameFromVideoElement(cameraVideoRef.current, label);
-      if (!frame) {
-        setLocalError('Camera is still focusing. Hold steady for a moment and tap "Scan It" again.');
-        return;
-      }
+  // Section B: Create a Quiz State
+  const [subject, setSubject] = useState<string>('Science');
+  const [customSubject, setCustomSubject] = useState<string>('');
+  const [studentClass, setStudentClass] = useState<string>('Class 10');
+  const [customClass, setCustomClass] = useState<string>('');
+  const [chapter, setChapter] = useState<string>('All Chapters');
+  const [customChapter, setCustomChapter] = useState<string>('');
+  const [questionCountOption, setQuestionCountOption] = useState<string>('10');
+  const [customQuestionCount, setCustomQuestionCount] = useState<string>('25');
 
-      setLastCameraPreview(frame.previewUrl);
-      setCameraScansCount((c) => c + 1);
+  const [generatingQuiz, setGeneratingQuiz] = useState(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
 
-      let targetId = cameraTargetQuizIdRef.current ?? activeQuiz?.id ?? null;
-      if (!targetId) {
-        const created = await ensureActiveQuiz('Camera Study Session', 'Camera Page Scan');
-        targetId = created.id;
-        cameraTargetQuizIdRef.current = created.id;
-      }
+  const chapterOptions = useMemo(
+    () => getChaptersForSubjectAndClass(subject, studentClass),
+    [subject, studentClass]
+  );
 
-      await onEnqueueExtraction({
-        quizId: targetId,
-        sourceType: 'camera',
-        sourceLabel: label,
-        images: [frame],
-        questionCount: Math.min(4, questionsPerCapture),
-        manual: true,
-      });
-    } finally {
-      setCameraScanningNow(false);
-    }
-  }, [
-    activeQuiz?.id,
-    cameraScanningNow,
-    cameraScansCount,
-    ensureActiveQuiz,
-    onEnqueueExtraction,
-    questionsPerCapture,
-  ]);
+  // Automatically reset Chapter whenever Subject or Class changes so "All Chapters" is always valid
+  useEffect(() => {
+    setChapter('All Chapters');
+    setCustomChapter('');
+  }, [subject, studentClass]);
 
-  const handleOpenCamera = useCallback(async () => {
-    setLocalError(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setLocalError(
-        'Camera access is unavailable in this browser. You can upload book or note photos directly using Add Photos below.'
-      );
-      return;
-    }
-
-    // Reuse an already-live camera stream without re-requesting permissions
-    if (cameraStreamRef.current && cameraStreamRef.current.active) {
-      setCameraOpen(true);
-      requestAnimationFrame(() => {
-        if (cameraVideoRef.current && cameraStreamRef.current) {
-          cameraVideoRef.current.srcObject = cameraStreamRef.current;
-          void cameraVideoRef.current.play();
-        }
-      });
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-        audio: false,
-      });
-      window.localStorage.setItem(CAMERA_PERMISSION_GRANTED_KEY, '1');
-      cameraStreamRef.current = stream;
-      setCameraScansCount(0);
-      setLastCameraPreview(null);
-      setCameraOpen(true);
-
-      const quiz = await ensureActiveQuiz('Camera Study Session', 'Camera Page Scan');
-      cameraTargetQuizIdRef.current = quiz.id;
-
-      requestAnimationFrame(() => {
-        if (cameraVideoRef.current) {
-          cameraVideoRef.current.srcObject = stream;
-          void cameraVideoRef.current.play();
-        }
-      });
-    } catch (err) {
-      const errName = err instanceof DOMException ? err.name : '';
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        window.localStorage.removeItem(CAMERA_PERMISSION_GRANTED_KEY);
-      }
-      setLocalError(
-        'Camera permission was denied or no camera was detected. Use Add Photos below to upload pages from your gallery.'
-      );
-    }
-  }, [ensureActiveQuiz]);
-
-  // Auto-trigger requested mode when navigating from Home Quick Action cards
+  // Honor shortcut focus from FloatingQuestionFinder if triggered
   useEffect(() => {
     if (!initialFocusMode) return;
     if (initialFocusMode === 'camera') {
-      void handleOpenCamera();
+      void openCameraCapture();
     } else if (initialFocusMode === 'photos') {
-      uploadSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      galleryInputRef.current?.click();
     }
-    onConsumeInitialFocusMode();
-  }, [initialFocusMode, handleOpenCamera, onConsumeInitialFocusMode]);
+    onConsumeInitialFocusMode?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFocusMode]);
 
-  const handlePhotoFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setLocalError(null);
-    setIsPreparingMedia(true);
-    try {
-      const selected = Array.from(files).slice(0, 6);
-      const compressed = await Promise.all(selected.map((f) => compressImageFile(f)));
-      setStagedImages((prev) => [...prev, ...compressed].slice(0, 6));
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Could not read image files.');
-    } finally {
-      setIsPreparingMedia(false);
-    }
-  };
+  // Clean up camera stream on unmount
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, []);
 
-  const handleVideoFile = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const file = files[0];
-    setLocalError(null);
-    setIsPreparingMedia(true);
-    try {
-      const frames = await extractKeyFramesFromVideoFile(file, 5);
-      if (frames.length === 0) {
-        throw new Error('Could not extract readable frames from that video file.');
-      }
-      const quiz = await ensureActiveQuiz(file.name.replace(/\.[^.]+$/, ''), 'Lecture Video');
-      void onEnqueueExtraction({
-        quizId: quiz.id,
-        sourceType: 'video',
-        sourceLabel: `${file.name} (${frames.length} key frames)`,
-        images: frames,
-        questionCount: Math.max(4, questionsPerCapture),
-        manual: true,
-      });
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to process video file.');
-    } finally {
-      setIsPreparingMedia(false);
+  const stopCameraStream = () => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((t) => t.stop());
+      cameraStreamRef.current = null;
     }
   };
 
-  const handleUseSampleSheet = async (sample: (typeof SAMPLE_STUDY_SHEETS)[number]) => {
-    setLocalError(null);
-    setIsPreparingMedia(true);
-    try {
-      const payload = await loadImageUrlAsPayload(sample.imageUrl, sample.title);
-      setStagedImages((prev) => [...prev, payload].slice(0, 6));
-      if (!title.trim()) setTitle(sample.title);
-      if (subject === 'General') setSubject(sample.subject);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Failed to load sample diagram.');
-    } finally {
-      setIsPreparingMedia(false);
-    }
-  };
-
-  const handleExtractSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLocalError(null);
-
-    if (stagedImages.length === 0 && notesText.trim().length < 15) {
-      setLocalError(
-        'Attach at least 1 textbook photo / sample diagram, or paste at least 15 characters of study notes.'
-      );
+  const openCameraCapture = async () => {
+    setCameraError(null);
+    // In Capacitor Android APK, open native Android camera directly inside the tap gesture
+    // so WebView never blocks async getUserMedia fallback or loses autofocus/flash.
+    if (isNativeCapacitorApp() || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      cameraFileInputRef.current?.click();
       return;
     }
+    setCameraModalOpen(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } },
+        audio: false,
+      });
+      cameraStreamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+    } catch {
+      stopCameraStream();
+      setCameraModalOpen(false);
+      // Graceful fallback to native Android camera picker
+      cameraFileInputRef.current?.click();
+    }
+  };
 
-    const imagesToSend = [...stagedImages];
-    const textToSend = notesText.trim();
-    const sourceType: SourceType = imagesToSend.length > 0 ? 'photo' : 'notes';
-    const quiz = await ensureActiveQuiz(
-      title.trim() || 'Photo Study Session',
-      imagesToSend.length > 0 ? 'Gallery Photos' : 'Study Notes'
-    );
-    const label =
-      imagesToSend.length > 0
-        ? `${imagesToSend.length} study photo${imagesToSend.length > 1 ? 's' : ''}`
-        : 'Study notes & transcript';
+  const closeCameraModal = () => {
+    stopCameraStream();
+    setCameraModalOpen(false);
+    setCameraError(null);
+  };
 
-    setStagedImages([]);
-    setNotesText('');
+  const snapLiveCameraPhoto = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Camera is still initializing. Please try again in a second.');
+      return;
+    }
+    const maxDim = 1280;
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    const base64 = dataUrl.split(',')[1] ?? '';
+    closeCameraModal();
 
-    void onEnqueueExtraction({
-      quizId: quiz.id,
-      sourceType,
+    if (!base64) return;
+    const label = `Camera Photo · ${new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+    await runExtractionPipeline({
+      files: [{ mimeType: 'image/jpeg', data: base64, label }],
+      sourceType: 'camera',
       sourceLabel: label,
-      images: imagesToSend,
-      studyText: textToSend || undefined,
-      questionCount: questionsPerCapture,
-      manual: true,
+      displayLabels: [label],
     });
   };
 
-  const handleStartLiveScreenClick = async () => {
-    setLocalError(null);
-    const quiz = await ensureActiveQuiz('Live Screen Study', 'Screen Cast');
-    await onStartScreenCapture(screenIntervalSec, quiz.id);
+  const runExtractionPipeline = async (payload: {
+    files?: UploadedMediaPayload[];
+    studyText?: string;
+    sourceType: SourceType;
+    sourceLabel: string;
+    displayLabels: string[];
+  }) => {
+    setExtracting(true);
+    setExtractError(null);
+    setSavedQuizBanner(null);
+    setSaveDialogOpen(false);
+    setEditingQuestionId(null);
+    setSelectedSourceLabels(payload.displayLabels);
+    setExtractStatusText('AI is reading your material & extracting questions in original language...');
+
+    try {
+      const res = await api.extractStudyPreview({
+        files: payload.files,
+        studyText: payload.studyText,
+        sourceType: payload.sourceType,
+        sourceLabel: payload.sourceLabel,
+        questionCount: 12,
+      });
+
+      if (!res.questions || res.questions.length === 0) {
+        setExtractError(
+          'No clear study questions could be extracted from the uploaded material. Try a clearer photo, page, or PDF.'
+        );
+        return;
+      }
+
+      setExtractionPreview({
+        questions: res.questions,
+        suggestedTitle: res.suggestedTitle || payload.sourceLabel,
+        detectedSubject: res.detectedSubject || 'General',
+        detectedLanguage: res.detectedLanguage || 'auto',
+        summary: res.summary || `Extracted ${res.questions.length} questions.`,
+        sourceLabel: payload.sourceLabel,
+        sourceType: payload.sourceType,
+      });
+      setQuizNameInput(res.suggestedTitle || payload.sourceLabel);
+    } catch (err) {
+      setExtractError(
+        err instanceof Error ? err.message : 'Failed to extract questions. Please try again.'
+      );
+    } finally {
+      setExtracting(false);
+      setExtractStatusText('');
+    }
   };
 
-  const activeJobs = queue.filter((j) => j.status === 'queued' || j.status === 'analyzing');
-  const recentJobs = queue.slice(0, 6);
+  const handleCameraFallbackFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    setExtracting(true);
+    setExtractError(null);
+    setExtractStatusText('Preparing camera photo...');
+    try {
+      const compressed = await compressImageFile(file);
+      await runExtractionPipeline({
+        files: [{ mimeType: compressed.mimeType, data: compressed.data, label: file.name }],
+        sourceType: 'camera',
+        sourceLabel: `Camera · ${file.name}`,
+        displayLabels: [file.name],
+      });
+    } catch (err) {
+      setExtracting(false);
+      setExtractError(err instanceof Error ? err.message : 'Could not process camera photo.');
+    }
+  };
+
+  const handleGallerySelection = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 6);
+    setExtracting(true);
+    setExtractError(null);
+    setExtractStatusText(`Processing ${files.length} selected photo(s)/video(s)...`);
+
+    try {
+      const mediaPayloads: UploadedMediaPayload[] = [];
+      const labels: string[] = [];
+      let detectedType: SourceType = 'photo';
+
+      for (const file of files) {
+        labels.push(file.name);
+        const lowerName = file.name.toLowerCase();
+        const isVideo =
+          file.type.startsWith('video/') ||
+          /\.(mp4|mov|webm|mkv|3gp|m4v)$/.test(lowerName);
+        const isImage =
+          file.type.startsWith('image/') ||
+          /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/.test(lowerName) ||
+          (!file.type && !isVideo);
+
+        if (isVideo) {
+          detectedType = 'video';
+          setExtractStatusText(`Extracting key frames from "${file.name}"...`);
+          const frames = await extractKeyFramesFromVideoFile(file, 4);
+          for (const frame of frames) {
+            if (mediaPayloads.length < 6) {
+              mediaPayloads.push({
+                mimeType: frame.mimeType,
+                data: frame.data,
+                label: frame.label,
+              });
+            }
+          }
+        } else if (isImage) {
+          const compressed = await compressImageFile(file);
+          if (mediaPayloads.length < 6) {
+            mediaPayloads.push({
+              mimeType: compressed.mimeType,
+              data: compressed.data,
+              label: compressed.label,
+            });
+          }
+        }
+      }
+
+      if (mediaPayloads.length === 0) {
+        setExtracting(false);
+        setExtractError('Please choose valid image or video files.');
+        return;
+      }
+
+      await runExtractionPipeline({
+        files: mediaPayloads,
+        sourceType: detectedType,
+        sourceLabel: labels.length === 1 ? labels[0] : `${labels.length} Study Uploads`,
+        displayLabels: labels,
+      });
+    } catch (err) {
+      setExtracting(false);
+      setExtractError(err instanceof Error ? err.message : 'Could not process gallery selection.');
+    }
+  };
+
+  const handleDocumentFilesSelection = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 4);
+    setExtracting(true);
+    setExtractError(null);
+    setExtractStatusText(`Reading ${files.length} document file(s)...`);
+
+    try {
+      const mediaPayloads: UploadedMediaPayload[] = [];
+      const textChunks: string[] = [];
+      const labels: string[] = [];
+
+      for (const file of files) {
+        labels.push(file.name);
+        const lower = file.name.toLowerCase();
+        const isImageDoc =
+          file.type.startsWith('image/') ||
+          /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/.test(lower);
+        if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
+          if (file.size > 12 * 1024 * 1024) {
+            throw new Error(`"${file.name}" is larger than 12 MB. Please choose a smaller PDF.`);
+          }
+          const base64 = await readFileAsBase64(file);
+          mediaPayloads.push({
+            mimeType: 'application/pdf',
+            data: base64,
+            label: file.name,
+          });
+        } else if (isImageDoc) {
+          const compressed = await compressImageFile(file);
+          mediaPayloads.push({
+            mimeType: compressed.mimeType,
+            data: compressed.data,
+            label: file.name,
+          });
+        } else {
+          const content = await file.text();
+          if (content.trim()) {
+            textChunks.push(`--- ${file.name} ---\n${content.slice(0, 14000)}`);
+          }
+        }
+      }
+
+      if (mediaPayloads.length === 0 && textChunks.length === 0) {
+        setExtracting(false);
+        setExtractError('Please select a readable PDF, TXT, Markdown, or image document.');
+        return;
+      }
+
+      await runExtractionPipeline({
+        files: mediaPayloads.length > 0 ? mediaPayloads : undefined,
+        studyText: textChunks.length > 0 ? textChunks.join('\n\n') : undefined,
+        sourceType: 'notes',
+        sourceLabel: labels.length === 1 ? labels[0] : `${labels.length} Study Documents`,
+        displayLabels: labels,
+      });
+    } catch (err) {
+      setExtracting(false);
+      setExtractError(err instanceof Error ? err.message : 'Could not read the selected file(s).');
+    }
+  };
+
+  // Review Panel: Edit & Remove Handlers
+  const startEditingQuestion = (q: QuizQuestion) => {
+    setEditingQuestionId(q.id);
+    setEditDraft({
+      question: q.question,
+      options: [...q.options] as [string, string, string, string],
+      correctIndex: q.correctIndex,
+      explanation: q.explanation,
+    });
+  };
+
+  const saveQuestionEdit = () => {
+    if (!editingQuestionId || !editDraft || !extractionPreview) return;
+    setExtractionPreview({
+      ...extractionPreview,
+      questions: extractionPreview.questions.map((q) =>
+        q.id === editingQuestionId
+          ? {
+              ...q,
+              question: editDraft.question.trim() || q.question,
+              options: editDraft.options.map((opt, idx) => opt.trim() || q.options[idx]) as [
+                string,
+                string,
+                string,
+                string,
+              ],
+              correctIndex: editDraft.correctIndex,
+              explanation: editDraft.explanation.trim() || q.explanation,
+              flashcardFront: editDraft.question.trim() || q.flashcardFront,
+              flashcardBack:
+                editDraft.options[editDraft.correctIndex]?.trim() || q.flashcardBack,
+            }
+          : q
+      ),
+    });
+    setEditingQuestionId(null);
+    setEditDraft(null);
+  };
+
+  const removeExtractedQuestion = (id: string) => {
+    if (!extractionPreview) return;
+    const next = extractionPreview.questions.filter((q) => q.id !== id);
+    if (editingQuestionId === id) {
+      setEditingQuestionId(null);
+      setEditDraft(null);
+    }
+    if (next.length === 0) {
+      setExtractionPreview(null);
+      setSaveDialogOpen(false);
+      return;
+    }
+    setExtractionPreview({ ...extractionPreview, questions: next });
+  };
+
+  // Action 1: SOLVE (opens extracted questions immediately in QuizRunner without overwriting saved quizzes)
+  const handleSolveExtracted = () => {
+    if (!extractionPreview || extractionPreview.questions.length === 0) {
+      setExtractError('Upload a photo, video, or file first so AI can extract questions to solve.');
+      return;
+    }
+    const now = new Date().toISOString();
+    const transientQuiz: QuizFile = {
+      id: `solve-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      title: extractionPreview.suggestedTitle || 'Extracted Questions',
+      subject: extractionPreview.detectedSubject || 'General',
+      language: extractionPreview.detectedLanguage || 'auto',
+      pinned: false,
+      captureCount: 1,
+      questions: extractionPreview.questions,
+      attemptHistory: [],
+      bestScorePercent: null,
+      isCommunity: false,
+      isShared: false,
+      isTransientSolve: true,
+      sourceSummary: `Extracted · ${extractionPreview.sourceLabel}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    onSolveExtractedQuiz(transientQuiz);
+  };
+
+  // Action 2: ADD TO QUIZ (prompts quiz name -> saves as brand-new separate quiz file in My Quizzes)
+  const handleOpenAddToQuiz = () => {
+    if (!extractionPreview || extractionPreview.questions.length === 0) {
+      setExtractError('Upload a photo, video, or file first to extract questions before saving.');
+      return;
+    }
+    setQuizNameInput((prev) => prev.trim() || extractionPreview.suggestedTitle || 'Extracted Quiz');
+    setSaveDialogOpen(true);
+  };
+
+  const handleConfirmSaveAsNewQuiz = () => {
+    if (!extractionPreview || extractionPreview.questions.length === 0) return;
+    const finalTitle = quizNameInput.trim() || extractionPreview.suggestedTitle || 'Extracted Study Quiz';
+    const { quiz, stats } = api.saveNewQuizWithQuestions({
+      title: finalTitle,
+      subject: extractionPreview.detectedSubject || 'General',
+      language: extractionPreview.detectedLanguage || 'auto',
+      sourceSummary: `Uploaded ${extractionPreview.sourceLabel}`,
+      questions: extractionPreview.questions,
+    });
+    setSaveDialogOpen(false);
+    setSavedQuizBanner({ id: quiz.id, title: quiz.title });
+    onQuizCreatedAndSaved(quiz, stats, { openImmediately: false });
+  };
+
+  // Section B: Generate Structured AI Quiz
+  const handleGenerateQuiz = async () => {
+    setGenerateError(null);
+    const effectiveSubject = subject === 'Other' ? customSubject.trim() : subject;
+    const effectiveClass = studentClass === 'Other' ? customClass.trim() : studentClass;
+    const effectiveChapter = chapter === 'Other' ? customChapter.trim() : chapter;
+    const parsedCount =
+      questionCountOption === 'Other'
+        ? Number.parseInt(customQuestionCount, 10)
+        : Number.parseInt(questionCountOption, 10);
+
+    if (!effectiveSubject) {
+      setGenerateError('Please enter your custom Subject.');
+      return;
+    }
+    if (!effectiveClass) {
+      setGenerateError('Please enter your custom Class / Exam level.');
+      return;
+    }
+    if (!effectiveChapter) {
+      setGenerateError('Please enter your custom Chapter name.');
+      return;
+    }
+    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 100) {
+      setGenerateError('Please enter a valid number of questions between 1 and 100.');
+      return;
+    }
+
+    setGeneratingQuiz(true);
+    try {
+      const res = await api.generateStructuredQuiz({
+        subject: effectiveSubject,
+        studentClass: effectiveClass,
+        chapter: effectiveChapter,
+        questionCount: parsedCount,
+        availableChapters: chapterOptions,
+      });
+
+      if (!res.questions || res.questions.length === 0) {
+        setGenerateError('AI could not generate questions for this selection. Please try again.');
+        return;
+      }
+
+      const { quiz, stats } = api.saveNewQuizWithQuestions({
+        title: res.suggestedTitle,
+        subject: res.detectedSubject || effectiveSubject,
+        language: res.detectedLanguage || 'auto',
+        sourceSummary: `AI Quiz · ${effectiveClass} · ${effectiveSubject} · ${effectiveChapter}`,
+        questions: res.questions,
+      });
+
+      onQuizCreatedAndSaved(quiz, stats, { openImmediately: true });
+    } catch (err) {
+      setGenerateError(
+        err instanceof Error ? err.message : 'Failed to generate quiz. Please try again.'
+      );
+    } finally {
+      setGeneratingQuiz(false);
+    }
+  };
+
+  const hasExtractedQuestions = Boolean(
+    extractionPreview && extractionPreview.questions.length > 0
+  );
 
   return (
-    <div className="mx-auto w-full max-w-4xl px-4 pt-4 pb-28 sm:px-6 lg:px-8 lg:pb-24">
-      {/* Header + Pomodoro Focus Sprint */}
-      <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-white [text-wrap:balance]">
-            {activeQuiz ? activeQuiz.title : 'Study Capture Workspace'}
-          </h1>
-          <p className="mt-1 text-xs text-slate-600 dark:text-indigo-200/75 sm:text-sm">
-            Capture Screen Study, scan book pages on demand with Camera &ldquo;Scan It&rdquo;, or upload photos &amp; videos — AI extracts questions in the exact same language as your material.
-          </p>
-        </div>
+    <div className="study-crimson-canvas min-h-full w-full pb-28 text-white">
+      {/* Hidden File Inputs */}
+      <input
+        ref={cameraFileInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => {
+          void handleCameraFallbackFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={galleryInputRef}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleGallerySelection(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={filesInputRef}
+        type="file"
+        accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,image/*"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleDocumentFilesSelection(e.target.files);
+          e.target.value = '';
+        }}
+      />
 
-        <div className="glass-card flex shrink-0 items-center gap-2 self-start rounded-2xl px-3 py-2">
-          <Clock className="h-4 w-4 text-purple-400" aria-hidden="true" />
-          <span
-            aria-label="Focus timer"
-            className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white"
-          >
-            {formatTimer(pomodoroSeconds)}
-          </span>
-          <button
-            type="button"
-            onClick={() => setPomodoroRunning((r) => !r)}
-            aria-label={pomodoroRunning ? 'Pause focus timer' : 'Start focus timer'}
-            className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-200 hover:text-slate-900 dark:text-indigo-200 dark:hover:bg-purple-900/50 dark:hover:text-white"
-          >
-            {pomodoroRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setPomodoroRunning(false);
-              setPomodoroSeconds(25 * 60);
-            }}
-            aria-label="Reset focus timer to 25 minutes"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-indigo-300/70 dark:hover:bg-purple-900/50 dark:hover:text-white"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
+      {/* ANDROID-NATIVE TOP HEADER BAR (Matches Reference Design) */}
+      <header className="sticky top-0 z-30 border-b border-rose-500/20 bg-[#07020a]/90 px-4 py-3 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-2xl items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={onBackHome}
+              aria-label="Back to Home"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-rose-500/35 bg-rose-950/60 text-white transition hover:border-rose-400 hover:bg-rose-900/70 active:scale-95"
+            >
+              <ChevronLeft className="h-5 w-5" />
+            </button>
 
-      {/* 3-Card Quick Capture Launcher: Screen Study | Camera Study | Upload Material */}
-      <div className="mb-5 grid grid-cols-3 gap-2.5 sm:gap-3">
-        <button
-          type="button"
-          onClick={() =>
-            isCapturingScreen ? onStopScreenCapture() : void handleStartLiveScreenClick()
-          }
-          className={`glass-card flex flex-col items-center justify-center rounded-2xl p-3 text-center transition-all hover:border-cyan-400/70 sm:p-4 ${
-            isCapturingScreen ? 'border-cyan-400 ring-1 ring-cyan-400/50' : ''
-          }`}
-        >
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-600/20 text-purple-500 dark:text-purple-300">
-            <Monitor className="h-5 w-5" aria-hidden="true" />
-          </span>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-white">
-            {isCapturingScreen ? 'Stop Screen' : 'Screen Study'}
-          </span>
-          <span className="mt-0.5 text-[10px] text-slate-500 dark:text-indigo-200/70">
-            {isCapturingScreen ? 'Capturing live' : 'Auto slide scan'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => (cameraOpen ? handleCloseCamera() : void handleOpenCamera())}
-          className={`glass-card flex flex-col items-center justify-center rounded-2xl p-3 text-center transition-all hover:border-cyan-400/70 sm:p-4 ${
-            cameraOpen ? 'border-cyan-400 ring-1 ring-cyan-400/50' : ''
-          }`}
-        >
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/20 text-sky-500 dark:text-cyan-300">
-            <Camera className="h-5 w-5" aria-hidden="true" />
-          </span>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-white">
-            {cameraOpen ? 'Close Camera' : 'Camera Study'}
-          </span>
-          <span className="mt-0.5 text-[10px] text-slate-500 dark:text-indigo-200/70">
-            {cameraOpen ? 'Tap Scan It' : 'Books & notes'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => photoInputRef.current?.click()}
-          className="glass-card flex flex-col items-center justify-center rounded-2xl p-3 text-center transition-all hover:border-emerald-400/70 sm:p-4"
-        >
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-500 dark:text-emerald-300">
-            <ImagePlus className="h-5 w-5" aria-hidden="true" />
-          </span>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-white">
-            Upload Material
-          </span>
-          <span className="mt-0.5 text-[10px] text-slate-500 dark:text-indigo-200/70">
-            Photos &amp; videos
-          </span>
-        </button>
-      </div>
-
-      {/* Session Metadata Strip */}
-      <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <div className="sm:col-span-2">
-          <label
-            htmlFor="session-title-input"
-            className="mb-1 block text-xs font-medium text-slate-600 dark:text-indigo-200/80"
-          >
-            Quiz File Name
-          </label>
-          <input
-            id="session-title-input"
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            onBlur={() => {
-              if (activeQuiz && title.trim() && title.trim() !== activeQuiz.title) {
-                void onCreateOrUpdateSession({ title: title.trim(), subject });
-              }
-            }}
-            placeholder="e.g., Organic Chemistry Ch. 4"
-            className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:outline-none dark:border-purple-500/25 dark:bg-[#120e34] dark:text-white"
-          />
-        </div>
-
-        <div>
-          <label
-            htmlFor="session-subject-select"
-            className="mb-1 block text-xs font-medium text-slate-600 dark:text-indigo-200/80"
-          >
-            Subject
-          </label>
-          <select
-            id="session-subject-select"
-            value={subject}
-            onChange={(e) => {
-              const nextSubj = e.target.value;
-              setSubject(nextSubj);
-              if (activeQuiz) {
-                void onCreateOrUpdateSession({
-                  title: title.trim() || activeQuiz.title,
-                  subject: nextSubj,
-                });
-              }
-            }}
-            className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/25 dark:bg-[#120e34] dark:text-white"
-          >
-            {SUBJECT_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Error Alert */}
-      {(localError || captureError) && (
-        <div
-          role="alert"
-          className="mb-5 flex flex-col gap-2.5 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-200"
-        >
-          <div className="flex items-start gap-2.5">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{localError || captureError}</span>
+            <div className="flex min-w-0 items-center gap-2.5">
+              <StudyQuizLogoMark className="h-9 w-9 shrink-0 rounded-xl ring-1 ring-rose-500/35" />
+              <div className="min-w-0 leading-tight">
+                <p className="truncate font-display text-lg font-bold tracking-tight text-white">
+                  StudyQuiz{' '}
+                  <span className="text-rose-500 drop-shadow-[0_0_10px_rgba(255,30,86,0.75)]">
+                    AI
+                  </span>
+                </p>
+                <p className="truncate text-[11px] font-medium text-rose-200/70">
+                  Study Smart · Score High
+                </p>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
 
-      {/* MANUAL CAMERA PAGE SCANNER PANEL ("Scan It" on demand — zero wasted API calls) */}
-      {cameraOpen && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Open Settings"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-rose-500/30 bg-rose-950/50 text-rose-100 transition hover:border-rose-400 hover:text-white active:scale-95"
+          >
+            <Settings className="h-5 w-5" />
+          </button>
+        </div>
+      </header>
+
+      {/* MAIN VERTICAL SCROLL CONTAINER */}
+      <div className="mx-auto max-w-2xl space-y-5 px-4 pt-4">
+        {/* HERO BANNER — Choose How You Want to Study! */}
         <section
-          aria-label="Study with Camera page scanner"
-          className="mb-6 overflow-hidden rounded-3xl border border-cyan-400/50 bg-[#0b0822] p-4 text-white shadow-[0_12px_32px_rgba(34,211,238,0.2)]"
+          aria-label="Study mode hero"
+          className="study-crimson-hero relative overflow-hidden rounded-3xl px-5 py-4"
         >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Scan className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-              <span className="text-xs font-semibold text-white">
-                Camera Ready · Point at your page and tap &ldquo;Scan It&rdquo;
-              </span>
-              {cameraScansCount > 0 && (
-                <span className="font-mono text-[11px] text-cyan-300">
-                  · {cameraScansCount} page{cameraScansCount > 1 ? 's' : ''} scanned
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={handleCloseCamera}
-              className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
-            >
-              Close Camera
-            </button>
-          </div>
-          <video
-            ref={cameraVideoRef}
-            playsInline
-            muted
-            className="max-h-72 w-full rounded-2xl bg-black object-contain"
+          <div
+            className="pointer-events-none absolute -top-10 -right-10 h-40 w-40 rounded-full bg-rose-500/35 blur-3xl"
+            aria-hidden="true"
           />
-          <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-2.5">
-              {lastCameraPreview && (
-                <img
-                  src={lastCameraPreview}
-                  alt="Last scanned textbook page"
-                  referrerPolicy="no-referrer"
-                  className="h-11 w-16 shrink-0 rounded-lg border border-cyan-400/40 object-cover"
+          <div className="relative z-10 flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <h1 className="font-display text-[23px] leading-[1.15] font-bold tracking-tight text-white sm:text-3xl">
+                Choose How You
+                <br />
+                Want to{' '}
+                <span className="bg-gradient-to-r from-amber-300 via-yellow-300 to-amber-400 bg-clip-text italic text-transparent drop-shadow-[0_0_14px_rgba(251,191,36,0.5)]">
+                  Study!
+                </span>
+              </h1>
+              <svg
+                viewBox="0 0 180 14"
+                fill="none"
+                className="mt-1 h-3 w-40"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4 11C58 2 126 1 174 5"
+                  stroke="url(#crimson-hero-swoosh)"
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
                 />
-              )}
-              <p className="text-[11px] text-indigo-200/80">
-                No automatic scanning runs in the background. Only the page in front of the camera when you tap <strong className="text-white">Scan It</strong> is sent to AI.
+                <defs>
+                  <linearGradient
+                    id="crimson-hero-swoosh"
+                    x1="4"
+                    y1="7"
+                    x2="174"
+                    y2="7"
+                    gradientUnits="userSpaceOnUse"
+                  >
+                    <stop offset="0%" stopColor="#F59E0B" stopOpacity="0.25" />
+                    <stop offset="50%" stopColor="#FDE047" />
+                    <stop offset="100%" stopColor="#FB7185" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </div>
+
+            <CrimsonStudyRobotMascot className="h-28 w-28 shrink-0 sm:h-34 sm:w-34" />
+          </div>
+        </section>
+
+        {/* SECTION A: UPLOAD PHOTO / VIDEO / FILES */}
+        <section aria-label="Upload Photo or Video" className="study-crimson-card overflow-hidden rounded-3xl">
+          {/* Card Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/20 bg-gradient-to-r from-rose-950/80 via-[#380614]/70 to-transparent px-4 py-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500 to-red-700 text-white shadow-[0_0_18px_rgba(255,30,86,0.65)]">
+                <CloudUpload className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <h2 className="font-display text-lg font-bold text-white">Upload Photo/Video</h2>
+            </div>
+
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/45 bg-rose-950/85 px-2.5 py-1 text-[11px] font-semibold text-rose-100">
+              <Sparkles className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              <span>AI Extracts Questions</span>
+            </span>
+          </div>
+
+          <div className="space-y-4 p-4">
+            <p className="text-xs leading-relaxed text-rose-100/80 sm:text-sm">
+              Upload any question from photo, video, or PDF document and let AI extract it in the
+              exact original language.
+            </p>
+
+            {/* 3-COLUMN UPLOAD PICKER GRID: Camera | Gallery | Files */}
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => void openCameraCapture()}
+                className="study-crimson-tile group flex flex-col items-center justify-center gap-2 rounded-2xl px-2 py-4 text-center transition active:scale-[0.97] disabled:opacity-50"
+              >
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/35 bg-gradient-to-br from-rose-600/35 to-red-900/50 text-rose-300 shadow-[0_0_18px_rgba(255,30,86,0.35)] transition-transform group-hover:scale-105">
+                  <Camera className="h-6 w-6" aria-hidden="true" />
+                </span>
+                <span className="text-xs font-bold text-white sm:text-sm">Camera</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => galleryInputRef.current?.click()}
+                className="study-crimson-tile group flex flex-col items-center justify-center gap-2 rounded-2xl px-2 py-4 text-center transition active:scale-[0.97] disabled:opacity-50"
+              >
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/35 bg-gradient-to-br from-rose-600/35 to-red-900/50 text-rose-300 shadow-[0_0_18px_rgba(255,30,86,0.35)] transition-transform group-hover:scale-105">
+                  <ImageIcon className="h-6 w-6" aria-hidden="true" />
+                </span>
+                <span className="text-xs font-bold text-white sm:text-sm">Gallery</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => filesInputRef.current?.click()}
+                className="study-crimson-tile group flex flex-col items-center justify-center gap-2 rounded-2xl px-2 py-4 text-center transition active:scale-[0.97] disabled:opacity-50"
+              >
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/35 bg-gradient-to-br from-rose-600/35 to-red-900/50 text-rose-300 shadow-[0_0_18px_rgba(255,30,86,0.35)] transition-transform group-hover:scale-105">
+                  <FolderOpen className="h-6 w-6" aria-hidden="true" />
+                </span>
+                <span className="text-xs font-bold text-white sm:text-sm">Files</span>
+              </button>
+            </div>
+
+            {/* Extraction Loading State */}
+            {extracting && (
+              <div className="flex items-center gap-3 rounded-2xl border border-rose-400/45 bg-rose-950/70 px-3.5 py-3 text-xs text-rose-100">
+                <Loader2 className="h-5 w-5 shrink-0 animate-spin text-rose-400" />
+                <div className="min-w-0">
+                  <p className="font-semibold text-white">{extractStatusText}</p>
+                  {selectedSourceLabels.length > 0 && (
+                    <p className="mt-0.5 truncate text-[11px] text-rose-200/75">
+                      Source: {selectedSourceLabels.join(', ')}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Extraction Error */}
+            {extractError && (
+              <div className="flex items-start gap-2 rounded-2xl border border-rose-500/50 bg-rose-950/80 px-3.5 py-2.5 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <span>{extractError}</span>
+              </div>
+            )}
+
+            {/* Saved Separate Quiz File Confirmation Banner */}
+            {savedQuizBanner && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/40 bg-emerald-950/60 px-3.5 py-2.5 text-xs text-emerald-100">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>
+                    Saved <strong>{savedQuizBanner.title}</strong> as a separate quiz file in My
+                    Quizzes!
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* EXTRACTED QUESTIONS REVIEW & EDIT SCREEN */}
+            {hasExtractedQuestions && extractionPreview && (
+              <div className="space-y-3 rounded-2xl border border-rose-500/35 bg-[#120309]/90 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/20 pb-2.5">
+                  <div>
+                    <p className="text-xs font-bold text-white">
+                      Review Extracted Questions ({extractionPreview.questions.length})
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-rose-200/75">
+                      {extractionPreview.detectedSubject} · Language:{' '}
+                      {extractionPreview.detectedLanguage} · Tap edit or remove before solving or
+                      saving
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExtractionPreview(null);
+                      setEditingQuestionId(null);
+                      setSaveDialogOpen(false);
+                      setSavedQuizBanner(null);
+                    }}
+                    className="rounded-lg border border-rose-500/30 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/40"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="max-h-80 space-y-2.5 overflow-y-auto pr-1">
+                  {extractionPreview.questions.map((q, idx) => {
+                    const isEditing = editingQuestionId === q.id && editDraft;
+                    return (
+                      <div
+                        key={q.id}
+                        className="rounded-xl border border-rose-500/25 bg-[#1d050e]/90 p-3 text-xs"
+                      >
+                        {isEditing && editDraft ? (
+                          <div className="space-y-2">
+                            <label className="block text-[11px] font-semibold text-rose-200">
+                              Question {idx + 1}
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editDraft.question}
+                              onChange={(e) =>
+                                setEditDraft({ ...editDraft, question: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-rose-400/40 bg-black/50 px-2.5 py-1.5 text-xs text-white focus:border-rose-400 focus:outline-none"
+                            />
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                              {editDraft.options.map((opt, oIdx) => (
+                                <div key={oIdx} className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditDraft({ ...editDraft, correctIndex: oIdx })
+                                    }
+                                    title="Mark as correct option"
+                                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[10px] font-bold ${
+                                      editDraft.correctIndex === oIdx
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'border border-rose-500/35 bg-black/40 text-rose-200'
+                                    }`}
+                                  >
+                                    {String.fromCharCode(65 + oIdx)}
+                                  </button>
+                                  <input
+                                    type="text"
+                                    value={opt}
+                                    onChange={(e) => {
+                                      const nextOpts = [...editDraft.options] as [
+                                        string,
+                                        string,
+                                        string,
+                                        string,
+                                      ];
+                                      nextOpts[oIdx] = e.target.value;
+                                      setEditDraft({ ...editDraft, options: nextOpts });
+                                    }}
+                                    className="min-w-0 flex-1 rounded-lg border border-rose-500/30 bg-black/50 px-2 py-1 text-xs text-white focus:border-rose-400 focus:outline-none"
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              value={editDraft.explanation}
+                              onChange={(e) =>
+                                setEditDraft({ ...editDraft, explanation: e.target.value })
+                              }
+                              placeholder="Explanation"
+                              className="w-full rounded-lg border border-rose-500/30 bg-black/50 px-2.5 py-1.5 text-xs text-white focus:border-rose-400 focus:outline-none"
+                            />
+                            <div className="flex items-center justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingQuestionId(null);
+                                  setEditDraft(null);
+                                }}
+                                className="rounded-lg border border-rose-500/30 px-2.5 py-1 text-[11px] font-semibold text-rose-200"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={saveQuestionEdit}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>Save</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="font-devanagari font-semibold leading-snug text-white">
+                                <span className="mr-1.5 font-mono text-rose-400">Q{idx + 1}.</span>
+                                {formatMathAndChemistry(q.question)}
+                              </p>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditingQuestion(q)}
+                                  aria-label={`Edit question ${idx + 1}`}
+                                  className="rounded-lg p-1.5 text-rose-200/80 hover:bg-rose-900/50 hover:text-white"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeExtractedQuestion(q.id)}
+                                  aria-label={`Remove question ${idx + 1}`}
+                                  className="rounded-lg p-1.5 text-rose-300/80 hover:bg-rose-900/60 hover:text-rose-200"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="mt-2 grid grid-cols-1 gap-1 sm:grid-cols-2">
+                              {q.options.map((opt, oIdx) => (
+                                <div
+                                  key={oIdx}
+                                  className={`font-devanagari rounded-lg px-2 py-1 text-[11px] ${
+                                    oIdx === q.correctIndex
+                                      ? 'border border-emerald-500/40 bg-emerald-500/15 font-semibold text-emerald-200'
+                                      : 'bg-black/30 text-rose-100/75'
+                                  }`}
+                                >
+                                  {String.fromCharCode(65 + oIdx)}. {formatMathAndChemistry(opt)}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* INLINE QUIZ NAME DRAWER FOR "ADD TO QUIZ" */}
+            {saveDialogOpen && hasExtractedQuestions && (
+              <div className="space-y-2.5 rounded-2xl border border-purple-400/45 bg-purple-950/60 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="new-extracted-quiz-name"
+                    className="text-xs font-bold text-purple-100"
+                  >
+                    Name Your New Quiz File
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setSaveDialogOpen(false)}
+                    aria-label="Close save quiz name input"
+                    className="rounded-lg p-1 text-purple-200 hover:bg-purple-900/60"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <input
+                  id="new-extracted-quiz-name"
+                  type="text"
+                  value={quizNameInput}
+                  onChange={(e) => setQuizNameInput(e.target.value)}
+                  placeholder="e.g., Physics Ch 10 Important Questions"
+                  className="w-full rounded-xl border border-purple-400/40 bg-black/55 px-3 py-2 text-sm text-white placeholder:text-purple-200/45 focus:border-purple-300 focus:outline-none"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] text-purple-200/80">
+                    Saves as a separate quiz file in My Quizzes (never overwrites existing quizzes).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleConfirmSaveAsNewQuiz}
+                    className="study-purple-btn inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-white transition active:scale-95"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>Save Quiz</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* AFTER EXTRACTION ACTION PANEL: SOLVE & ADD TO QUIZ (Matches Reference Design) */}
+            <div className="rounded-2xl border border-rose-500/25 bg-[#19040b]/85 p-3">
+              <p className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-rose-100/90">
+                <Lightbulb className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+                <span>
+                  {hasExtractedQuestions
+                    ? `${extractionPreview?.questions.length} extracted questions ready — choose an action:`
+                    : 'After extraction, you can:'}
+                </span>
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={extracting || !hasExtractedQuestions}
+                  onClick={handleSolveExtracted}
+                  className="study-crimson-btn flex min-h-[44px] items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Solve</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={extracting || !hasExtractedQuestions}
+                  onClick={handleOpenAddToQuiz}
+                  className="study-purple-btn flex min-h-[44px] items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <PlusCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Add to Quiz</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION B: CREATE A QUIZ (AI-Powered Subject + Class + Chapter + Count) */}
+        <section aria-label="Create a Quiz" className="study-crimson-card overflow-hidden rounded-3xl">
+          <div className="relative flex items-start justify-between gap-2 border-b border-rose-500/20 bg-gradient-to-r from-rose-950/80 via-[#380614]/70 to-transparent px-4 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500 to-red-700 text-white shadow-[0_0_18px_rgba(255,30,86,0.65)]">
+                  <Wand2 className="h-5 w-5" aria-hidden="true" />
+                </span>
+                <h2 className="font-display text-lg font-bold text-white">Create a Quiz</h2>
+              </div>
+              <p className="mt-2 max-w-xs text-xs leading-relaxed text-rose-100/80 sm:text-sm">
+                Generate a quiz with your preferred subject, class and chapter.
               </p>
             </div>
+            <CrimsonTargetGraphic className="-mt-1 h-16 w-16 shrink-0" />
+          </div>
+
+          <div className="space-y-2.5 p-4">
+            {/* 1. SELECT SUBJECT */}
+            <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="study-subject-select"
+                  className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                >
+                  <BookOpen className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                  <span>Select Subject</span>
+                </label>
+
+                <div className="relative min-w-0 flex-1 max-w-[56%]">
+                  <select
+                    id="study-subject-select"
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    className="w-full appearance-none bg-transparent py-1 pr-6 text-right text-xs font-semibold text-rose-100 focus:outline-none sm:text-sm"
+                  >
+                    {STUDY_SUBJECTS.map((s) => (
+                      <option key={s} value={s} className="bg-[#18040c] text-white">
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-rose-300"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              {subject === 'Other' && (
+                <input
+                  type="text"
+                  value={customSubject}
+                  onChange={(e) => setCustomSubject(e.target.value)}
+                  placeholder="Enter custom subject (e.g., Economics, Sanskrit, Reasoning)"
+                  className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
+                />
+              )}
+            </div>
+
+            {/* 2. SELECT CLASS */}
+            <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="study-class-select"
+                  className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                >
+                  <GraduationCap className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                  <span>Select Class</span>
+                </label>
+
+                <div className="relative min-w-0 flex-1 max-w-[56%]">
+                  <select
+                    id="study-class-select"
+                    value={studentClass}
+                    onChange={(e) => setStudentClass(e.target.value)}
+                    className="w-full appearance-none bg-transparent py-1 pr-6 text-right text-xs font-semibold text-rose-100 focus:outline-none sm:text-sm"
+                  >
+                    {STUDY_CLASSES.map((c) => (
+                      <option key={c} value={c} className="bg-[#18040c] text-white">
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-rose-300"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              {studentClass === 'Other' && (
+                <input
+                  type="text"
+                  value={customClass}
+                  onChange={(e) => setCustomClass(e.target.value)}
+                  placeholder="Enter custom class or exam (e.g., NEET, JEE, SSC, B.Sc)"
+                  className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
+                />
+              )}
+            </div>
+
+            {/* 3. SELECT CHAPTER (Dynamic by Subject & Class, "All Chapters" always first) */}
+            <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="study-chapter-select"
+                  className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                >
+                  <FileText className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                  <span>Select Chapter</span>
+                </label>
+
+                <div className="relative min-w-0 flex-1 max-w-[58%]">
+                  <select
+                    id="study-chapter-select"
+                    value={chapter}
+                    onChange={(e) => setChapter(e.target.value)}
+                    className="w-full appearance-none truncate bg-transparent py-1 pr-6 text-right text-xs font-semibold text-rose-100 focus:outline-none sm:text-sm"
+                  >
+                    {chapterOptions.map((ch) => (
+                      <option key={ch} value={ch} className="bg-[#18040c] text-white">
+                        {ch}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-rose-300"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              {chapter === 'Other' && (
+                <input
+                  type="text"
+                  value={customChapter}
+                  onChange={(e) => setCustomChapter(e.target.value)}
+                  placeholder="Enter custom chapter or topic name"
+                  className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
+                />
+              )}
+            </div>
+
+            {/* 4. NO. OF QUESTIONS */}
+            <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="study-qcount-select"
+                  className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                >
+                  <HelpCircle className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                  <span>No. of Questions</span>
+                </label>
+
+                <div className="relative min-w-0 flex-1 max-w-[56%]">
+                  <select
+                    id="study-qcount-select"
+                    value={questionCountOption}
+                    onChange={(e) => setQuestionCountOption(e.target.value)}
+                    className="w-full appearance-none bg-transparent py-1 pr-6 text-right text-xs font-semibold text-rose-100 focus:outline-none sm:text-sm"
+                  >
+                    {QUESTION_COUNT_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt} className="bg-[#18040c] text-white">
+                        {opt === 'Other' ? 'Other' : `${opt} Questions`}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-rose-300"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              {questionCountOption === 'Other' && (
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={customQuestionCount}
+                  onChange={(e) => setCustomQuestionCount(e.target.value)}
+                  placeholder="Enter number of questions (1 – 100)"
+                  className="mt-2 w-full rounded-xl border border-rose-400/35 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-rose-400 focus:outline-none"
+                />
+              )}
+            </div>
+
+            {generateError && (
+              <div className="flex items-start gap-2 rounded-2xl border border-rose-500/50 bg-rose-950/80 px-3.5 py-2.5 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <span>{generateError}</span>
+              </div>
+            )}
+
+            {/* PRIMARY CTA: GENERATE QUIZ -> */}
             <button
               type="button"
-              disabled={cameraScanningNow}
-              onClick={() => void scanCameraFrameNow()}
-              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-cyan-500 via-purple-600 to-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-[0_0_24px_rgba(34,211,238,0.45)] transition-transform hover:scale-[1.02] active:scale-95 disabled:opacity-60 whitespace-nowrap"
+              disabled={generatingQuiz}
+              onClick={() => void handleGenerateQuiz()}
+              className="study-crimson-btn mt-2 flex min-h-[52px] w-full items-center justify-center gap-2.5 rounded-full px-6 py-3.5 font-display text-base font-bold text-white transition active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-70"
             >
-              {cameraScanningNow ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              {generatingQuiz ? (
+                <>
+                  <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                  <span>Generating AI Quiz...</span>
+                </>
               ) : (
-                <Scan className="h-4 w-4" aria-hidden="true" />
+                <>
+                  <Rocket className="h-5 w-5" aria-hidden="true" />
+                  <span>Generate Quiz</span>
+                  <ArrowRight className="h-5 w-5" aria-hidden="true" />
+                </>
               )}
-              <span>{cameraScanningNow ? 'Scanning...' : 'Scan It'}</span>
             </button>
           </div>
         </section>
-      )}
-
-      {/* Primary Focal Panel: Background Screen / Lecture Capture */}
-      <section
-        aria-label="Live background study capture"
-        className="glass-card mb-6 rounded-3xl p-5"
-      >
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <Monitor className="h-4 w-4 text-purple-500 dark:text-cyan-400" aria-hidden="true" />
-              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Screen Study &amp; Background Lecture Capture
-              </h2>
-              {isCapturingScreen && (
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-300">
-                  <span className="h-2 w-2 rounded-full bg-cyan-400" />
-                  Scanning every {screenIntervalSec}s
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-xs text-slate-600 dark:text-indigo-200/75">
-              Share your YouTube class, coaching video, or PDF tab once. Only changed slides are sent to AI and saved as exam questions in the same language as the slide.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {!isCapturingScreen ? (
-              <>
-                <label htmlFor="capture-interval-select" className="sr-only">
-                  Capture interval
-                </label>
-                <select
-                  id="capture-interval-select"
-                  value={screenIntervalSec}
-                  onChange={(e) => onChangeScreenInterval(Number(e.target.value))}
-                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 dark:border-purple-500/25 dark:bg-[#0d0a26] dark:text-indigo-100"
-                >
-                  <option value={5}>Every 5s (Fastest)</option>
-                  <option value={6}>Every 6s (Recommended)</option>
-                  <option value={10}>Every 10s</option>
-                  <option value={15}>Every 15s</option>
-                  <option value={20}>Every 20s</option>
-                  <option value={30}>Every 30s</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void handleStartLiveScreenClick()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:from-purple-500 hover:to-indigo-500 whitespace-nowrap"
-                >
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Start Auto Screen Study</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onStopScreenCapture}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
-                >
-                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Stop Auto-Scan</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {lastCapturedPreview && (
-          <div className="mt-4 flex items-center gap-3 border-t border-slate-200/80 pt-3 dark:border-purple-500/20">
-            <img
-              src={lastCapturedPreview}
-              alt="Latest captured study screen frame"
-              referrerPolicy="no-referrer"
-              className="h-14 w-24 rounded-lg border border-slate-200 object-cover dark:border-purple-500/30"
-            />
-            <div className="text-xs text-slate-600 dark:text-indigo-200/80">
-              <p className="font-semibold text-slate-900 dark:text-white">
-                Latest background frame captured
-              </p>
-              <p>Keep studying — new Hindi questions are appended automatically without duplicates.</p>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Study Composer: Multi-Photo Gallery, Lecture Video & Notes */}
-      <form
-        ref={uploadSectionRef}
-        onSubmit={(e) => void handleExtractSubmit(e)}
-        className="glass-card mb-6 rounded-3xl p-4 sm:p-5"
-      >
-        <label htmlFor="study-notes-textarea" className="sr-only">
-          Paste study notes, textbook text, or lecture transcript
-        </label>
-        <textarea
-          id="study-notes-textarea"
-          rows={4}
-          value={notesText}
-          onChange={(e) => setNotesText(e.target.value)}
-          placeholder="Paste textbook paragraphs, handwritten note transcripts, or attach multiple gallery photos & lecture videos below to generate Hindi CBT questions..."
-          className="w-full resize-y bg-transparent text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-white dark:placeholder:text-indigo-300/50"
-        />
-
-        {stagedImages.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-2.5 border-t border-slate-200/70 pt-3 dark:border-purple-500/20">
-            {stagedImages.map((img, idx) => (
-              <div
-                key={`${img.label}-${idx}`}
-                className="group relative h-20 w-28 overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-purple-500/30 dark:bg-[#0d0a26]"
-              >
-                <img
-                  src={img.previewUrl}
-                  alt={img.label}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStagedImages((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))
-                  }
-                  aria-label={`Remove ${img.label}`}
-                  className="absolute top-1 right-1 flex h-6 w-6 items-center justify-center rounded-md bg-slate-900/80 text-white hover:bg-rose-600"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-3 dark:border-purple-500/20">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <input
-              ref={photoInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                void handlePhotoFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => photoInputRef.current?.click()}
-              disabled={isPreparingMedia}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap dark:text-indigo-100 dark:hover:bg-purple-900/40"
-            >
-              <ImagePlus className="h-4 w-4 text-emerald-500" aria-hidden="true" />
-              <span>Add Photos (Multi)</span>
-            </button>
-
-            <input
-              ref={videoInputRef}
-              type="file"
-              accept="video/mp4,video/webm,video/quicktime"
-              className="hidden"
-              onChange={(e) => {
-                void handleVideoFile(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => videoInputRef.current?.click()}
-              disabled={isPreparingMedia}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap dark:text-indigo-100 dark:hover:bg-purple-900/40"
-            >
-              <Film className="h-4 w-4 text-purple-400" aria-hidden="true" />
-              <span>Upload Video</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleOpenCamera()}
-              disabled={isPreparingMedia}
-              className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap dark:text-indigo-100 dark:hover:bg-purple-900/40"
-            >
-              <Camera className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-              <span>Scan with Camera</span>
-            </button>
-          </div>
-
-          <button
-            type="submit"
-            disabled={isPreparingMedia}
-            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2.5 text-xs font-semibold text-white transition-all hover:from-purple-500 hover:to-indigo-500 disabled:opacity-50 whitespace-nowrap"
-          >
-            {isPreparingMedia ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Extract Questions</span>
-          </button>
-        </div>
-      </form>
-
-      {/* Sample Study Diagrams */}
-      <div className="mb-7">
-        <p className="mb-2.5 text-xs font-semibold text-slate-500 dark:text-indigo-200/75">
-          Try instant diagram OCR &amp; AI extraction with sample sheets
-        </p>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {SAMPLE_STUDY_SHEETS.map((sample) => (
-            <button
-              key={sample.id}
-              type="button"
-              onClick={() => void handleUseSampleSheet(sample)}
-              className="glass-card flex items-center gap-3 rounded-2xl p-2.5 text-left transition-all hover:border-purple-400/70"
-            >
-              <div className="h-14 w-20 shrink-0 overflow-hidden rounded-xl bg-slate-100 dark:bg-[#0d0a26]">
-                <img
-                  src={sample.imageUrl}
-                  alt={sample.title}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover"
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
-                  {sample.title}
-                </p>
-                <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-indigo-200/70">
-                  {sample.subject} · {sample.caption}
-                </p>
-              </div>
-            </button>
-          ))}
-        </div>
       </div>
 
-      {/* Background Queue Status */}
-      {recentJobs.length > 0 && (
-        <section aria-label="Background extraction activity" className="mb-7">
-          <div className="mb-2.5 flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-700 dark:text-indigo-200">
-              Background Extraction Activity
-            </h2>
-            {activeJobs.length > 0 && (
-              <span className="font-mono text-xs tabular-nums text-cyan-500 dark:text-cyan-300">
-                {activeJobs.length} processing...
-              </span>
-            )}
-          </div>
-          <ul className="glass-card divide-y divide-slate-200/70 rounded-2xl dark:divide-purple-500/20">
-            {recentJobs.map((job) => (
-              <li key={job.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  {job.status === 'analyzing' || job.status === 'queued' ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-400" aria-hidden="true" />
-                  ) : job.status === 'done' ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
-                  ) : (
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" aria-hidden="true" />
-                  )}
-                  <span className="truncate font-medium text-slate-800 dark:text-white">
-                    {job.label}
-                  </span>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                  {job.status === 'done' && (job.modelLabel || job.modelUsed) && (
-                    <span
-                      title={job.modelUsed}
-                      className="rounded-md border border-slate-200/80 bg-slate-100/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-purple-500/25 dark:bg-[#130f33] dark:text-cyan-300/90"
-                    >
-                      {job.modelLabel || job.modelUsed}
-                    </span>
-                  )}
-                  <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-indigo-200/75">
-                    {job.status === 'done'
-                      ? `+${job.addedCount ?? 0} questions`
-                      : job.status === 'error'
-                        ? job.errorMessage ?? 'Failed'
-                        : 'Extracting...'}
-                  </span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {/* Collected Questions List */}
-      <section aria-label="Collected questions in quiz file">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              Extracted Questions ({activeQuiz?.questions.length ?? 0})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-indigo-200/75">
-              Extracted questions match your study material&apos;s language and are ready for CBT practice.
-            </p>
-          </div>
-          {activeQuiz && activeQuiz.questions.length > 0 && (
-            <button
-              type="button"
-              onClick={onGoToQuiz}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:from-purple-500 hover:to-indigo-500 whitespace-nowrap"
-            >
-              <span>Launch CBT Quiz</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-
-        {!activeQuiz || activeQuiz.questions.length === 0 ? (
-          <div className="glass-card rounded-3xl border-dashed px-6 py-10 text-center">
-            <FileText className="mx-auto h-7 w-7 text-purple-400" aria-hidden="true" />
-            <p className="mt-2 text-sm font-semibold text-slate-800 dark:text-white">
-              No questions captured in this session yet
-            </p>
-            <p className="mt-1 text-xs text-slate-500 dark:text-indigo-200/70">
-              Start Screen Study, Camera Auto-Scan, drop textbook photos/videos, or paste study notes above.
-            </p>
-          </div>
-        ) : (
-          <ol className="glass-card divide-y divide-slate-200/70 rounded-3xl dark:divide-purple-500/20">
-            {activeQuiz.questions.map((q, idx) => (
-              <li
-                key={q.id}
-                className="flex items-start justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-slate-50/70 dark:hover:bg-purple-900/20"
+      {/* LIVE CAMERA CAPTURE MODAL */}
+      {cameraModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Capture study question photo"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90 p-4 backdrop-blur-md"
+        >
+          <div className="study-crimson-card w-full max-w-md overflow-hidden rounded-3xl">
+            <div className="flex items-center justify-between border-b border-rose-500/25 px-4 py-3">
+              <p className="font-display text-sm font-bold text-white">Capture Question Photo</p>
+              <button
+                type="button"
+                onClick={closeCameraModal}
+                aria-label="Close camera"
+                className="rounded-full p-1.5 text-rose-200 hover:bg-rose-900/50"
               >
-                <div className="min-w-0 flex-1">
-                  <p className="font-devanagari text-sm font-medium text-slate-900 dark:text-white">
-                    <span className="mr-2 font-mono text-xs tabular-nums text-purple-400">
-                      {String(idx + 1).padStart(2, '0')}.
-                    </span>
-                    {formatMathAndChemistry(q.question)}
-                  </p>
-                  <p className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-indigo-200/70">
-                    <span>{q.conceptTag}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{q.importance === 'high' ? 'Exam Important' : 'Core Concept'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{q.sourceLabel}</span>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void onDeleteQuestion(q.id)}
-                  aria-label={`Delete question ${idx + 1}`}
-                  className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </li>
-            ))}
-          </ol>
-        )}
-      </section>
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="relative aspect-[3/4] w-full bg-black">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                className="h-full w-full object-cover"
+              />
+            </div>
+
+            {cameraError && (
+              <p className="px-4 pt-2 text-xs text-rose-300">{cameraError}</p>
+            )}
+
+            <div className="flex items-center justify-between gap-3 p-4">
+              <button
+                type="button"
+                onClick={() => {
+                  closeCameraModal();
+                  cameraFileInputRef.current?.click();
+                }}
+                className="rounded-full border border-rose-500/40 bg-rose-950/60 px-4 py-2.5 text-xs font-semibold text-rose-100"
+              >
+                Use Device Camera
+              </button>
+              <button
+                type="button"
+                onClick={() => void snapLiveCameraPhoto()}
+                className="study-crimson-btn inline-flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-bold text-white"
+              >
+                <Camera className="h-4 w-4" />
+                <span>Capture &amp; Extract</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

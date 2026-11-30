@@ -206,9 +206,9 @@ export function Sidebar({
                   key={subject}
                   type="button"
                   onClick={() => setSubjectFilter(subject)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                     subjectFilter === subject
-                      ? 'bg-purple-600 text-white'
+                      ? 'btn-selected-red-glow'
                       : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:bg-purple-900/40 dark:hover:text-white'
                   }`}
                 >
@@ -228,9 +228,9 @@ export function Sidebar({
             onGoHome();
             onCloseMobile();
           }}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-all ${
             activeTab === 'home'
-              ? 'bg-purple-50 text-purple-700 dark:bg-purple-600/25 dark:text-purple-200'
+              ? 'btn-selected-red-glow'
               : 'text-slate-700 hover:bg-slate-200/60 dark:text-indigo-100/80 dark:hover:bg-purple-900/30'
           }`}
         >
@@ -246,9 +246,9 @@ export function Sidebar({
             onOpenMyQuizzes();
             onCloseMobile();
           }}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-all ${
             activeTab === 'quizzes'
-              ? 'bg-purple-50 text-purple-700 dark:bg-purple-600/25 dark:text-purple-200'
+              ? 'btn-selected-red-glow'
               : 'text-slate-700 hover:bg-slate-200/60 dark:text-indigo-100/80 dark:hover:bg-purple-900/30'
           }`}
         >
@@ -267,9 +267,9 @@ export function Sidebar({
             onOpenAnalytics();
             onCloseMobile();
           }}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-all ${
             activeTab === 'analytics'
-              ? 'bg-purple-50 text-purple-700 dark:bg-purple-600/25 dark:text-purple-200'
+              ? 'btn-selected-red-glow'
               : 'text-slate-700 hover:bg-slate-200/60 dark:text-indigo-100/80 dark:hover:bg-purple-900/30'
           }`}
         >
@@ -288,9 +288,9 @@ export function Sidebar({
             onOpenWeakBank();
             onCloseMobile();
           }}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-all ${
             activeTab === 'weak'
-              ? 'bg-purple-50 text-purple-700 dark:bg-purple-600/25 dark:text-purple-200'
+              ? 'btn-selected-red-glow'
               : 'text-slate-700 hover:bg-slate-200/60 dark:text-indigo-100/80 dark:hover:bg-purple-900/30'
           }`}
         >
@@ -309,9 +309,9 @@ export function Sidebar({
             onOpenFlashcards();
             onCloseMobile();
           }}
-          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium transition-all ${
             activeTab === 'flashcards'
-              ? 'bg-purple-50 text-purple-700 dark:bg-purple-600/25 dark:text-purple-200'
+              ? 'btn-selected-red-glow'
               : 'text-slate-700 hover:bg-slate-200/60 dark:text-indigo-100/80 dark:hover:bg-purple-900/30'
           }`}
         >
@@ -405,9 +405,9 @@ export function Sidebar({
                           </div>
                         ) : (
                           <div
-                            className={`flex items-start justify-between gap-1 rounded-xl transition-colors ${
+                            className={`flex items-start justify-between gap-1 rounded-xl transition-all ${
                               isActive
-                                ? 'bg-purple-100/80 text-slate-950 dark:bg-purple-600/30 dark:text-white'
+                                ? 'btn-selected-red-glow'
                                 : 'text-slate-700 hover:bg-slate-200/50 dark:text-indigo-100/85 dark:hover:bg-purple-900/30'
                             }`}
                           >
@@ -432,7 +432,7 @@ export function Sidebar({
                                 onSelectQuiz(quiz.id);
                                 onCloseMobile();
                               }}
-                              className="min-w-0 flex-1 rounded-xl px-2.5 py-2 text-left focus-visible:outline-2 focus-visible:outline-purple-500"
+                              className="min-w-0 flex-1 rounded-xl px-2.5 py-2 text-left focus-visible:outline-2 focus-visible:outline-rose-400/80"
                             >
                               <div className="flex items-center gap-1.5">
                                 {isActive && isCapturingLive && (

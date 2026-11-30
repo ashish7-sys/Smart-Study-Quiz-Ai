@@ -14,9 +14,11 @@ import {
 import {
   chatWithStudyAiRouter,
   clearAllModelCooldowns,
+  curateImportantFlashcardsWithGemini,
   explainQuestionDoubtWithGemini,
   explainQuestionFullWithRouter,
   extractQuestionsWithGemini,
+  generateStructuredQuizWithGemini,
   getAiRouterStatusSnapshot,
   isDisallowedModelId,
   synthesizeHindiSpeechWithRouter,
@@ -51,6 +53,12 @@ import type { ReviewRating, SourceType } from './src/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_STUDY_MEDIA_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
 const ALLOWED_SOURCES = new Set<SourceType>(['screen', 'video', 'photo', 'camera', 'notes']);
 const AUTO_CAPTURE_COOLDOWN_MS = 4_500;
 let lastAutoCaptureAtMs = 0;
@@ -90,11 +98,12 @@ function requireAdmin(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '24mb' }));
 
   const isAllowedOrigin = (origin: string): boolean => {
-    if (origin === process.env.APP_URL) return true;
-    return /^(https?:\/\/localhost(:\d+)?|capacitor:\/\/localhost|ionic:\/\/localhost)$/i.test(
+    if (!origin) return true;
+    if (process.env.APP_URL && origin === process.env.APP_URL) return true;
+    return /^(https?:\/\/localhost(:\d+)?|https?:\/\/127\.0\.0\.1(:\d+)?|capacitor:\/\/localhost|ionic:\/\/localhost|https:\/\/[a-z0-9.-]+\.(run\.app|onrender\.com|web\.app|firebaseapp\.com))$/i.test(
       origin
     );
   };
@@ -114,12 +123,192 @@ async function startServer() {
       res.status(204).end();
       return;
     }
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
 
-  // --- Health, Profile & Settings ---
+  // --- Ephemeral RAM-Only Single-Use Mobile Google Auth Relay (3-min TTL, never persisted) ---
+  const MOBILE_AUTH_TTL_MS = 180_000;
+  const MOBILE_AUTH_STATE_RE = /^[a-zA-Z0-9_-]{16,128}$/;
+  const mobileAuthPendingTokens = new Map<
+    string,
+    { idToken: string; accessToken: string; createdAt: number }
+  >();
+
+  const pruneExpiredMobileAuthTokens = () => {
+    const now = Date.now();
+    for (const [key, entry] of mobileAuthPendingTokens.entries()) {
+      if (now - entry.createdAt > MOBILE_AUTH_TTL_MS) {
+        mobileAuthPendingTokens.delete(key);
+      }
+    }
+    while (mobileAuthPendingTokens.size > 500) {
+      const oldestKey = mobileAuthPendingTokens.keys().next().value;
+      if (!oldestKey) break;
+      mobileAuthPendingTokens.delete(oldestKey);
+    }
+  };
+
+  app.post('/api/mobile-auth/complete', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    pruneExpiredMobileAuthTokens();
+    const state = typeof req.body?.state === 'string' ? req.body.state.trim() : '';
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const accessToken =
+      typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+
+    if (!MOBILE_AUTH_STATE_RE.test(state)) {
+      res.status(400).json({ error: 'Invalid auth state.' });
+      return;
+    }
+    if (!idToken && !accessToken) {
+      res.status(400).json({ error: 'Missing Google OAuth token.' });
+      return;
+    }
+    if (idToken.length > 8192 || accessToken.length > 4096) {
+      res.status(400).json({ error: 'Invalid token payload size.' });
+      return;
+    }
+
+    mobileAuthPendingTokens.set(state, {
+      idToken,
+      accessToken,
+      createdAt: Date.now(),
+    });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/mobile-auth/poll', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    pruneExpiredMobileAuthTokens();
+    const state = typeof req.query?.state === 'string' ? req.query.state.trim() : '';
+    if (!MOBILE_AUTH_STATE_RE.test(state)) {
+      res.status(400).json({ ready: false, error: 'Invalid auth state.' });
+      return;
+    }
+    const entry = mobileAuthPendingTokens.get(state);
+    if (!entry) {
+      res.json({ ready: false });
+      return;
+    }
+    // Single-use: immediately delete upon delivery
+    mobileAuthPendingTokens.delete(state);
+    res.json({
+      ready: true,
+      idToken: entry.idToken,
+      accessToken: entry.accessToken,
+    });
+  });
+
+  // --- Health, Release Proxy, Profile & Settings ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, developerEmail: getDeveloperEmail() });
+  });
+
+  let cachedLatestRelease: { expiresAt: number; payload: Record<string, unknown> } | null = null;
+  app.get('/api/app/latest-release', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (cachedLatestRelease && Date.now() < cachedLatestRelease.expiresAt) {
+      res.json(cachedLatestRelease.payload);
+      return;
+    }
+
+    const repo = 'ashish7-sys/Study-Quiz-Ai';
+    const fallbackManifestPath = path.resolve(process.cwd(), 'public', 'version.json');
+    let fallbackManifest: Record<string, unknown> | null = null;
+    try {
+      const fsSync = await import('node:fs');
+      if (fsSync.existsSync(fallbackManifestPath)) {
+        fallbackManifest = JSON.parse(fsSync.readFileSync(fallbackManifestPath, 'utf8'));
+      }
+    } catch {
+      fallbackManifest = null;
+    }
+
+    try {
+      const ghHeaders: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'StudyQuizAI-Release-Proxy',
+      };
+      if (process.env.GITHUB_TOKEN) {
+        ghHeaders.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+      }
+      const ghRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: ghHeaders,
+      });
+
+      if (ghRes.ok) {
+        const data = (await ghRes.json()) as {
+          tag_name?: string;
+          name?: string;
+          body?: string;
+          html_url?: string;
+          published_at?: string;
+          assets?: Array<{ name?: string; browser_download_url?: string }>;
+        };
+        const versionName = String(data.tag_name || data.name || '').replace(/^v/i, '').trim();
+        const apkAsset = (data.assets || []).find(
+          (a) =>
+            typeof a.name === 'string' &&
+            a.name.toLowerCase().endsWith('.apk') &&
+            typeof a.browser_download_url === 'string'
+        );
+        const codeMatch = String(data.body || '').match(/versionCode:\s*(\d+)/i);
+        const payload = {
+          versionName: versionName || String(fallbackManifest?.versionName || '1.2.0'),
+          versionCode: codeMatch ? Number.parseInt(codeMatch[1], 10) : undefined,
+          apkUrl:
+            apkAsset?.browser_download_url ||
+            `https://github.com/${repo}/releases/latest/download/StudyQuiz-AI-signed.apk`,
+          releasePageUrl: data.html_url || `https://github.com/${repo}/releases/latest`,
+          publishedAt: data.published_at,
+          forceUpdate: false,
+          releaseNotes: String(data.body || '')
+            .split(/\r?\n/)
+            .map((l) => l.replace(/^[-*•#]+\s*/, '').trim())
+            .filter((l) => l && !/^versionCode:/i.test(l))
+            .slice(0, 5),
+        };
+        cachedLatestRelease = { expiresAt: Date.now() + 60_000, payload };
+        res.json(payload);
+        return;
+      }
+    } catch {
+      // Fall through to HTML redirect check (no REST rate limit)
+    }
+
+    // Fallback: follow GitHub /releases/latest redirect URL (never rate-limited by GitHub API)
+    try {
+      const redirRes = await fetch(`https://github.com/${repo}/releases/latest`, {
+        method: 'GET',
+        redirect: 'manual',
+      });
+      const loc = redirRes.headers.get('location') || '';
+      const tagMatch = loc.match(/\/releases\/tag\/v?([^/?#]+)/i);
+      if (tagMatch?.[1]) {
+        const versionName = tagMatch[1].trim();
+        const payload = {
+          versionName,
+          apkUrl: `https://github.com/${repo}/releases/download/v${versionName}/StudyQuiz-AI-signed.apk`,
+          releasePageUrl: `https://github.com/${repo}/releases/tag/v${versionName}`,
+          forceUpdate: false,
+          releaseNotes: Array.isArray(fallbackManifest?.releaseNotes)
+            ? fallbackManifest.releaseNotes
+            : ['Latest StudyQuiz AI APK update ready to install.'],
+        };
+        cachedLatestRelease = { expiresAt: Date.now() + 60_000, payload };
+        res.json(payload);
+        return;
+      }
+    } catch {
+      // Fall through to local public/version.json manifest
+    }
+
+    if (fallbackManifest) {
+      res.json(fallbackManifest);
+      return;
+    }
+    res.status(404).json({ error: 'No release metadata available yet.' });
   });
 
   app.get('/api/stats', (_req, res) => {
@@ -601,6 +790,223 @@ async function startServer() {
     }
   });
 
+  // --- Stateless Study Material Extraction Preview (Photos, Camera, Video Frames, PDFs, Docs) ---
+  app.post('/api/study/extract-preview', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const rawFiles = Array.isArray(body.files)
+        ? body.files
+        : Array.isArray(body.images)
+          ? body.images
+          : [];
+      const sanitizedMedia: StudyImageInput[] = [];
+      for (const item of rawFiles.slice(0, 6)) {
+        if (
+          item &&
+          typeof item.data === 'string' &&
+          item.data.length > 20 &&
+          typeof item.mimeType === 'string' &&
+          ALLOWED_STUDY_MEDIA_MIMES.has(item.mimeType)
+        ) {
+          sanitizedMedia.push({
+            mimeType: item.mimeType as StudyImageInput['mimeType'],
+            data: item.data,
+            label: typeof item.label === 'string' ? item.label.slice(0, 80) : undefined,
+          });
+        }
+      }
+
+      const studyText = typeof body.studyText === 'string' ? body.studyText.trim().slice(0, 18000) : '';
+      if (sanitizedMedia.length === 0 && !studyText) {
+        res.status(400).json({
+          error: 'Please upload a photo, video, PDF, or text document to extract questions.',
+        });
+        return;
+      }
+
+      const sourceType: SourceType = ALLOWED_SOURCES.has(body.sourceType)
+        ? body.sourceType
+        : 'photo';
+      const sourceLabel =
+        typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
+          ? body.sourceLabel.trim().slice(0, 100)
+          : sanitizedMedia[0]?.label || 'Uploaded Study Material';
+      const questionCount =
+        typeof body.questionCount === 'number' && Number.isFinite(body.questionCount)
+          ? Math.min(30, Math.max(1, Math.round(body.questionCount)))
+          : 10;
+      const studentClass =
+        typeof body.studentClass === 'string' && body.studentClass.trim()
+          ? body.studentClass.trim().slice(0, 60)
+          : null;
+
+      const extracted = await extractQuestionsWithGemini({
+        subject: typeof body.subject === 'string' ? body.subject.trim() : '',
+        topicHint: sourceLabel,
+        sourceType,
+        sourceLabel,
+        studyText: studyText || undefined,
+        images: sanitizedMedia.length > 0 ? sanitizedMedia : undefined,
+        questionCount,
+        studentClass,
+      });
+
+      const nowIso = new Date().toISOString();
+      const questions = extracted.questions.map((d, idx) => ({
+        id: `ext-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        question: d.question,
+        options: d.options,
+        correctIndex: d.correctIndex,
+        explanation: d.explanation,
+        hint: d.hint,
+        importance: d.importance,
+        isImportantFlashcard: d.isImportantFlashcard,
+        importanceReason: d.importanceReason,
+        conceptTag: d.conceptTag,
+        sourceLabel: d.sourceLabel,
+        sourceType: d.sourceType,
+        flashcardFront: d.flashcardFront,
+        flashcardBack: d.flashcardBack,
+        bookmarked: false,
+        attempts: 0,
+        wrongCount: 0,
+        skippedCount: 0,
+        lastAnsweredCorrect: null,
+        spacedRepetition: {
+          intervalDays: 1,
+          easeFactor: 2.5,
+          repetitions: 0,
+          nextReviewAt: nowIso,
+        },
+        createdAt: nowIso,
+      }));
+
+      res.json({
+        questions,
+        suggestedTitle: extracted.suggestedTitle,
+        detectedSubject: extracted.detectedSubject,
+        detectedLanguage: extracted.detectedLanguage || 'auto',
+        summary: extracted.summary,
+        modelUsed: extracted.modelUsed,
+        modelLabel: extracted.modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // --- Stateless Structured AI Quiz Generator (Subject + Class + Chapter + Question Count) ---
+  app.post('/api/study/generate-quiz', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 80) : '';
+      const studentClass =
+        typeof body.studentClass === 'string' ? body.studentClass.trim().slice(0, 60) : '';
+      const chapter = typeof body.chapter === 'string' ? body.chapter.trim().slice(0, 120) : '';
+      const rawCount = Number(body.questionCount);
+      const questionCount = Number.isFinite(rawCount)
+        ? Math.min(100, Math.max(1, Math.round(rawCount)))
+        : 10;
+      const availableChapters = Array.isArray(body.availableChapters)
+        ? body.availableChapters.map(String).slice(0, 30)
+        : undefined;
+
+      if (!subject || !studentClass || !chapter) {
+        res.status(400).json({
+          error: 'Please choose Subject, Class, and Chapter before generating a quiz.',
+        });
+        return;
+      }
+
+      const generated = await generateStructuredQuizWithGemini({
+        subject,
+        studentClass,
+        chapter,
+        questionCount,
+        availableChapters,
+      });
+
+      const nowIso = new Date().toISOString();
+      const questions = generated.questions.map((d, idx) => ({
+        id: `gen-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        question: d.question,
+        options: d.options,
+        correctIndex: d.correctIndex,
+        explanation: d.explanation,
+        hint: d.hint,
+        importance: d.importance,
+        isImportantFlashcard: d.isImportantFlashcard,
+        importanceReason: d.importanceReason,
+        conceptTag: d.conceptTag,
+        sourceLabel: d.sourceLabel,
+        sourceType: d.sourceType,
+        flashcardFront: d.flashcardFront,
+        flashcardBack: d.flashcardBack,
+        bookmarked: false,
+        attempts: 0,
+        wrongCount: 0,
+        skippedCount: 0,
+        lastAnsweredCorrect: null,
+        spacedRepetition: {
+          intervalDays: 1,
+          easeFactor: 2.5,
+          repetitions: 0,
+          nextReviewAt: nowIso,
+        },
+        createdAt: nowIso,
+      }));
+
+      res.json({
+        questions,
+        suggestedTitle: generated.suggestedTitle,
+        detectedSubject: generated.detectedSubject,
+        detectedLanguage: generated.detectedLanguage || 'auto',
+        summary: generated.summary,
+        modelUsed: generated.modelUsed,
+        modelLabel: generated.modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // --- AI Important Flashcards Curation (Selects ONLY High-Yield Questions) ---
+  app.post('/api/flashcards/curate', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const rawQuestions = Array.isArray(body.questions) ? body.questions : [];
+      if (rawQuestions.length === 0) {
+        res.status(400).json({ error: 'Provide quiz questions to curate important flashcards.' });
+        return;
+      }
+
+      const candidates = rawQuestions
+        .filter((q: unknown) => q && typeof (q as { id?: unknown }).id === 'string')
+        .slice(0, 120)
+        .map((q: Record<string, unknown>) => ({
+          id: String(q.id),
+          question: String(q.question ?? '').slice(0, 300),
+          answer: String(q.answer ?? '').slice(0, 180),
+          conceptTag: typeof q.conceptTag === 'string' ? q.conceptTag.slice(0, 60) : undefined,
+          importance: typeof q.importance === 'string' ? q.importance : undefined,
+          explanation: typeof q.explanation === 'string' ? q.explanation.slice(0, 200) : undefined,
+        }));
+
+      const result = await curateImportantFlashcardsWithGemini({
+        quizTitle: typeof body.quizTitle === 'string' ? body.quizTitle.slice(0, 120) : undefined,
+        subject: typeof body.subject === 'string' ? body.subject.slice(0, 60) : undefined,
+        questions: candidates,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   // --- Post-Quiz "Full Explain" Doubt Solver (Pool C Live API -> Pool B Gemma 4 -> Pool A) ---
   app.post('/api/explain-question', async (req, res) => {
     try {
@@ -812,8 +1218,13 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        index: false,
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

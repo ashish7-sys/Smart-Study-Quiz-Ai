@@ -28,6 +28,7 @@ import {
 import {
   auth,
   completeGoogleAuthCallbackUrl,
+  isMobileGoogleAuthInProgress,
   isNativeCapacitorApp,
   reloadCurrentUser,
   resendVerificationEmail,
@@ -72,6 +73,7 @@ import { AiStudyChatView } from './components/AiStudyChatView';
 import { QuizPerformanceModal } from './components/QuizPerformanceModal';
 import { AuthWelcomeScreen } from './components/AuthWelcomeScreen';
 import { MobileGoogleAuthBridge } from './components/MobileGoogleAuthBridge';
+import { StudyQuizLoadingScreen } from './components/StudyQuizLoadingScreen';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import ProfileAvatar from './components/ProfileAvatar';
 import { APP_VERSION_NAME } from './config/appVersion';
@@ -161,6 +163,32 @@ function StudyQuizMainApp() {
   // Firebase Auth & Real-Time Firestore Cloud Sync state
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  // Smooth cinematic full-screen boot loader reveal (brief hold + silky dissolve once authReady)
+  const [bootMinElapsed, setBootMinElapsed] = useState(() =>
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? true
+      : false
+  );
+  const [bootSplashGone, setBootSplashGone] = useState(() =>
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? true
+      : false
+  );
+
+  useEffect(() => {
+    if (bootMinElapsed) return;
+    const tid = window.setTimeout(() => setBootMinElapsed(true), 1350);
+    return () => window.clearTimeout(tid);
+  }, [bootMinElapsed]);
+
+  useEffect(() => {
+    if (!authReady || !bootMinElapsed || bootSplashGone) return;
+    const tid = window.setTimeout(() => setBootSplashGone(true), 480);
+    return () => window.clearTimeout(tid);
+  }, [authReady, bootMinElapsed, bootSplashGone]);
+
   // Session-only skip flag (intentionally NOT persisted to localStorage so login appears again next open)
   const [skippedAuthThisSession, setSkippedAuthThisSession] = useState(false);
   const [cloudSyncing, setCloudSyncing] = useState(false);
@@ -314,12 +342,16 @@ function StudyQuizMainApp() {
 
   useEffect(() => {
     let cancelled = false;
+    let lastCheckedAt = 0;
+
     void getInstalledAppVersion().then((info) => {
       if (!cancelled) setInstalledVersionName(info.versionName);
     });
 
-    // Silently check for updates ~2.2s after launch without blocking offline usage
-    const timer = window.setTimeout(() => {
+    const runSilentUpdateCheck = () => {
+      const now = Date.now();
+      if (now - lastCheckedAt < 30 * 60_000) return;
+      lastCheckedAt = now;
       void checkForAppUpdate()
         .then((res) => {
           if (cancelled) return;
@@ -346,13 +378,23 @@ function StudyQuizMainApp() {
           }
         })
         .catch(() => {
-          // Silent on startup when offline
+          // Silent when offline
         });
-    }, 2200);
+    };
+
+    // Silently check ~2.2s after launch AND whenever user returns to app (>30m since last check)
+    const timer = window.setTimeout(runSilentUpdateCheck, 2200);
+    const onForeground = () => {
+      if (document.visibilityState === 'visible') {
+        runSilentUpdateCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', onForeground);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onForeground);
     };
   }, [pushNotification]);
 
@@ -1592,13 +1634,15 @@ function StudyQuizMainApp() {
     const handles: Array<{ remove: () => Promise<void> }> = [];
 
     const syncNativeBackgroundResults = async () => {
-      try {
-        const pendingAuthUrl = await nativeFloatingOverlay.getPendingAuthRedirect();
-        if (active && pendingAuthUrl) {
-          void completeGoogleAuthCallbackUrl(pendingAuthUrl).catch(() => {});
+      if (!isMobileGoogleAuthInProgress()) {
+        try {
+          const pendingAuthUrl = await nativeFloatingOverlay.getPendingAuthRedirect();
+          if (active && pendingAuthUrl) {
+            void completeGoogleAuthCallbackUrl(pendingAuthUrl).catch(() => {});
+          }
+        } catch {
+          // ignore if no pending auth redirect
         }
-      } catch {
-        // ignore if no pending auth redirect
       }
 
       try {
@@ -2343,6 +2387,36 @@ function StudyQuizMainApp() {
     }
   };
 
+  const handlePersistImportantFlags = (
+    quizId: string,
+    importantIds: string[],
+    reasonsById?: Record<string, string>
+  ) => {
+    const res = api.saveFlashcardImportanceFlags(quizId, importantIds, reasonsById);
+    if (res.quiz) {
+      upsertQuizInState(res.quiz);
+      setStats(res.stats);
+      void pushQuizToCloud(res.quiz, false);
+      return;
+    }
+    // Also support cloud-only quizzes in memory
+    const target = mergedQuizzes.find((q) => q.id === quizId);
+    if (target) {
+      const importantSet = new Set(importantIds);
+      const updatedQuiz: QuizFile = {
+        ...target,
+        questions: target.questions.map((q) => ({
+          ...q,
+          isImportantFlashcard: importantSet.has(q.id),
+          ...(reasonsById && reasonsById[q.id] ? { importanceReason: reasonsById[q.id] } : {}),
+        })),
+        updatedAt: new Date().toISOString(),
+      };
+      setCloudMyQuizzes((prev) => prev.map((qz) => (qz.id === updatedQuiz.id ? updatedQuiz : qz)));
+      void pushQuizToCloud(updatedQuiz, false);
+    }
+  };
+
   const handleRecordAttempt = async (payload: {
     mode: 'practice' | 'exam';
     durationSeconds: number;
@@ -2351,6 +2425,28 @@ function StudyQuizMainApp() {
     if (ephemeralWeakQuiz) {
       const selectedMap: Record<string, number> = {};
       for (const a of payload.answers) selectedMap[a.questionId] = a.selectedIndex;
+
+      if (ephemeralWeakQuiz.isTransientSolve) {
+        const evalRes = evaluateCbtQuiz(
+          ephemeralWeakQuiz.questions,
+          selectedMap,
+          ephemeralWeakQuiz.subject
+        );
+        return {
+          id: `att-${Date.now().toString(36)}`,
+          mode: payload.mode,
+          correctCount: evalRes.correctCount,
+          wrongCount: evalRes.wrongCount,
+          skippedCount: evalRes.skippedCount,
+          totalCount: evalRes.totalCount,
+          scorePercent: evalRes.scorePercent,
+          accuracyPercent: evalRes.accuracyPercent,
+          durationSeconds: Math.max(1, Math.round(payload.durationSeconds)),
+          completedAt: new Date().toISOString(),
+          topicBreakdown: evalRes.topicBreakdown,
+        };
+      }
+
       const wanted = new Set(ephemeralWeakQuiz.questions.map((q) => q.id));
 
       let backendAttempt: QuizAttemptSummary | null = null;
@@ -2527,13 +2623,38 @@ function StudyQuizMainApp() {
 
   const handleDownloadBackup = async () => {
     const data = await api.downloadBackup();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const jsonText = JSON.stringify(data, null, 2);
+    const fileName = `studyquiz-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const file = new File([jsonText], fileName, { type: 'application/json' });
+
+    // In Capacitor Android APK, <a download="blob:..."> can fail silently; prefer native Share sheet when supported
+    if (
+      isNativeCapacitorApp() &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      (!navigator.canShare || navigator.canShare({ files: [file] }))
+    ) {
+      try {
+        await navigator.share({
+          title: 'StudyQuiz AI Backup',
+          text: 'StudyQuiz AI study backup JSON',
+          files: [file],
+        });
+        return;
+      } catch {
+        // User cancelled share or share unavailable — fall through to anchor download
+      }
+    }
+
+    const blob = new Blob([jsonText], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `studyquiz-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = fileName;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
   const handleRestoreBackupFile = async (file: File) => {
@@ -2556,31 +2677,46 @@ function StudyQuizMainApp() {
   const captureQuizTitle =
     mergedQuizzes.find((q) => q.id === captureTargetQuizId)?.title ?? activeQuiz?.title ?? null;
 
-  // Wait briefly for Firebase Auth state before deciding whether to show the startup Login page
+  // Full-screen Crimson · Electric Neon · Cosmic Purple kinetic loading experience
   if (!authReady) {
-    return (
-      <div className="cosmic-canvas flex h-screen w-screen flex-col items-center justify-center gap-3 text-slate-900 dark:text-white">
-        <StudyQuizLogoMark className="h-14 w-14 animate-pulse shadow-[0_0_24px_rgba(168,85,247,0.5)]" />
-        <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-indigo-200/80">
-          <Loader2 className="h-4 w-4 animate-spin text-purple-500" />
-          <span>Loading StudyQuiz AI...</span>
-        </div>
-      </div>
-    );
+    return <StudyQuizLoadingScreen message="Loading StudyQuiz AI..." />;
   }
+
+  const showBootSplashOverlay = !bootSplashGone;
+  const bootSplashExiting = authReady && bootMinElapsed;
 
   // Startup Login Screen FIRST whenever not signed in (reappears on next launch if user chose "Skip for now")
   if (!firebaseUser && !skippedAuthThisSession) {
     return (
-      <AuthWelcomeScreen
-        onAuthenticated={handleAuthComplete}
-        onSkipForNow={handleSkipForNow}
-      />
+      <>
+        <AuthWelcomeScreen
+          onAuthenticated={handleAuthComplete}
+          onSkipForNow={handleSkipForNow}
+        />
+        {showBootSplashOverlay && (
+          <StudyQuizLoadingScreen
+            message="Loading StudyQuiz AI..."
+            exiting={bootSplashExiting}
+          />
+        )}
+        <AppUpdateModal
+          open={updateModalOpen}
+          currentVersionName={installedVersionName}
+          release={availableUpdate}
+          onClose={() => setUpdateModalOpen(false)}
+        />
+      </>
     );
   }
 
   return (
     <div className="cosmic-canvas flex h-screen w-screen overflow-hidden text-slate-900 dark:text-slate-100">
+      {showBootSplashOverlay && (
+        <StudyQuizLoadingScreen
+          message="Loading StudyQuiz AI..."
+          exiting={bootSplashExiting}
+        />
+      )}
       {/* Left ChatGPT / Gemini-style Slide-Out History Sidebar */}
       <Sidebar
         quizzes={mergedQuizzes}
@@ -2609,7 +2745,8 @@ function StudyQuizMainApp() {
 
       {/* Right Main Workspace */}
       <div className="relative flex min-w-0 flex-1 flex-col">
-        {/* TOP HEADER (Matches Reference Image: Hamburger + StudyQuiz AI Brand + Notification Bell + Profile Avatar — NO Pro Button) */}
+        {/* TOP HEADER (Hidden on redesigned Start Studying screen which renders its own native crimson header) */}
+        {activeTab !== 'capture' && (
         <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/85 px-3.5 backdrop-blur-xl sm:px-6 dark:border-purple-500/20 dark:bg-[#09071d]/85">
           {/* Left: Hamburger + StudyQuiz AI Branding */}
           <div className="flex min-w-0 items-center gap-2.5">
@@ -2798,6 +2935,7 @@ function StudyQuizMainApp() {
             )}
           </div>
         </header>
+        )}
 
         {/* In-flow Foreground Auto-Scan & Queued Slides Bar (zero overlap over page content) */}
         <FloatingScanStatusBar
@@ -2833,18 +2971,10 @@ function StudyQuizMainApp() {
           }`}
         >
           {loading ? (
-            <div className="mx-auto max-w-3xl space-y-4 px-5 py-10">
-              <div className="h-36 w-full animate-pulse rounded-3xl bg-slate-200 dark:bg-purple-950/50" />
-              <div className="h-20 w-full animate-pulse rounded-3xl bg-slate-200 dark:bg-purple-950/40" />
-              <div className="grid grid-cols-4 gap-2.5">
-                {[1, 2, 3, 4].map((n) => (
-                  <div
-                    key={n}
-                    className="h-28 animate-pulse rounded-2xl bg-slate-200 dark:bg-purple-950/40"
-                  />
-                ))}
-              </div>
-            </div>
+            <StudyQuizLoadingScreen
+              fullscreen={false}
+              message="Loading your study workspace..."
+            />
           ) : loadError ? (
             <div className="mx-auto max-w-lg px-6 py-16 text-center">
               <AlertCircle className="mx-auto h-8 w-8 text-rose-500" />
@@ -2869,15 +2999,7 @@ function StudyQuizMainApp() {
               quizzes={mergedQuizzes}
               stats={effectiveStats}
               onStartStudying={() => {
-                setCaptureInitialFocus('screen');
-                setActiveTab('capture');
-              }}
-              onOpenCameraStudy={() => {
-                setCaptureInitialFocus('camera');
-                setActiveTab('capture');
-              }}
-              onOpenAddPhotos={() => {
-                setCaptureInitialFocus('photos');
+                setCaptureInitialFocus(null);
                 setActiveTab('capture');
               }}
               onOpenFlashcards={() => setActiveTab('flashcards')}
@@ -2976,10 +3098,11 @@ function StudyQuizMainApp() {
                 setEphemeralWeakQuiz(null);
                 setActiveTab('capture');
               }}
-              onBackToQuizzes={() => {
-                const wasWeak = Boolean(ephemeralWeakQuiz);
+                onBackToQuizzes={() => {
+                const wasTransient = Boolean(ephemeralWeakQuiz?.isTransientSolve);
+                const wasWeak = Boolean(ephemeralWeakQuiz) && !wasTransient;
                 setEphemeralWeakQuiz(null);
-                setActiveTab(wasWeak ? 'weak' : 'quizzes');
+                setActiveTab(wasTransient ? 'capture' : wasWeak ? 'weak' : 'quizzes');
               }}
               onGoHome={() => {
                 setEphemeralWeakQuiz(null);
@@ -2991,32 +3114,38 @@ function StudyQuizMainApp() {
               quizzes={mergedQuizzes}
               activeQuizId={activeQuizId}
               onRateFlashcard={handleRateFlashcard}
+              onPersistImportantFlags={handlePersistImportantFlags}
               onBackToCapture={() => setActiveTab('capture')}
             />
           ) : (
             <StudyCaptureWorkspace
-              activeQuiz={activeQuiz && !activeQuiz.isCommunity ? activeQuiz : null}
-              queue={queue}
-              isCapturingScreen={isCapturingScreen}
-              screenIntervalSec={settings.captureIntervalSec}
-              cameraAutoScanIntervalSec={settings.cameraAutoScanIntervalSec}
-              autoDetectChangesOnly={settings.autoDetectChangesOnly}
-              questionsPerCapture={settings.questionsPerCapture}
               initialFocusMode={captureInitialFocus}
               onConsumeInitialFocusMode={() => setCaptureInitialFocus(null)}
-              lastCapturedPreview={lastCapturedPreview}
-              captureError={captureError}
-              onStartScreenCapture={startScreenCapture}
-              onSnapScreenFrameNow={() => snapCurrentScreenFrame(undefined, true)}
-              onStopScreenCapture={() => stopScreenCapture(false)}
-              onChangeScreenInterval={(sec) =>
-                void handleUpdateSettings({ captureIntervalSec: sec })
-              }
-              onCreateOrUpdateSession={handleCreateOrUpdateSession}
-              onEnqueueExtraction={handleEnqueueExtraction}
-              onGoToQuiz={() => setActiveTab('quiz')}
-              onDeleteQuestion={handleDeleteQuestion}
-              onOpenServerSettings={() => setActiveTab('settings')}
+              onBackHome={() => setActiveTab('home')}
+              onOpenSettings={() => setActiveTab('settings')}
+              onSolveExtractedQuiz={(transientQuiz) => {
+                setEphemeralWeakQuiz(transientQuiz);
+                setActiveTab('quiz');
+              }}
+              onQuizCreatedAndSaved={(createdQuiz, nextStats, options) => {
+                upsertQuizInState(createdQuiz);
+                setStats(nextStats);
+                void pushQuizToCloud(createdQuiz, true);
+                pushNotification(
+                  `Quiz Saved · ${createdQuiz.questions.length} Qs`,
+                  `"${createdQuiz.title}" saved as a separate quiz file in My Quizzes.`,
+                  {
+                    quizId: createdQuiz.id,
+                    category: 'quiz',
+                    sendSystemAlert: true,
+                  }
+                );
+                if (options?.openImmediately) {
+                  setEphemeralWeakQuiz(null);
+                  setActiveQuizId(createdQuiz.id);
+                  setActiveTab('quiz');
+                }
+              }}
             />
           )}
         </main>
@@ -3130,7 +3259,15 @@ function StudyQuizMainApp() {
 export default function App() {
   if (typeof window !== 'undefined' && !isNativeCapacitorApp()) {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('mobileGoogleAuth') === '1') {
+    const isBridgeQuery = params.get('mobileGoogleAuth') === '1';
+    const isBridgePath = window.location.pathname === '/mobile-google-auth';
+    const bridgeTs = Number(window.sessionStorage.getItem('sq_bridge_active_ts') || '0');
+    const hasFreshBridgeSession =
+      Boolean(window.sessionStorage.getItem('sq_bridge_pending_state')) &&
+      bridgeTs > 0 &&
+      Date.now() - bridgeTs < 10 * 60 * 1000;
+
+    if (isBridgeQuery || isBridgePath || hasFreshBridgeSession) {
       return <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />;
     }
   }

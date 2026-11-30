@@ -925,9 +925,9 @@ export function SettingsView({
                       key={sz}
                       type="button"
                       onClick={() => void onUpdateSettings({ orbSize: sz })}
-                      className={`rounded-xl py-2 text-xs font-semibold capitalize transition-colors ${
+                      className={`rounded-xl py-2 text-xs font-semibold capitalize transition-all ${
                         settings.orbSize === sz
-                          ? 'bg-purple-600 text-white'
+                          ? 'btn-selected-red-glow'
                           : 'border border-slate-200 bg-white text-slate-600 dark:border-purple-500/25 dark:bg-[#0d0a26] dark:text-indigo-200'
                       }`}
                     >
@@ -979,9 +979,9 @@ export function SettingsView({
                 <button
                   type="button"
                   onClick={() => void onUpdateSettings({ theme: 'dark' })}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition-all ${
                     settings.theme === 'dark'
-                      ? 'bg-purple-600 text-white'
+                      ? 'btn-selected-red-glow'
                       : 'border border-slate-200 bg-white text-slate-700 dark:border-purple-500/25 dark:bg-transparent dark:text-indigo-200'
                   }`}
                 >
@@ -991,9 +991,9 @@ export function SettingsView({
                 <button
                   type="button"
                   onClick={() => void onUpdateSettings({ theme: 'light' })}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition-all ${
                     settings.theme === 'light'
-                      ? 'bg-purple-600 text-white'
+                      ? 'btn-selected-red-glow'
                       : 'border border-slate-200 bg-white text-slate-700 dark:border-purple-500/25 dark:bg-transparent dark:text-indigo-200'
                   }`}
                 >

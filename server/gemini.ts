@@ -81,13 +81,45 @@ export function isDisallowedModelId(modelId: string): boolean {
 }
 
 const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
-  // POOL A: VISION & QUIZ EXTRACTION (8 models, highest free quota first)
+  // POOL A: VISION & QUIZ EXTRACTION (Universally reliable GA & public preview models FIRST)
+  {
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    pool: 'vision_quiz',
+    quotaLabel: '10 RPM · 250K TPM · GA',
+    role: 'Primary fast & ultra-reliable vision/PDF/quiz model',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash Lite',
+    pool: 'vision_quiz',
+    quotaLabel: '15 RPM · 250K TPM · High Quota',
+    role: 'High-quota fast backup extractor',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-3-flash-preview',
+    label: 'Gemini 3 Flash',
+    pool: 'vision_quiz',
+    quotaLabel: '10 RPM · 250K TPM · Preview',
+    role: 'Balanced Gemini 3 backup',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-3.1-flash-lite-preview',
+    label: 'Gemini 3.1 Flash Lite Preview',
+    pool: 'vision_quiz',
+    quotaLabel: '15 RPM · 250K TPM · Preview',
+    role: 'Fast Gemini 3.1 backup',
+    supportsJsonSchema: true,
+  },
   {
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash Lite',
     pool: 'vision_quiz',
     quotaLabel: '15 RPM · 250K TPM · 500 RPD',
-    role: 'Primary fast extractor',
+    role: 'Extended fast extractor',
     supportsJsonSchema: true,
   },
   {
@@ -95,17 +127,9 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     label: 'Gemini 3.1 Flash Lite',
     pool: 'vision_quiz',
     quotaLabel: '15 RPM · 250K TPM · 500 RPD',
-    role: 'Secondary high-quota extractor',
+    role: 'Secondary extended extractor',
     supportsJsonSchema: true,
     thinkingLevel: ThinkingLevel.MINIMAL,
-  },
-  {
-    id: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash Lite',
-    pool: 'vision_quiz',
-    quotaLabel: '10 RPM · 250K TPM · 20 RPD',
-    role: 'Fast backup extractor',
-    supportsJsonSchema: true,
   },
   {
     id: 'gemini-3.8-flash',
@@ -121,22 +145,6 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     pool: 'vision_quiz',
     quotaLabel: '5 RPM · 250K TPM · 20 RPD',
     role: 'Accurate backup',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-3-flash-preview',
-    label: 'Gemini 3 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'Balanced backup',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'Reliable backup',
     supportsJsonSchema: true,
   },
   {
@@ -281,13 +289,14 @@ const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 // Fast, rock-solid GA Gemini Flash models prioritized first for snappy AI Chat replies
 const CHAT_PREFERRED_MODEL_IDS = [
   'gemini-2.5-flash',
-  'gemini-3-flash-preview',
   'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
 ];
 
 interface CooldownRecord {
@@ -541,7 +550,7 @@ async function runAcrossPools<T>(
 // ---------------------------------------------------------------------------
 
 export interface StudyImageInput {
-  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
   data: string;
   label?: string;
 }
@@ -652,6 +661,16 @@ const EXTRACTION_RESPONSE_SCHEMA = {
             type: Type.STRING,
             description: 'Either "high" (very likely exam question) or "medium".',
           },
+          isImportantFlashcard: {
+            type: Type.BOOLEAN,
+            description:
+              'TRUE ONLY for genuinely high-yield, exam-critical concepts, key definitions, core formulas, or frequently tested facts (select roughly 25%-35% of questions; FALSE for ordinary, repetitive, or routine questions). Never mark every question true.',
+          },
+          importanceReason: {
+            type: Type.STRING,
+            description:
+              'Short 2-5 word reason why this is an important flashcard (e.g. "Core Formula", "Key Definition", "Frequent Exam Fact") when isImportantFlashcard is true, else empty string.',
+          },
           conceptTag: {
             type: Type.STRING,
             description: 'Short 1-3 word English topic/concept label for charts and badges.',
@@ -672,6 +691,7 @@ const EXTRACTION_RESPONSE_SCHEMA = {
           'explanation',
           'hint',
           'importance',
+          'isImportantFlashcard',
           'conceptTag',
           'flashcardFront',
           'flashcardBack',
@@ -778,6 +798,7 @@ async function extractSingleQuestionBatch(
     batchDirective ? `BATCH COVERAGE FOCUS: ${batchDirective}` : '',
     compactRule,
     `Prioritize exact textbook facts, poem/prose attributions, definitions, formulas, cause-effect relationships, and commonly tested exam traps.`,
+    `FLASHCARD IMPORTANCE SELECTION RULE (STRICT): Mark isImportantFlashcard=true ONLY for the top ~25%-35% genuinely high-yield, exam-critical questions (key formulas, core definitions, major laws/dates/reactions, frequently tested concepts). Set isImportantFlashcard=false for routine or ordinary questions. Never mark all questions true.`,
     existingSnippet,
     input.studyText ? `\nStudent Study Notes / Request:\n"""\n${input.studyText.slice(0, 12000)}\n"""` : '',
   ]
@@ -816,18 +837,38 @@ async function extractSingleQuestionBatch(
         if (spec.thinkingLevel) {
           config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
         }
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: spec.id,
-            contents: { parts },
-            config,
-          }),
-          timeoutMs,
-          spec.id
-        );
-        const rawText = (response.text ?? '').trim();
-        if (!rawText) throw new Error(`${spec.id} returned an empty extraction response.`);
-        return rawText;
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: spec.id,
+              contents: { parts },
+              config,
+            }),
+            timeoutMs,
+            spec.id
+          );
+          const rawText = (response.text ?? '').trim();
+          if (!rawText) throw new Error(`${spec.id} returned an empty extraction response.`);
+          return rawText;
+        } catch (primaryErr) {
+          const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          // If model rejected thinkingConfig or strict schema (400), retry cleanly with basic JSON mode
+          if (/thinking|schema|invalid_argument|400/i.test(msg)) {
+            const fallbackResponse = await withTimeout(
+              ai.models.generateContent({
+                model: spec.id,
+                contents: { parts },
+                config: { responseMimeType: 'application/json' },
+              }),
+              timeoutMs,
+              spec.id
+            );
+            const fallbackText = (fallbackResponse.text ?? '').trim();
+            if (!fallbackText) throw primaryErr;
+            return fallbackText;
+          }
+          throw primaryErr;
+        }
       },
     },
   ];
@@ -866,6 +907,8 @@ async function extractSingleQuestionBatch(
       explanation?: string;
       hint?: string;
       importance?: string;
+      isImportantFlashcard?: boolean;
+      importanceReason?: string;
       conceptTag?: string;
       flashcardFront?: string;
       flashcardBack?: string;
@@ -906,6 +949,11 @@ async function extractSingleQuestionBatch(
           String(q.hint ?? '').trim() || 'Eliminate the clearly inconsistent options first.'
         ),
         importance: q.importance === 'high' ? 'high' : 'medium',
+        isImportantFlashcard: typeof q.isImportantFlashcard === 'boolean' ? q.isImportantFlashcard : undefined,
+        importanceReason:
+          typeof q.importanceReason === 'string' && q.importanceReason.trim()
+            ? q.importanceReason.trim().slice(0, 60)
+            : undefined,
         conceptTag: String(q.conceptTag ?? input.subject ?? 'Core Concept').trim(),
         sourceLabel: labelFallback,
         sourceType: input.sourceType,
@@ -917,6 +965,8 @@ async function extractSingleQuestionBatch(
         ),
       };
     });
+
+  enforceSelectiveFlashcardsOnDrafts(validQuestions);
 
   return {
     suggestedTitle: String(parsed.suggestedTitle ?? input.topicHint ?? 'Study Session Quiz').trim(),
@@ -1022,11 +1072,12 @@ export async function extractQuestionsWithGemini(
       }
     }
 
-    // Step 3: Universal Same-Fact AI Paraphrase Judge across ALL subjects & capture modes
-    // Catches reworded/synonym paraphrases of the exact same fact while strictly protecting distinct questions
+    // Step 3: Universal Same-Fact AI Paraphrase Judge
+    // Run when appending into an existing quiz (to prevent cross-slide duplicates) or large batches;
+    // skip on small fresh single-shot extractions so photo/quiz generation replies 2x faster!
     if (
       validQuestions.length > 0 &&
-      (existingQuestions.length > 0 || validQuestions.length >= 2)
+      (existingQuestions.length > 0 || validQuestions.length > 15)
     ) {
       try {
         const judged = await filterConceptParaphrasesWithAi(existingQuestions, validQuestions);
@@ -1394,10 +1445,19 @@ async function runLiveApiSlideSideHelper(
   input: ExtractionRequestPayload,
   avoidQuestions: string[]
 ): Promise<ExtractionResult> {
-  const slideImage = input.images?.[0];
-  if (!slideImage?.data) {
-    throw new Error('No slide image provided for Live API side helper.');
+  const rawSlideImage = input.images?.[0];
+  if (!rawSlideImage?.data || rawSlideImage.mimeType === 'application/pdf') {
+    throw new Error('No raster slide image provided for Live API side helper.');
   }
+  const slideImage: {
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    data: string;
+    label?: string;
+  } = {
+    mimeType: rawSlideImage.mimeType,
+    data: rawSlideImage.data,
+    label: rawSlideImage.label,
+  };
 
   const ai = getGeminiClient();
   const avoidSnippet =
@@ -2199,4 +2259,336 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     poolUsed: routed.poolUsed,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 7. AI-Based Important Flashcard Selection & Structured Quiz Generation
+// ---------------------------------------------------------------------------
+
+/**
+ * Ensures flashcard importance selection stays genuinely selective (never dumps
+ * all 50 questions of a quiz into Flashcards). For larger sets, caps selection
+ * to ~35% (min 1 for tiny sets, ~14-18 max for a 50-question quiz) while
+ * preferring formulas, key definitions, and high-importance distinct concepts.
+ */
+function enforceSelectiveFlashcardsOnDrafts(drafts: IncomingQuestionDraft[]): void {
+  const n = drafts.length;
+  if (n === 0) return;
+
+  const targetMax =
+    n <= 2 ? 1 : n <= 5 ? 2 : Math.max(2, Math.min(20, Math.round(n * 0.35)));
+  const targetMin = n <= 2 ? 1 : Math.max(1, Math.round(n * 0.2));
+
+  const scoreDraft = (q: IncomingQuestionDraft): number => {
+    let score = 0;
+    if (q.isImportantFlashcard === true) score += 4;
+    if (q.importance === 'high') score += 3;
+    const text = `${q.question} ${q.flashcardFront} ${q.flashcardBack} ${q.explanation}`;
+    if (/[=θ²³√μ·π→]|सूत्र|formula|law|theorem|principle|equation/i.test(text)) score += 2.5;
+    if (/defin|परिभाषा|si unit|मात्रक|called|कहा जाता|discovered|invented/i.test(text)) score += 1.5;
+    if (q.importanceReason && q.importanceReason.length > 2) score += 1;
+    return score;
+  };
+
+  const currentlyTrue = drafts.filter((q) => q.isImportantFlashcard === true).length;
+
+  // If AI already selected a reasonable selective subset within [targetMin, targetMax], keep it cleanly
+  if (currentlyTrue >= targetMin && currentlyTrue <= targetMax) {
+    for (const d of drafts) {
+      if (d.isImportantFlashcard !== true) {
+        d.isImportantFlashcard = false;
+      }
+    }
+    return;
+  }
+
+  // Otherwise rank by importance score while diversifying across conceptTags
+  const ranked = drafts
+    .map((q, idx) => ({ idx, q, score: scoreDraft(q) }))
+    .sort((a, b) => b.score - a.score);
+
+  const selected = new Set<number>();
+  const usedTags = new Set<string>();
+  const desiredCount = Math.min(targetMax, Math.max(targetMin, Math.round(n * 0.3)));
+
+  // First pass: pick highest-scoring questions with distinct concept tags
+  for (const item of ranked) {
+    if (selected.size >= desiredCount) break;
+    const tagKey = item.q.conceptTag.toLowerCase().trim();
+    if (!usedTags.has(tagKey) || selected.size < targetMin) {
+      selected.add(item.idx);
+      usedTags.add(tagKey);
+    }
+  }
+  // Second pass: fill up to desiredCount if needed
+  for (const item of ranked) {
+    if (selected.size >= desiredCount) break;
+    selected.add(item.idx);
+  }
+
+  for (let i = 0; i < drafts.length; i += 1) {
+    drafts[i].isImportantFlashcard = selected.has(i);
+    if (drafts[i].isImportantFlashcard && !drafts[i].importanceReason) {
+      drafts[i].importanceReason =
+        drafts[i].importance === 'high' ? 'High-Yield Exam Concept' : 'Core Concept';
+    }
+  }
+}
+
+export interface FlashcardCandidateInput {
+  id: string;
+  question: string;
+  answer: string;
+  conceptTag?: string;
+  importance?: string;
+  explanation?: string;
+}
+
+export interface FlashcardCurationResult {
+  importantIds: string[];
+  reasonsById: Record<string, string>;
+  totalEvaluated: number;
+  modelUsed: string;
+  modelLabel: string;
+}
+
+/**
+ * Evaluates a quiz's questions with Gemini AI and selects ONLY the genuinely
+ * conceptually important, high-yield, non-duplicate questions for Flashcards.
+ * Never returns all 50 questions from a 50-question quiz!
+ */
+export async function curateImportantFlashcardsWithGemini(input: {
+  quizTitle?: string;
+  subject?: string;
+  questions: FlashcardCandidateInput[];
+}): Promise<FlashcardCurationResult> {
+  const cleanQuestions = input.questions
+    .filter((q) => q && typeof q.id === 'string' && typeof q.question === 'string')
+    .slice(0, 120);
+
+  if (cleanQuestions.length === 0) {
+    return {
+      importantIds: [],
+      reasonsById: {},
+      totalEvaluated: 0,
+      modelUsed: 'none',
+      modelLabel: 'None',
+    };
+  }
+
+  const n = cleanQuestions.length;
+  const maxSelect =
+    n <= 2 ? 1 : n <= 5 ? 2 : Math.max(2, Math.min(20, Math.round(n * 0.32)));
+  const minSelect = n <= 2 ? 1 : Math.max(1, Math.min(maxSelect, Math.round(n * 0.2)));
+
+  const ai = getGeminiClient();
+  const compactList = cleanQuestions
+    .map(
+      (q, i) =>
+        `${i}. [id=${q.id}] (${q.conceptTag || 'General'}, ${q.importance || 'medium'}) Q: ${q.question.slice(
+          0,
+          170
+        )} | Ans: ${q.answer.slice(0, 90)}`
+    )
+    .join('\n');
+
+  const prompt = [
+    `You are an expert exam-prep editor curating a "High-Yield Important Flashcards" deck for Indian school & competitive exams.`,
+    `Quiz: "${input.quizTitle || 'Study Quiz'}" · Subject: "${input.subject || 'General'}"`,
+    `Total questions provided: ${n}.`,
+    `STRICT SELECTION CRITERIA:`,
+    `1. Select ONLY between ${minSelect} and ${maxSelect} genuinely most important questions (NEVER select all questions!).`,
+    `2. Prioritize: frequently tested exam concepts, core definitions, key formulas/equations/SI units, critical laws/theorems/reactions, and high-value facts.`,
+    `3. EXCLUDE ordinary, routine, overly trivial, or repetitive questions. Avoid picking two questions that test the same concept.`,
+    `4. Return ONLY valid JSON matching: {"selected":[{"id":"exact-id-from-list","reason":"Short 2-4 word reason like Core Formula or Key Definition"}]}`,
+    `\nQUESTIONS LIST:\n${compactList}`,
+  ].join('\n');
+
+  const schema = {
+    type: Type.OBJECT,
+    properties: {
+      selected: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            reason: { type: Type.STRING },
+          },
+          required: ['id', 'reason'],
+        },
+      },
+    },
+    required: ['selected'],
+  };
+
+  const routed = await runAcrossPools<string>([
+    {
+      pool: 'vision_quiz',
+      execute: async (spec) => {
+        const config: Record<string, unknown> = {
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+        };
+        if (spec.thinkingLevel) {
+          config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
+        }
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: spec.id,
+            contents: prompt,
+            config,
+          }),
+          GENERATE_TIMEOUT_MS,
+          spec.id
+        );
+        const text = (response.text ?? '').trim();
+        if (!text) throw new Error(`${spec.id} returned empty curation response.`);
+        return text;
+      },
+    },
+    {
+      pool: 'text_high_quota',
+      execute: async (spec) => {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: spec.id,
+            contents: prompt,
+          }),
+          GENERATE_TIMEOUT_MS,
+          spec.id
+        );
+        const text = (response.text ?? '').trim();
+        if (!text) throw new Error(`${spec.id} returned empty curation response.`);
+        return text;
+      },
+    },
+  ]);
+
+  const validIdSet = new Set(cleanQuestions.map((q) => q.id));
+  const importantIds: string[] = [];
+  const reasonsById: Record<string, string> = {};
+
+  try {
+    const parsed = JSON.parse(extractJsonObject(routed.result)) as {
+      selected?: Array<{ id?: string; reason?: string }>;
+    };
+    for (const item of parsed.selected ?? []) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      if (!id || !validIdSet.has(id) || importantIds.includes(id)) continue;
+      importantIds.push(id);
+      reasonsById[id] =
+        typeof item.reason === 'string' && item.reason.trim()
+          ? item.reason.trim().slice(0, 60)
+          : 'High-Yield Concept';
+      if (importantIds.length >= maxSelect) break;
+    }
+  } catch {
+    // Fallback below if malformed JSON
+  }
+
+  // Ensure at least minSelect cards are chosen if AI returned too few
+  if (importantIds.length < minSelect) {
+    const picked = new Set(importantIds);
+    const rankedFallback = [...cleanQuestions].sort((a, b) => {
+      const score = (x: FlashcardCandidateInput) =>
+        (x.importance === 'high' ? 3 : 1) +
+        (/[=θ²³√μ·π→]|formula|सूत्र|law|theorem|definition/i.test(`${x.question} ${x.answer}`)
+          ? 2
+          : 0);
+      return score(b) - score(a);
+    });
+    for (const q of rankedFallback) {
+      if (importantIds.length >= minSelect) break;
+      if (!picked.has(q.id)) {
+        picked.add(q.id);
+        importantIds.push(q.id);
+        reasonsById[q.id] = q.importance === 'high' ? 'Exam Important' : 'Core Concept';
+      }
+    }
+  }
+
+  return {
+    importantIds,
+    reasonsById,
+    totalEvaluated: cleanQuestions.length,
+    modelUsed: routed.modelUsed,
+    modelLabel: routed.modelLabel,
+  };
+}
+
+/**
+ * Structured AI Quiz Generator for the redesigned "Start Studying -> Create a Quiz" flow.
+ * Handles predefined & custom ("Other") subjects, classes, chapters (including "All Chapters"),
+ * and custom question counts with deduplication and selective important flashcard curation.
+ */
+export async function generateStructuredQuizWithGemini(input: {
+  subject: string;
+  studentClass: string;
+  chapter: string;
+  questionCount: number;
+  availableChapters?: string[];
+  languageHint?: string;
+}): Promise<ExtractionResult> {
+  const cleanSubject = input.subject.trim() || 'General Knowledge';
+  const cleanClass = input.studentClass.trim() || 'Class 10';
+  const cleanChapter = input.chapter.trim() || 'All Chapters';
+  const count = Math.min(100, Math.max(1, Math.round(input.questionCount || 10)));
+  const isAllChapters = /^all\s+chapters?$/i.test(cleanChapter);
+
+  const isHindiSubject =
+    /^hindi$/i.test(cleanSubject) || /[\u0900-\u097F]/.test(`${cleanSubject} ${cleanChapter}`);
+
+  const chapterScopeLine = isAllChapters
+    ? `Scope: ALL CHAPTERS of ${cleanSubject} for ${cleanClass}.${
+        input.availableChapters && input.availableChapters.length > 0
+          ? ` Spread questions evenly across these syllabus chapters: ${input.availableChapters
+              .filter((c) => c !== 'All Chapters' && c !== 'Other')
+              .slice(0, 16)
+              .join(', ')}.`
+          : ' Spread questions evenly across all major chapters of the full syllabus.'
+      }`
+    : `Scope: Focus strictly on the chapter/topic "${cleanChapter}" of ${cleanSubject} (${cleanClass}).`;
+
+  const languageDirective = isHindiSubject
+    ? 'Language: Write ALL questions, 4 options, explanations, hints, and flashcards in natural, accurate Hindi (Devanagari script).'
+    : input.languageHint
+      ? `Language: Write all questions, options, explanations, hints, and flashcards in ${input.languageHint}.`
+      : 'Language: Write all questions, options, explanations, hints, and flashcards in clear, exam-grade English (unless the topic/chapter is in another language, in which case strictly match that language).';
+
+  const studyText = [
+    `Generate a ${count}-question exam-ready multiple-choice quiz.`,
+    `Subject: ${cleanSubject}`,
+    `Class / Level: ${cleanClass}`,
+    chapterScopeLine,
+    languageDirective,
+    `Difficulty & Style: Match the exact academic level of ${cleanClass}. Include conceptual, formula/application, and important exam questions. Zero duplicate or paraphrased questions.`,
+    `Provide objectively verified correct answers and crisp 1-2 sentence explanations for every question.`,
+  ].join('\n');
+
+  const result = await extractQuestionsWithGemini({
+    subject: cleanSubject,
+    topicHint: isAllChapters
+      ? `${cleanSubject} · ${cleanClass} (All Chapters)`
+      : `${cleanChapter} · ${cleanClass}`,
+    sourceType: 'notes',
+    sourceLabel: `${cleanClass} · ${cleanSubject} · ${cleanChapter}`,
+    studyText,
+    questionCount: count,
+    studentClass: cleanClass,
+  });
+
+  // Ensure selective flashcard tagging across the merged multi-batch quiz as well
+  enforceSelectiveFlashcardsOnDrafts(result.questions);
+
+  const fallbackTitle = isAllChapters
+    ? `${cleanSubject} (${cleanClass}) – Full Syllabus`
+    : `${cleanChapter} (${cleanClass})`;
+
+  return {
+    ...result,
+    suggestedTitle: fallbackTitle.slice(0, 110),
+    detectedSubject: cleanSubject,
+  };
+}
+
 

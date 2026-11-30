@@ -11,6 +11,7 @@ workflows:
       vars:
         PACKAGE_NAME: "com.studyquiz.ai"
         VITE_API_BASE_URL: "https://studyquiz-ai-api.onrender.com"
+        GITHUB_REPO: "ashish7-sys/Study-Quiz-Ai"
     cache:
       cache_paths:
         - ~/.npm
@@ -23,6 +24,11 @@ workflows:
           include: true
           source: true
     scripts:
+      - name: Auto-bump app version from Codemagic build number
+        script: |
+          set -euo pipefail
+          node scripts/bump-ci-version.mjs
+
       - name: Install Node dependencies & build production web bundle
         script: |
           set -euo pipefail
@@ -109,7 +115,9 @@ workflows:
               KEY_ALIAS="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS is required}"
               KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
             else
-              echo "No Codemagic keystore configured yet — generating ephemeral PKCS12 release keystore for APK signing."
+              echo "WARNING: No permanent Codemagic keystore ('studyquiz') configured yet!"
+              echo "WARNING: Using an ephemeral keystore means Android cannot update an already-installed APK in-place without uninstalling first."
+              echo "Generating ephemeral PKCS12 release keystore for APK signing..."
               KEYSTORE_FILE="$WORK_DIR/studyquiz-release.keystore"
               KS_PASS="$(openssl rand -hex 16)"
               KEY_ALIAS="studyquiz_release"
@@ -148,6 +156,100 @@ workflows:
           echo "Verifying final signed APK certificate and signature integrity..."
           "$APKSIGNER" verify --verbose --print-certs "$FINAL_APK"
           ls -lh "$FINAL_APK"
+
+      - name: Auto-publish signed APK to GitHub Releases for instant In-App Updates
+        script: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/StudyQuiz-AI-signed.apk"
+          TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-${GH_PAT:-}}}"
+
+          if [ -z "$TOKEN" ]; then
+            echo "-------------------------------------------------------------------"
+            echo "NOTICE: GITHUB_TOKEN is not set in Codemagic Environment Variables."
+            echo "To enable 100% automatic GitHub Release uploads (so older APKs pop up"
+            echo "the Update button right after every Codemagic build), add a variable"
+            echo "named GITHUB_TOKEN (with repo/Contents write scope) in Codemagic."
+            echo "-------------------------------------------------------------------"
+            exit 0
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            (async () => {
+              const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GH_PAT;
+              const repo = process.env.GITHUB_REPO || "ashish7-sys/Study-Quiz-Ai";
+              const apkPath = path.resolve("android/app/build/outputs/apk/release/StudyQuiz-AI-signed.apk");
+              const manifest = JSON.parse(fs.readFileSync(path.resolve("public/version.json"), "utf8"));
+              const tag = "v" + String(manifest.versionName || "1.2.0").replace(/^v/i, "");
+              const notesLines = Array.isArray(manifest.releaseNotes) ? manifest.releaseNotes : [];
+              const body = notesLines.map((l) => "- " + l).join("\n") + `\n\nversionCode: ${manifest.versionCode || 3}`;
+              const headers = {
+                Authorization: "Bearer " + token,
+                Accept: "application/vnd.github+json",
+                "User-Agent": "StudyQuizAI-Codemagic-Publisher",
+                "X-GitHub-Api-Version": "2022-11-28"
+              };
+
+              let release = null;
+              const existingRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers });
+              if (existingRes.ok) {
+                release = await existingRes.json();
+              } else {
+                const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
+                  method: "POST",
+                  headers: { ...headers, "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    tag_name: tag,
+                    target_commitish: "main",
+                    name: `StudyQuiz AI ${tag}`,
+                    body,
+                    draft: false,
+                    prerelease: false,
+                    make_latest: "true"
+                  })
+                });
+                if (!createRes.ok) {
+                  const errTxt = await createRes.text();
+                  throw new Error(`GitHub Release create failed (${createRes.status}): ${errTxt}`);
+                }
+                release = await createRes.json();
+              }
+
+              const assetName = "StudyQuiz-AI-signed.apk";
+              const existingAssets = Array.isArray(release.assets) ? release.assets : [];
+              for (const asset of existingAssets) {
+                if (asset.name === assetName && asset.id) {
+                  await fetch(`https://api.github.com/repos/${repo}/releases/assets/${asset.id}`, {
+                    method: "DELETE",
+                    headers
+                  });
+                }
+              }
+
+              const uploadBase = String(release.upload_url || "").replace(/\{.*\}/, "");
+              const apkBuffer = fs.readFileSync(apkPath);
+              const uploadRes = await fetch(`${uploadBase}?name=${encodeURIComponent(assetName)}`, {
+                method: "POST",
+                headers: {
+                  ...headers,
+                  "Content-Type": "application/vnd.android.package-archive",
+                  "Content-Length": String(apkBuffer.length)
+                },
+                body: apkBuffer
+              });
+              if (!uploadRes.ok) {
+                const errTxt = await uploadRes.text();
+                throw new Error(`APK asset upload failed (${uploadRes.status}): ${errTxt}`);
+              }
+              const uploaded = await uploadRes.json();
+              console.log("Published GitHub Release:", release.html_url);
+              console.log("Direct APK Download URL:", uploaded.browser_download_url);
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
     artifacts:
       - android/app/build/outputs/apk/release/StudyQuiz-AI-signed.apk
     publishing:

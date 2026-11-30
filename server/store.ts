@@ -653,6 +653,8 @@ export interface IncomingQuestionDraft {
   explanation: string;
   hint: string;
   importance: 'high' | 'medium';
+  isImportantFlashcard?: boolean;
+  importanceReason?: string;
   conceptTag: string;
   sourceLabel: string;
   sourceType: SourceType;
@@ -680,6 +682,12 @@ export function appendExtractedQuestions(
     explanation: d.explanation.trim(),
     hint: d.hint.trim(),
     importance: d.importance === 'high' ? 'high' : 'medium',
+    ...(typeof d.isImportantFlashcard === 'boolean'
+      ? { isImportantFlashcard: d.isImportantFlashcard }
+      : {}),
+    ...(typeof d.importanceReason === 'string' && d.importanceReason.trim()
+      ? { importanceReason: d.importanceReason.trim() }
+      : {}),
     conceptTag: d.conceptTag.trim() || quiz.subject,
     sourceLabel: d.sourceLabel.trim() || 'Captured Study Frame',
     sourceType: d.sourceType,

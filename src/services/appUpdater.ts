@@ -9,7 +9,7 @@ import {
   compareSemver,
   isRemoteVersionNewer,
 } from '../config/appVersion';
-import { setDiscoveredApiBaseUrl } from './api';
+import { getActiveApiBaseUrl, setDiscoveredApiBaseUrl } from './api';
 
 export interface InstalledAppVersion {
   versionName: string;
@@ -147,14 +147,14 @@ function parseReleaseNotesLines(raw: string[] | string | undefined): string[] {
   if (Array.isArray(raw)) {
     return raw
       .map((line) => String(line).replace(/^[-*•]\s*/, '').trim())
-      .filter(Boolean)
+      .filter((line) => line && !/^versionCode:/i.test(line))
       .slice(0, 6);
   }
   if (typeof raw === 'string') {
     return raw
       .split(/\r?\n/)
       .map((line) => line.replace(/^#+\s*/, '').replace(/^[-*•]\s*/, '').trim())
-      .filter((line) => line.length >= 4)
+      .filter((line) => line.length >= 4 && !/^versionCode:/i.test(line))
       .slice(0, 6);
   }
   return [];
@@ -184,9 +184,12 @@ function parseGitHubRelease(data: GitHubLatestReleasePayload | null): AppUpdateR
   const apkUrl = normalizeHttpsUrl(apkAsset?.browser_download_url, DEFAULT_APK_DOWNLOAD_URL);
   const releasePageUrl = normalizeHttpsUrl(data.html_url, DEFAULT_RELEASE_PAGE_URL);
   const releaseNotes = parseReleaseNotesLines(data.body);
+  const codeMatch = String(data.body || '').match(/versionCode:\s*(\d+)/i);
+  const versionCode = codeMatch ? Number.parseInt(codeMatch[1], 10) : undefined;
 
   return {
     versionName,
+    versionCode: versionCode && versionCode > 0 ? versionCode : undefined,
     apkUrl,
     releasePageUrl,
     publishedAt: data.published_at,
@@ -242,10 +245,12 @@ function pickBestCandidate(
   if (cmp < 0) {
     return manifest;
   }
-  // Same semantic version: merge GitHub Release direct APK URL with manifest versionCode/forceUpdate/notes
+  // Same semantic version: merge GitHub Release direct APK URL with versionCode/forceUpdate/notes
+  const mergedCode =
+    Math.max(gh.versionCode ?? 0, manifest.versionCode ?? 0) || undefined;
   return {
     versionName: manifest.versionName,
-    versionCode: manifest.versionCode,
+    versionCode: mergedCode,
     apkUrl: gh.apkUrl !== DEFAULT_APK_DOWNLOAD_URL ? gh.apkUrl : manifest.apkUrl,
     releasePageUrl: gh.releasePageUrl || manifest.releasePageUrl,
     publishedAt: gh.publishedAt || manifest.publishedAt,
@@ -260,9 +265,13 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   const checkedAt = new Date().toISOString();
 
   const cacheBust = `t=${Date.now()}`;
-  const [ghRes, manifestRes] = await Promise.all([
+  const apiBase = getActiveApiBaseUrl();
+  const backendReleaseUrl = `${apiBase}/api/app/latest-release?${cacheBust}`;
+
+  const [ghRes, manifestRes, backendReleaseRes] = await Promise.all([
     fetchJsonWithTimeout<GitHubLatestReleasePayload>(GITHUB_LATEST_RELEASE_API_URL, 8000),
     fetchJsonWithTimeout<RemoteVersionManifestPayload>(`${REMOTE_VERSION_MANIFEST_URL}?${cacheBust}`, 8000),
+    fetchJsonWithTimeout<RemoteVersionManifestPayload>(backendReleaseUrl, 12_000),
   ]);
 
   if (manifestRes && typeof manifestRes.apiBaseUrl === 'string' && manifestRes.apiBaseUrl.trim()) {
@@ -271,8 +280,14 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
 
   const ghCandidate = parseGitHubRelease(ghRes);
   const manifestCandidate = parseVersionManifest(manifestRes);
+  const backendCandidate = parseVersionManifest(backendReleaseRes);
 
-  if (!ghCandidate && !manifestCandidate) {
+  const combinedRemote = pickBestCandidate(
+    pickBestCandidate(ghCandidate, backendCandidate),
+    manifestCandidate
+  );
+
+  if (!combinedRemote) {
     return {
       updateAvailable: false,
       installed,
@@ -282,13 +297,12 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     };
   }
 
-  const best = pickBestCandidate(ghCandidate, manifestCandidate);
-  const updateAvailable = best ? isRemoteVersionNewer(installed, best) : false;
+  const updateAvailable = isRemoteVersionNewer(installed, combinedRemote);
 
   return {
     updateAvailable,
     installed,
-    latest: best,
+    latest: combinedRemote,
     checkedAt,
     offline: false,
   };

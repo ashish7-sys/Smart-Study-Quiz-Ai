@@ -259,10 +259,10 @@ export function MyQuizzesView({
                 key={subj}
                 type="button"
                 onClick={() => setSubjectFilter(subj)}
-                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   subjectFilter === subj
-                    ? 'bg-purple-600 text-white'
-                    : 'border border-slate-200 bg-white text-slate-600 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#141038] dark:text-indigo-200/80 dark:hover:text-white'
+                    ? 'btn-selected-red-glow'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:border-rose-400/50 dark:border-purple-500/25 dark:bg-[#141038] dark:text-indigo-200/80 dark:hover:text-white'
                 }`}
               >
                 {subj}

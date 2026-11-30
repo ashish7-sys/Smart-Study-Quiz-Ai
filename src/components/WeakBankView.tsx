@@ -439,10 +439,10 @@ export function WeakBankView({
             key={tab.id}
             type="button"
             onClick={() => setFilterKind(tab.id)}
-            className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
               filterKind === tab.id
-                ? 'bg-purple-600 text-white'
-                : 'border border-slate-200 bg-white text-slate-600 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#130f35] dark:text-indigo-200/80 dark:hover:text-white'
+                ? 'btn-selected-red-glow'
+                : 'border border-slate-200 bg-white text-slate-600 hover:border-rose-400/50 dark:border-purple-500/25 dark:bg-[#130f35] dark:text-indigo-200/80 dark:hover:text-white'
             }`}
           >
             {tab.label}

@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  cancelPendingMobileGoogleAuth,
   FIREBASE_AUTH_DOMAINS_URL,
   FIREBASE_AUTH_PROVIDERS_URL,
   formatFirebaseAuthError,
@@ -291,6 +292,22 @@ export function AuthWelcomeScreen({
                 <span>{busyGoogle ? 'Connecting Google...' : 'Continue with Google'}</span>
               </button>
 
+              {busyGoogle && (
+                <div className="flex items-center justify-between rounded-xl border border-purple-500/25 bg-purple-500/10 px-3.5 py-2 text-[11px] text-slate-600 dark:text-indigo-200/85">
+                  <span>Finish Google Sign-In in Chrome, then return here.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelPendingMobileGoogleAuth();
+                      setBusyGoogle(false);
+                    }}
+                    className="ml-2 shrink-0 font-bold text-rose-500 hover:underline dark:text-rose-300"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
               {/* Divider */}
               <div className="relative flex items-center py-1">
                 <div className="flex-1 border-t border-slate-200 dark:border-purple-500/25" />
@@ -311,7 +328,7 @@ export function AuthWelcomeScreen({
                   }}
                   className={`rounded-lg py-2 text-xs font-bold transition-all ${
                     authMode === 'signin'
-                      ? 'bg-purple-600 text-white shadow-sm'
+                      ? 'btn-selected-red-glow'
                       : 'text-slate-600 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:text-white'
                   }`}
                 >
@@ -326,7 +343,7 @@ export function AuthWelcomeScreen({
                   }}
                   className={`rounded-lg py-2 text-xs font-bold transition-all ${
                     authMode === 'signup'
-                      ? 'bg-purple-600 text-white shadow-sm'
+                      ? 'btn-selected-red-glow'
                       : 'text-slate-600 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:text-white'
                   }`}
                 >

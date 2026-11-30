@@ -60,9 +60,9 @@ export function BottomNav({
           type="button"
           onClick={onSelectHome}
           aria-current={activeTab === 'home' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all ${
+          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'home'
-              ? 'bg-gradient-to-b from-purple-600/25 to-indigo-600/30 text-purple-700 shadow-[inset_0_1px_0_rgba(192,132,252,0.4)] dark:from-purple-600/45 dark:to-indigo-600/35 dark:text-white'
+              ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
           }`}
         >
@@ -77,9 +77,9 @@ export function BottomNav({
           type="button"
           onClick={onSelectQuizzes}
           aria-current={activeTab === 'quizzes' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all ${
+          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'quizzes'
-              ? 'bg-gradient-to-b from-purple-600/25 to-indigo-600/30 text-purple-700 shadow-[inset_0_1px_0_rgba(192,132,252,0.4)] dark:from-purple-600/45 dark:to-indigo-600/35 dark:text-white'
+              ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
           }`}
         >
@@ -141,9 +141,9 @@ export function BottomNav({
           type="button"
           onClick={onSelectWeakBank}
           aria-current={activeTab === 'weak' ? 'page' : undefined}
-          className={`relative flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all ${
+          className={`relative flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'weak'
-              ? 'bg-gradient-to-b from-purple-600/25 to-indigo-600/30 text-purple-700 shadow-[inset_0_1px_0_rgba(192,132,252,0.4)] dark:from-purple-600/45 dark:to-indigo-600/35 dark:text-white'
+              ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
           }`}
         >
@@ -165,9 +165,9 @@ export function BottomNav({
           type="button"
           onClick={onSelectSettings}
           aria-current={activeTab === 'settings' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all ${
+          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'settings'
-              ? 'bg-gradient-to-b from-purple-600/25 to-indigo-600/30 text-purple-700 shadow-[inset_0_1px_0_rgba(192,132,252,0.4)] dark:from-purple-600/45 dark:to-indigo-600/35 dark:text-white'
+              ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
           }`}
         >

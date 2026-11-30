@@ -36,6 +36,8 @@ export interface QuizQuestion {
   explanation: string;
   hint: string;
   importance: ImportanceLevel;
+  isImportantFlashcard?: boolean;
+  importanceReason?: string;
   conceptTag: string;
   sourceLabel: string;
   sourceType: SourceType;
@@ -89,6 +91,7 @@ export interface QuizFile {
   sharedAt?: string | null;
   contentFingerprint?: string;
   isWeakPractice?: boolean;
+  isTransientSolve?: boolean;
   sourceSummary?: string;
   createdAt: string;
   updatedAt: string;

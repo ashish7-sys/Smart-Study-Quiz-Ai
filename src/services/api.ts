@@ -19,6 +19,7 @@ const ENV_API_BASE_URL =
 
 let backendOfflineUntilMs = 0;
 let warmUpTriggered = false;
+let keepAliveIntervalStarted = false;
 
 function isAbortOrTimeoutError(err: unknown): boolean {
   if (!err) return false;
@@ -33,20 +34,56 @@ function isAbortOrTimeoutError(err: unknown): boolean {
   return /signal is aborted|aborterror|timed?\s*out/i.test(str);
 }
 
-/** Silently wakes up Render free-tier server as soon as the app opens so AI Chat & Scan reply fast */
+class ApiHttpError extends Error {
+  status: number;
+  nonJson: boolean;
+  constructor(message: string, status: number, nonJson = false) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.nonJson = nonJson;
+  }
+}
+
+/** Silently wakes up Render free-tier server as soon as the app opens and keeps it warm while active */
 export function warmUpAiServerInBackground(): void {
-  if (warmUpTriggered || typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const base = getActiveApiBaseUrl();
   if (!base) return;
-  warmUpTriggered = true;
-  void fetch(`${base}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {
-    // Silent warm-up only; ignore offline/network errors
-  });
+
+  if (!warmUpTriggered) {
+    warmUpTriggered = true;
+    void fetch(`${base}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {
+      // Silent warm-up only; ignore offline/network errors
+    });
+  }
+
+  // Gentle 4-minute keep-alive ping ONLY while visible on external cloud servers (e.g. Android APK -> Render)
+  if (!keepAliveIntervalStarted && isNativeCapacitorApp()) {
+    keepAliveIntervalStarted = true;
+    window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const currentBase = getActiveApiBaseUrl();
+      if (!currentBase) return;
+      void fetch(`${currentBase}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {
+        // Ignore transient offline errors
+      });
+    }, 4 * 60_000);
+  }
 }
 
 if (typeof window !== 'undefined') {
-  window.setTimeout(() => warmUpAiServerInBackground(), 800);
+  // On standard web browsers (not Capacitor APK), never allow stale APK remote URLs to hijack same-origin API calls
+  if (!isNativeCapacitorApp()) {
+    try {
+      window.localStorage.removeItem(REMOTE_API_URL_KEY);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+  window.setTimeout(() => warmUpAiServerInBackground(), 600);
 }
 
 export function getActiveApiBaseUrl(): string {
@@ -55,12 +92,14 @@ export function getActiveApiBaseUrl(): string {
     if (custom) return custom;
   }
   if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
-  if (typeof window !== 'undefined') {
-    const discovered = window.localStorage.getItem(REMOTE_API_URL_KEY)?.trim().replace(/\/+$/, '');
-    if (discovered) return discovered;
-  }
-  // Pre-configured cloud backend for installed Android APKs so users never have to configure a URL
+
+  // Only installed Capacitor Android APKs (running on https://localhost without Express)
+  // should use discovered/default remote cloud server URLs. Web browsers MUST talk to their own origin!
   if (isNativeCapacitorApp()) {
+    if (typeof window !== 'undefined') {
+      const discovered = window.localStorage.getItem(REMOTE_API_URL_KEY)?.trim().replace(/\/+$/, '');
+      if (discovered) return discovered;
+    }
     return DEFAULT_PRODUCTION_API_URL;
   }
   return '';
@@ -78,7 +117,7 @@ export function setCustomApiBaseUrl(url: string): void {
 }
 
 export function setDiscoveredApiBaseUrl(url: string): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || !isNativeCapacitorApp()) return;
   const cleaned = url.trim().replace(/\/+$/, '');
   if (cleaned && /^https:\/\//i.test(cleaned)) {
     window.localStorage.setItem(REMOTE_API_URL_KEY, cleaned);
@@ -100,7 +139,7 @@ export async function testApiServerConnection(
   const target = base ? `${base}/api/health` : '/api/health';
   const started = Date.now();
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(new Error('Health check timed out')), 25_000);
+  const timer = window.setTimeout(() => controller.abort(new Error('Health check timed out')), 30_000);
   try {
     const res = await fetch(target, {
       method: 'GET',
@@ -133,7 +172,7 @@ export async function testApiServerConnection(
       url: base,
       latencyMs: Date.now() - started,
       error: isAbortOrTimeoutError(err)
-        ? 'Connection timed out (free servers can take ~30-50s to wake up — tap Test again).'
+        ? 'Connection timed out while waking up the server — please tap Test again.'
         : 'Could not connect to that URL. Verify it starts with https:// and is publicly deployed.',
     };
   } finally {
@@ -148,8 +187,6 @@ function canReachExpressBackend(): boolean {
   if (Date.now() < backendOfflineUntilMs) {
     return false;
   }
-  // Inside installed Capacitor Android APK (https://localhost), there is NO local Express server
-  // unless an explicit public backend URL is configured.
   if (isNativeCapacitorApp() && !getActiveApiBaseUrl()) {
     return false;
   }
@@ -163,9 +200,10 @@ function markBackendTemporarilyOffline(): void {
 async function fetchJsonWithTimeout<T>(
   url: string,
   init?: RequestInit,
-  timeoutMs = 4500
+  timeoutMs = 4500,
+  overrideBaseUrl?: string
 ): Promise<T> {
-  const baseUrl = getActiveApiBaseUrl();
+  const baseUrl = overrideBaseUrl !== undefined ? overrideBaseUrl : getActiveApiBaseUrl();
   const resolvedUrl =
     url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;
 
@@ -187,7 +225,7 @@ async function fetchJsonWithTimeout<T>(
 
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      throw new Error(`Non-JSON response (${res.status})`);
+      throw new ApiHttpError(`Non-JSON response (${res.status})`, res.status, true);
     }
 
     const data = await res.json().catch(() => ({}));
@@ -196,7 +234,7 @@ async function fetchJsonWithTimeout<T>(
         typeof data?.error === 'string' && data.error.trim()
           ? data.error
           : `Request failed (${res.status})`;
-      throw new Error(message);
+      throw new ApiHttpError(message, res.status, false);
     }
     return data as T;
   } catch (err) {
@@ -209,42 +247,109 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+/**
+ * Actively waits for a sleeping cloud server (like Render free tier) to wake up via /api/health
+ * before re-sending the actual AI request so users succeed automatically on the first try.
+ */
+async function waitForCloudServerAwake(baseUrl: string, maxWaitMs = 55_000): Promise<boolean> {
+  const healthUrl = baseUrl ? `${baseUrl}/api/health` : '/api/health';
+  const deadline = Date.now() + maxWaitMs;
+
+  while (Date.now() < deadline) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await fetch(healthUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+          if (data?.ok === true) {
+            backendOfflineUntilMs = 0;
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Server still booting; keep polling until awake
+    } finally {
+      window.clearTimeout(timer);
+    }
+
+    if (Date.now() + 2500 >= deadline) break;
+    await new Promise((resolve) => window.setTimeout(resolve, 2500));
+  }
+  return false;
+}
+
 async function requestAiJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error(
-      'You are offline. Turn on Mobile Data, Wi-Fi, or Bluetooth internet to use AI features — all saved quizzes, CBT exams, flashcards, and Weak Bank still work offline!'
+      'You are offline. Turn on Mobile Data or Wi-Fi to use AI features — all saved quizzes, CBT exams, flashcards, and Weak Bank still work offline!'
     );
   }
 
+  const activeBase = getActiveApiBaseUrl();
   const maxAttempts = 2;
   let lastErr: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      // Generous timeout so Render free-tier cold starts (35-55s) succeed smoothly without aborting
-      return await fetchJsonWithTimeout<T>(url, init, attempt === 1 ? 65_000 : 75_000);
+      return await fetchJsonWithTimeout<T>(url, init, attempt === 1 ? 65_000 : 85_000);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : '';
-      const isTransient =
+      const status = err instanceof ApiHttpError ? err.status : 0;
+
+      // On Web browser, if a stale custom URL failed with network/CORS/404, immediately fall back to same-origin backend!
+      if (
+        !isNativeCapacitorApp() &&
+        activeBase &&
+        (status === 404 ||
+          status >= 500 ||
+          status === 0 ||
+          msg.includes('Failed to fetch') ||
+          msg.includes('NetworkError') ||
+          msg.includes('Load failed'))
+      ) {
+        try {
+          return await fetchJsonWithTimeout<T>(url, init, 75_000, '');
+        } catch (sameOriginErr) {
+          lastErr = sameOriginErr;
+        }
+      }
+
+      // Real application/HTTP errors (400, 401, 403, 404, 413, 429, 500 JSON error) should surface directly — NEVER misreport them as "waking up"!
+      if (err instanceof ApiHttpError && !err.nonJson && status >= 400 && status < 502) {
+        throw err;
+      }
+      if (err instanceof ApiHttpError && status === 404) {
+        throw err;
+      }
+
+      const isWakeupOrNetwork =
         isAbortOrTimeoutError(err) ||
         msg.includes('Failed to fetch') ||
         msg.includes('NetworkError') ||
         msg.includes('Load failed') ||
-        msg.includes('Non-JSON response') ||
-        msg.includes('502') ||
-        msg.includes('503') ||
-        msg.includes('504');
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        (err instanceof ApiHttpError && err.nonJson && status >= 500);
 
-      // Retry once cleanly to handle Render free-tier cold start or brief mobile network handoff
-      if (isTransient && attempt < maxAttempts) {
-        await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      if (isWakeupOrNetwork && attempt < maxAttempts) {
+        // Actively wake up sleeping cloud server via /api/health BEFORE retrying the real payload!
+        await waitForCloudServerAwake(activeBase, 50_000);
         continue;
       }
 
-      if (isTransient) {
+      if (isWakeupOrNetwork) {
         throw new Error(
-          'StudyQuiz AI cloud server is waking up (free servers take ~30–50s on first message). Please send your message once more — it will reply fast now!'
+          'Could not reach StudyQuiz AI server right now. Please check your internet connection and tap once more.'
         );
       }
       throw err;
@@ -533,6 +638,189 @@ export const api = {
       ...res,
       stats: localOfflineStore.listQuizzes().stats,
     };
+  },
+
+  async extractStudyPreview(payload: {
+    files?: Array<{
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+      data: string;
+      label?: string;
+    }>;
+    studyText?: string;
+    sourceType?: SourceType;
+    sourceLabel?: string;
+    questionCount?: number;
+  }): Promise<{
+    questions: QuizQuestion[];
+    suggestedTitle: string;
+    detectedSubject: string;
+    detectedLanguage: string;
+    summary: string;
+    modelUsed: string;
+    modelLabel: string;
+  }> {
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    try {
+      return await requestAiJson('/api/study/extract-preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...payload,
+          studentClass: currentProfile.studentClass ?? undefined,
+        }),
+      });
+    } catch (err) {
+      // Backward-compatible fallback for older deployed Render servers that only expose /api/chat
+      const is404 = err instanceof ApiHttpError && err.status === 404;
+      if (!is404) throw err;
+
+      const rasterImages = (payload.files ?? []).filter(
+        (f): f is { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; data: string; label?: string } =>
+          f.mimeType !== 'application/pdf'
+      );
+      if (rasterImages.length === 0 && !payload.studyText) {
+        throw new Error(
+          'Your cloud server needs the latest backend deployment to read PDF files directly. Redeploy the server or upload photos.'
+        );
+      }
+      const chatRes = await requestAiJson<{
+        createdQuiz: QuizFile | null;
+        reply: string;
+        modelUsed: string;
+        modelLabel: string;
+      }>('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          messages: [
+            {
+              role: 'user',
+              text:
+                payload.studyText ||
+                'Extract exam-ready multiple choice questions from these uploaded study images in the exact same original language.',
+            },
+          ],
+          images: rasterImages.slice(0, 4),
+          forceQuiz: true,
+          questionCount: payload.questionCount ?? 10,
+          userName: currentProfile.userName ?? undefined,
+          studentClass: currentProfile.studentClass ?? undefined,
+        }),
+      });
+      const quiz = chatRes.createdQuiz;
+      if (!quiz || !quiz.questions?.length) {
+        throw new Error('No clear questions could be extracted from the uploaded image(s).');
+      }
+      return {
+        questions: quiz.questions,
+        suggestedTitle: quiz.title || payload.sourceLabel || 'Extracted Quiz',
+        detectedSubject: quiz.subject || 'General',
+        detectedLanguage: quiz.language || 'auto',
+        summary: chatRes.reply || `Extracted ${quiz.questions.length} questions.`,
+        modelUsed: chatRes.modelUsed,
+        modelLabel: chatRes.modelLabel,
+      };
+    }
+  },
+
+  async generateStructuredQuiz(payload: {
+    subject: string;
+    studentClass: string;
+    chapter: string;
+    questionCount: number;
+    availableChapters?: string[];
+  }): Promise<{
+    questions: QuizQuestion[];
+    suggestedTitle: string;
+    detectedSubject: string;
+    detectedLanguage: string;
+    summary: string;
+    modelUsed: string;
+    modelLabel: string;
+  }> {
+    try {
+      return await requestAiJson('/api/study/generate-quiz', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      const is404 = err instanceof ApiHttpError && err.status === 404;
+      if (!is404) throw err;
+
+      const currentProfile = localOfflineStore.listQuizzes().stats;
+      const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Avoid duplicate questions and include verified answers and explanations.`;
+      const chatRes = await requestAiJson<{
+        createdQuiz: QuizFile | null;
+        reply: string;
+        modelUsed: string;
+        modelLabel: string;
+      }>('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          messages: [{ role: 'user', text: prompt }],
+          forceQuiz: true,
+          questionCount: payload.questionCount,
+          userName: currentProfile.userName ?? undefined,
+          studentClass: payload.studentClass,
+        }),
+      });
+      const quiz = chatRes.createdQuiz;
+      if (!quiz || !quiz.questions?.length) {
+        throw new Error('Could not generate quiz questions. Please try again.');
+      }
+      return {
+        questions: quiz.questions,
+        suggestedTitle:
+          payload.chapter === 'All Chapters'
+            ? `${payload.subject} (${payload.studentClass}) – Full Syllabus`
+            : `${payload.chapter} (${payload.studentClass})`,
+        detectedSubject: payload.subject,
+        detectedLanguage: quiz.language || 'auto',
+        summary: chatRes.reply || `Generated ${quiz.questions.length} questions.`,
+        modelUsed: chatRes.modelUsed,
+        modelLabel: chatRes.modelLabel,
+      };
+    }
+  },
+
+  async curateImportantFlashcards(payload: {
+    quizTitle: string;
+    subject: string;
+    questions: Array<{
+      id: string;
+      question: string;
+      answer: string;
+      conceptTag?: string;
+      importance?: string;
+      explanation?: string;
+    }>;
+  }): Promise<{
+    importantIds: string[];
+    reasonsById: Record<string, string>;
+    totalEvaluated: number;
+    modelUsed: string;
+    modelLabel: string;
+  }> {
+    return requestAiJson('/api/flashcards/curate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  saveNewQuizWithQuestions(payload: {
+    title: string;
+    subject: string;
+    language?: string;
+    sourceSummary?: string;
+    questions: QuizQuestion[];
+  }): { quiz: QuizFile; stats: StudyProfileStats } {
+    return localOfflineStore.createQuizWithQuestions(payload);
+  },
+
+  saveFlashcardImportanceFlags(
+    quizId: string,
+    importantIds: string[],
+    reasonsById?: Record<string, string>
+  ): { quiz: QuizFile | null; stats: StudyProfileStats } {
+    return localOfflineStore.updateFlashcardImportanceFlags(quizId, importantIds, reasonsById);
   },
 
   getAiModels(): Promise<{

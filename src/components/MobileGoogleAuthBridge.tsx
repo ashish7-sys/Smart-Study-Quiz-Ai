@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
-import { CheckCircle2, ExternalLink, Loader2 } from 'lucide-react';
+import { GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import { CheckCircle2, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import {
   auth,
   consumeBrowserGoogleRedirect,
@@ -16,41 +16,113 @@ interface MobileGoogleAuthBridgeProps {
 }
 
 const BRIDGE_STATE_KEY = 'sq_bridge_pending_state';
+const BRIDGE_ACTIVE_TS_KEY = 'sq_bridge_active_ts';
 
 /**
  * Lightweight System-Browser Google Sign-In Bridge for the installed StudyQuiz AI Android APK.
  * Opened in Chrome via https://studyquiz-ai-api.onrender.com/?mobileGoogleAuth=1&state=...
- * so Google never triggers 403 disallowed_useragent, then hands the verified Google OAuth
- * idToken/accessToken back to the Android APK via com.studyquiz.ai://google-auth#...
+ * Never renders the full web app. Uses signInWithPopup (immune to Chrome 115+ third-party storage
+ * partitioning), relays the one-time token to /api/mobile-auth/complete, signs out the browser tab,
+ * and launches back into the Android app via Android intent:// + com.studyquiz.ai:// deep link.
  */
 export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgeProps) {
-  const [status, setStatus] = useState<'checking' | 'ready' | 'redirecting' | 'done' | 'error'>(
+  const [status, setStatus] = useState<'checking' | 'ready' | 'signing_in' | 'done' | 'error'>(
     'checking'
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsDomainAllowlist, setNeedsDomainAllowlist] = useState(false);
-  const [returnDeepLink, setReturnDeepLink] = useState<string | null>(null);
-  const autoTriggeredRef = useRef(false);
+  const [returnIntentLink, setReturnIntentLink] = useState<string | null>(null);
+  const [returnSchemeLink, setReturnSchemeLink] = useState<string | null>(null);
+  const [relayedToServer, setRelayedToServer] = useState(false);
+  const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
 
   const effectiveState =
     stateParam ||
     (typeof window !== 'undefined' ? window.sessionStorage.getItem(BRIDGE_STATE_KEY) || '' : '');
 
-  const handoffTokensToApp = (idToken: string | null, accessToken: string | null) => {
-    const fragment = new URLSearchParams();
-    if (effectiveState) fragment.set('state', effectiveState);
-    if (idToken) fragment.set('idToken', idToken);
-    if (accessToken) fragment.set('accessToken', accessToken);
-    const deepLink = `com.studyquiz.ai://google-auth#${fragment.toString()}`;
+  const handoffTokensToApp = async (
+    idToken: string | null,
+    accessToken: string | null,
+    email?: string | null
+  ) => {
+    if (email) setSignedInEmail(email);
+
+    // 1. Immediately hand off token to our same-origin single-use RAM relay so even if Chrome
+    //    blocks automatic deep-link navigation, returning to the APK completes login instantly.
+    let relayOk = false;
+    if (effectiveState && (idToken || accessToken)) {
+      for (let attempt = 1; attempt <= 2 && !relayOk; attempt += 1) {
+        try {
+          const controller = new AbortController();
+          const tid = window.setTimeout(() => controller.abort(), 15_000);
+          const res = await fetch('/api/mobile-auth/complete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              state: effectiveState,
+              idToken: idToken || '',
+              accessToken: accessToken || '',
+            }),
+            signal: controller.signal,
+          });
+          window.clearTimeout(tid);
+          relayOk = res.ok;
+        } catch {
+          relayOk = false;
+        }
+      }
+    }
+    setRelayedToServer(relayOk);
+
+    // 2. Sign out Chrome's temporary Firebase session so the browser never stays logged into web app
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+
+    // 3. Build Android Chrome intent:// URI (Chrome's reliable native app launcher) + custom scheme fallback
+    const params = new URLSearchParams();
+    if (effectiveState) params.set('state', effectiveState);
+    if (idToken) params.set('idToken', idToken);
+    if (accessToken) params.set('accessToken', accessToken);
+    const serialized = params.toString();
+
+    const schemeUrl = `com.studyquiz.ai://google-auth?${serialized}`;
+    const intentUrl = `intent://google-auth?${serialized}#Intent;scheme=com.studyquiz.ai;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;package=com.studyquiz.ai;end`;
+
     window.sessionStorage.removeItem(BRIDGE_STATE_KEY);
-    setReturnDeepLink(deepLink);
+    window.sessionStorage.removeItem(BRIDGE_ACTIVE_TS_KEY);
+    setReturnIntentLink(intentUrl);
+    setReturnSchemeLink(schemeUrl);
     setStatus('done');
-    window.location.href = deepLink;
+
+    const isAndroidBrowser = /android/i.test(navigator.userAgent || '');
+    const primaryTarget = isAndroidBrowser ? intentUrl : schemeUrl;
+
+    try {
+      window.location.replace(primaryTarget);
+    } catch {
+      window.location.href = schemeUrl;
+    }
+
+    // Best-effort secondary trigger if Android Chrome ignored replace()
+    window.setTimeout(() => {
+      if (document.visibilityState === 'visible') {
+        try {
+          window.location.href = schemeUrl;
+        } catch {
+          // user can tap the big green button or switch back to the app (relay is already ready)
+        }
+      }
+    }, 900);
   };
 
   useEffect(() => {
     if (stateParam) {
       window.sessionStorage.setItem(BRIDGE_STATE_KEY, stateParam);
+      window.sessionStorage.setItem(BRIDGE_ACTIVE_TS_KEY, String(Date.now()));
     }
     let cancelled = false;
 
@@ -61,7 +133,11 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
         if (redirectResult) {
           const cred = GoogleAuthProvider.credentialFromResult(redirectResult);
           if (cred?.idToken || cred?.accessToken) {
-            handoffTokensToApp(cred.idToken ?? null, cred.accessToken ?? null);
+            await handoffTokensToApp(
+              cred.idToken ?? null,
+              cred.accessToken ?? null,
+              redirectResult.user?.email
+            );
             return;
           }
         }
@@ -82,27 +158,34 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateParam]);
 
-  const handleStartGoogle = async () => {
-    if (autoTriggeredRef.current && status === 'redirecting') return;
-    autoTriggeredRef.current = true;
+  // PRIMARY method: signInWithPopup works reliably on Android Chrome 115+ (never broken by 3P cookie partitioning)
+  const handleGooglePopupSignIn = async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setErrorMsg(null);
     setNeedsDomainAllowlist(false);
-    setStatus('redirecting');
+    setStatus('signing_in');
+
     if (effectiveState) {
       window.sessionStorage.setItem(BRIDGE_STATE_KEY, effectiveState);
+      window.sessionStorage.setItem(BRIDGE_ACTIVE_TS_KEY, String(Date.now()));
     }
 
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const cred = GoogleAuthProvider.credentialFromResult(result);
       if (cred?.idToken || cred?.accessToken) {
-        handoffTokensToApp(cred.idToken ?? null, cred.accessToken ?? null);
+        await handoffTokensToApp(
+          cred.idToken ?? null,
+          cred.accessToken ?? null,
+          result.user?.email
+        );
         return;
       }
-      await triggerBrowserGoogleRedirect();
+      throw new Error('Google Sign-In did not return a valid token. Please try again.');
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err ?? '');
-      if (raw.includes('popup-blocked') || raw.includes('popup-closed')) {
+      if (raw.includes('popup-blocked')) {
         try {
           await triggerBrowserGoogleRedirect();
           return;
@@ -118,15 +201,20 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
       setErrorMsg(formatted.message);
       setNeedsDomainAllowlist(Boolean(formatted.needsDomainAllowlist));
       setStatus('error');
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
-  const handleDirectRedirect = async () => {
+  const handleFallbackRedirect = async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setErrorMsg(null);
     setNeedsDomainAllowlist(false);
-    setStatus('redirecting');
+    setStatus('signing_in');
     if (effectiveState) {
       window.sessionStorage.setItem(BRIDGE_STATE_KEY, effectiveState);
+      window.sessionStorage.setItem(BRIDGE_ACTIVE_TS_KEY, String(Date.now()));
     }
     try {
       await triggerBrowserGoogleRedirect();
@@ -135,8 +223,13 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
       setErrorMsg(formatted.message);
       setNeedsDomainAllowlist(Boolean(formatted.needsDomainAllowlist));
       setStatus('error');
+    } finally {
+      inFlightRef.current = false;
     }
   };
+
+  const isAndroidBrowser =
+    typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent || '');
 
   return (
     <div className="cosmic-canvas flex min-h-screen w-screen flex-col items-center justify-center px-4 py-10 text-slate-900 dark:text-white">
@@ -146,32 +239,53 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
         </div>
         <h1 className="mt-4 font-display text-2xl font-bold">StudyQuiz AI</h1>
         <p className="mt-1.5 text-xs text-slate-600 dark:text-indigo-200/80">
-          Secure Google Sign-In for your StudyQuiz AI Android app
+          One-tap Google Sign-In for your StudyQuiz AI Android App
         </p>
 
         <div className="mt-6 space-y-3">
-          {status === 'checking' || status === 'redirecting' ? (
+          {status === 'checking' || status === 'signing_in' ? (
             <div className="flex flex-col items-center gap-2 py-4">
               <Loader2 className="h-6 w-6 animate-spin text-purple-500 dark:text-cyan-400" />
               <p className="text-xs font-medium text-slate-600 dark:text-indigo-200">
                 {status === 'checking'
-                  ? 'Completing Google Sign-In...'
-                  : 'Opening Google account picker...'}
+                  ? 'Preparing Google Sign-In...'
+                  : 'Waiting for Google account selection...'}
               </p>
             </div>
-          ) : status === 'done' && returnDeepLink ? (
+          ) : status === 'done' && (returnIntentLink || returnSchemeLink) ? (
             <div className="space-y-3">
-              <div className="flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-3 text-xs font-semibold text-emerald-700 dark:text-emerald-200">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>Google Sign-In successful! Returning to StudyQuiz AI...</span>
+              <div className="flex flex-col items-center justify-center gap-1.5 rounded-2xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-3.5 text-xs font-semibold text-emerald-700 dark:text-emerald-200">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>Google Sign-In Successful!</span>
+                </div>
+                {signedInEmail && (
+                  <span className="text-[11px] font-medium opacity-85">{signedInEmail}</span>
+                )}
               </div>
+
               <a
-                href={returnDeepLink}
-                className="start-studying-card flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-bold text-white"
+                href={(isAndroidBrowser ? returnIntentLink : returnSchemeLink) || returnSchemeLink || '#'}
+                className="start-studying-card flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3.5 text-sm font-bold text-white shadow-[0_8px_24px_rgba(124,58,237,0.45)]"
               >
-                <span>Open StudyQuiz AI App</span>
+                <span>Return to StudyQuiz AI App</span>
                 <ExternalLink className="h-4 w-4" />
               </a>
+
+              <p className="text-[11px] leading-relaxed text-slate-500 dark:text-indigo-200/75">
+                {relayedToServer
+                  ? 'Your login is synced! Tap the button above or switch back to the StudyQuiz AI app — it will sign you in automatically.'
+                  : 'Tap the button above to jump straight back into StudyQuiz AI.'}
+              </p>
+
+              {isAndroidBrowser && returnSchemeLink && (
+                <a
+                  href={returnSchemeLink}
+                  className="inline-block text-[11px] font-medium text-cyan-600 underline dark:text-cyan-300"
+                >
+                  Alternative App Link
+                </a>
+              )}
             </div>
           ) : (
             <>
@@ -197,7 +311,7 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
 
               <button
                 type="button"
-                onClick={() => void handleDirectRedirect()}
+                onClick={() => void handleGooglePopupSignIn()}
                 className="flex w-full items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 text-sm font-bold text-slate-900 shadow-md transition-all hover:bg-slate-50 active:scale-[0.99]"
               >
                 <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -220,12 +334,18 @@ export function MobileGoogleAuthBridge({ stateParam }: MobileGoogleAuthBridgePro
                 </svg>
                 <span>Choose Google Account</span>
               </button>
+
+              <div className="flex items-center justify-center gap-1.5 pt-1 text-[11px] text-slate-500 dark:text-indigo-200/70">
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                <span>Redirects straight back to StudyQuiz AI App</span>
+              </div>
+
               <button
                 type="button"
-                onClick={() => void handleStartGoogle()}
-                className="w-full text-[11px] font-medium text-slate-500 hover:underline dark:text-indigo-200/70"
+                onClick={() => void handleFallbackRedirect()}
+                className="w-full text-[11px] font-medium text-slate-400 hover:underline dark:text-indigo-300/60"
               >
-                Or sign in with popup
+                Having popup trouble? Try redirect login
               </button>
             </>
           )}

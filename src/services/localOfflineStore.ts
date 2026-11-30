@@ -321,6 +321,88 @@ export const localOfflineStore = {
     return { quiz, stats: computeLocalStats(db) };
   },
 
+  createQuizWithQuestions(payload: {
+    title: string;
+    subject: string;
+    language?: string;
+    isShared?: boolean;
+    sourceSummary?: string;
+    questions: QuizQuestion[];
+  }): { quiz: QuizFile; stats: StudyProfileStats } {
+    const db = loadLocalDb();
+    const now = new Date().toISOString();
+    const uniqueId = `quiz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const normalizedQuestions: QuizQuestion[] = payload.questions.map((q, idx) => ({
+      ...q,
+      id: `q-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      attempts: 0,
+      wrongCount: 0,
+      skippedCount: 0,
+      lastAnsweredCorrect: null,
+      bookmarked: Boolean(q.bookmarked),
+      spacedRepetition: q.spacedRepetition ?? {
+        intervalDays: 1,
+        easeFactor: 2.5,
+        repetitions: 0,
+        nextReviewAt: now,
+      },
+      createdAt: q.createdAt || now,
+    }));
+
+    const quiz: QuizFile = {
+      id: uniqueId,
+      title: payload.title.trim() || 'Study Session Quiz',
+      subject: payload.subject.trim() || 'General',
+      language: payload.language?.trim() || 'auto',
+      pinned: false,
+      captureCount: 1,
+      authorName: db.userName || 'You',
+      isCommunity: false,
+      isShared: payload.isShared ?? db.settings.autoShareQuizzes,
+      sharedAt: null,
+      sourceSummary: payload.sourceSummary || 'AI Extracted Quiz',
+      questions: normalizedQuestions,
+      attemptHistory: [],
+      bestScorePercent: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    db.quizzes = [quiz, ...db.quizzes];
+    touchLocalStreak(db);
+    saveLocalDb(db);
+    return { quiz, stats: computeLocalStats(db) };
+  },
+
+  updateFlashcardImportanceFlags(
+    quizId: string,
+    importantIds: string[],
+    reasonsById?: Record<string, string>
+  ): { quiz: QuizFile | null; stats: StudyProfileStats } {
+    const db = loadLocalDb();
+    const idx = db.quizzes.findIndex((q) => q.id === quizId);
+    if (idx === -1) {
+      return { quiz: null, stats: computeLocalStats(db) };
+    }
+    const importantSet = new Set(importantIds);
+    const now = new Date().toISOString();
+    const prevQuiz = db.quizzes[idx];
+    const updatedQuiz: QuizFile = {
+      ...prevQuiz,
+      questions: prevQuiz.questions.map((q) => ({
+        ...q,
+        isImportantFlashcard: importantSet.has(q.id),
+        ...(reasonsById && reasonsById[q.id]
+          ? { importanceReason: reasonsById[q.id] }
+          : {}),
+      })),
+      updatedAt: now,
+    };
+    db.quizzes[idx] = updatedQuiz;
+    saveLocalDb(db);
+    return { quiz: updatedQuiz, stats: computeLocalStats(db) };
+  },
+
   updateQuiz(
     id: string,
     patch: Partial<Pick<QuizFile, 'title' | 'subject' | 'pinned' | 'isShared'>>

@@ -165,8 +165,19 @@ export async function extractKeyFramesFromVideoFile(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error(`Unable to decode video: ${file.name}`));
+      const metaTimer = window.setTimeout(() => {
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        reject(new Error(`Timed out reading video "${file.name}". Please try a shorter MP4 video or screenshots.`));
+      }, 12_000);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(metaTimer);
+        resolve();
+      };
+      video.onerror = () => {
+        window.clearTimeout(metaTimer);
+        reject(new Error(`Unable to decode video: ${file.name}`));
+      };
     });
 
     const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10;
@@ -178,11 +189,16 @@ export async function extractKeyFramesFromVideoFile(
         count === 1 ? Math.min(1, duration * 0.25) : ((i + 0.5) / count) * duration;
 
       await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
+        let done = false;
+        const finishSeek = () => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(seekTimer);
+          video.removeEventListener('seeked', finishSeek);
           resolve();
         };
-        video.addEventListener('seeked', onSeeked);
+        const seekTimer = window.setTimeout(finishSeek, 4000);
+        video.addEventListener('seeked', finishSeek);
         video.currentTime = Math.min(Math.max(0.1, targetTime), Math.max(0.1, duration - 0.1));
       });
 

@@ -141,19 +141,50 @@ function createAuthNonce(): string {
   }
 }
 
+let activeMobileAuthCancel: (() => void) | null = null;
+
+export function isMobileGoogleAuthInProgress(): boolean {
+  return activeMobileAuthCancel !== null;
+}
+
+export function cancelPendingMobileGoogleAuth(): void {
+  const cancel = activeMobileAuthCancel;
+  activeMobileAuthCancel = null;
+  cancel?.();
+}
+
+function parseCallbackParams(callbackUrl: string): URLSearchParams {
+  const merged = new URLSearchParams();
+  const hashIdx = callbackUrl.indexOf('#');
+  const queryIdx = callbackUrl.indexOf('?');
+
+  const queryPart =
+    queryIdx >= 0
+      ? callbackUrl.slice(queryIdx + 1, hashIdx >= 0 && hashIdx > queryIdx ? hashIdx : undefined)
+      : '';
+  const hashPart = hashIdx >= 0 ? callbackUrl.slice(hashIdx + 1) : '';
+
+  if (queryPart) {
+    new URLSearchParams(queryPart).forEach((v, k) => merged.set(k, v));
+  }
+  if (hashPart) {
+    new URLSearchParams(hashPart).forEach((v, k) => merged.set(k, v));
+  }
+  return merged;
+}
+
+async function signInWithGoogleTokens(idToken: string, accessToken: string): Promise<User> {
+  window.sessionStorage.removeItem(MOBILE_GOOGLE_STATE_KEY);
+  const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+  const res = await signInWithCredential(auth, credential);
+  return res.user;
+}
+
 export async function completeGoogleAuthCallbackUrl(callbackUrl: string): Promise<User | null> {
   if (!callbackUrl || !callbackUrl.startsWith('com.studyquiz.ai://google-auth')) {
     return null;
   }
-  const hashIdx = callbackUrl.indexOf('#');
-  const queryIdx = callbackUrl.indexOf('?');
-  const rawParams =
-    hashIdx >= 0
-      ? callbackUrl.slice(hashIdx + 1)
-      : queryIdx >= 0
-      ? callbackUrl.slice(queryIdx + 1)
-      : '';
-  const params = new URLSearchParams(rawParams);
+  const params = parseCallbackParams(callbackUrl);
   const errorParam = params.get('error');
   if (errorParam) {
     throw new Error(errorParam);
@@ -171,16 +202,14 @@ export async function completeGoogleAuthCallbackUrl(callbackUrl: string): Promis
     throw new Error('Google Sign-In returned without a token. Please try again.');
   }
 
-  window.sessionStorage.removeItem(MOBILE_GOOGLE_STATE_KEY);
-  const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
-  const res = await signInWithCredential(auth, credential);
-  return res.user;
+  return signInWithGoogleTokens(idToken, accessToken);
 }
 
 /**
  * Signs in with Google on BOTH Web (direct popup) and installed Android APK
  * (opens real Chrome browser so Google never shows 403 disallowed_useragent,
- * then returns cleanly via com.studyquiz.ai://google-auth deep link).
+ * then returns cleanly via com.studyquiz.ai://google-auth deep link OR
+ * automatic single-use server relay polling when the user returns to the app).
  */
 export async function signInWithGooglePopup(): Promise<User> {
   if (!isNativeCapacitorApp()) {
@@ -193,19 +222,38 @@ export async function signInWithGooglePopup(): Promise<User> {
     return result.user;
   }
 
+  // Cancel any stale prior attempt before starting a fresh one
+  cancelPendingMobileGoogleAuth();
+
   const state = createAuthNonce();
   window.sessionStorage.setItem(MOBILE_GOOGLE_STATE_KEY, state);
   const bridgeOrigin = getMobileGoogleBridgeOrigin();
-  const authUrl = `${bridgeOrigin}/?mobileGoogleAuth=1&state=${encodeURIComponent(state)}`;
+  const authUrl = `${bridgeOrigin}/mobile-google-auth?mobileGoogleAuth=1&state=${encodeURIComponent(state)}`;
+  const pollUrl = `${bridgeOrigin}/api/mobile-auth/poll?state=${encodeURIComponent(state)}`;
+
+  // Pre-warm the cloud auth bridge immediately so Chrome opens fast even on free-tier Render
+  void fetch(`${bridgeOrigin}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {});
 
   return new Promise<User>((resolve, reject) => {
     let settled = false;
     let subHandle: { remove: () => Promise<void> } | null = null;
+    let wentBackground = false;
+    let resumeGraceTimerId: number | null = null;
+    let pollInFlight = false;
+    let exchangeInFlight: Promise<User> | null = null;
 
     const cleanup = () => {
-      window.removeEventListener('focus', checkPendingOnResume);
-      document.removeEventListener('visibilitychange', checkPendingOnResume);
+      if (activeMobileAuthCancel === cancelThis) {
+        activeMobileAuthCancel = null;
+      }
+      window.removeEventListener('focus', handleAppResume);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearTimeout(timeoutId);
+      window.clearInterval(pollIntervalId);
+      if (resumeGraceTimerId !== null) {
+        window.clearTimeout(resumeGraceTimerId);
+        resumeGraceTimerId = null;
+      }
       void subHandle?.remove().catch(() => {});
     };
 
@@ -223,20 +271,87 @@ export async function signInWithGooglePopup(): Promise<User> {
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
+    const cancelThis = () => {
+      finishError(new Error('Firebase: Error (auth/popup-closed-by-user).'));
+    };
+    activeMobileAuthCancel = cancelThis;
+
+    const exchangeTokensOnce = async (idToken: string, accessToken: string): Promise<User> => {
+      if (!exchangeInFlight) {
+        exchangeInFlight = signInWithGoogleTokens(idToken, accessToken).finally(() => {
+          exchangeInFlight = null;
+        });
+      }
+      return exchangeInFlight;
+    };
+
     const handleUrl = async (url: string) => {
       if (!url || settled) return;
       try {
-        const user = await completeGoogleAuthCallbackUrl(url);
-        if (user) {
+        if (exchangeInFlight) {
+          const user = await exchangeInFlight;
           finishSuccess(user);
+          return;
         }
+        if (!url.startsWith('com.studyquiz.ai://google-auth')) return;
+        const params = parseCallbackParams(url);
+        const errorParam = params.get('error');
+        if (errorParam) {
+          throw new Error(errorParam);
+        }
+        const returnedState = params.get('state') || '';
+        const expectedState = window.sessionStorage.getItem(MOBILE_GOOGLE_STATE_KEY) || '';
+        if (expectedState && returnedState && returnedState !== expectedState) {
+          throw new Error('Google Sign-In verification failed (state mismatch). Please try again.');
+        }
+        const idToken = params.get('idToken')?.trim() || '';
+        const accessToken = params.get('accessToken')?.trim() || '';
+        if (!idToken && !accessToken) {
+          throw new Error('Google Sign-In returned without a token. Please try again.');
+        }
+        const user = await exchangeTokensOnce(idToken, accessToken);
+        finishSuccess(user);
       } catch (err) {
         finishError(err);
       }
     };
 
-    const checkPendingOnResume = () => {
-      if (settled || document.visibilityState === 'hidden') return;
+    const pollServerRelay = async (): Promise<boolean> => {
+      if (settled || pollInFlight || exchangeInFlight) return false;
+      pollInFlight = true;
+      try {
+        const controller = new AbortController();
+        const tid = window.setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(pollUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        window.clearTimeout(tid);
+        if (!res.ok || settled) return false;
+        const data = (await res.json()) as {
+          ready?: boolean;
+          idToken?: string;
+          accessToken?: string;
+        };
+        if (data?.ready && (data.idToken || data.accessToken)) {
+          const user = await exchangeTokensOnce(
+            (data.idToken || '').trim(),
+            (data.accessToken || '').trim()
+          );
+          finishSuccess(user);
+          return true;
+        }
+      } catch {
+        // transient network error — keep waiting until next poll or deep link
+      } finally {
+        pollInFlight = false;
+      }
+      return false;
+    };
+
+    const checkAllSourcesNow = () => {
+      if (settled) return;
       void nativeFloatingOverlay
         .getPendingAuthRedirect()
         .then((url) => {
@@ -245,14 +360,61 @@ export async function signInWithGooglePopup(): Promise<User> {
           }
         })
         .catch(() => {});
+      void pollServerRelay();
+    };
+
+    const handleAppResume = () => {
+      if (settled || document.visibilityState === 'hidden') return;
+      checkAllSourcesNow();
+
+      // If the user came back to the app after visiting Chrome, retry polling repeatedly
+      // so slow 3G/4G networks or token exchange complete cleanly without premature timeout.
+      if (wentBackground && resumeGraceTimerId === null) {
+        window.setTimeout(() => checkAllSourcesNow(), 1000);
+        window.setTimeout(() => checkAllSourcesNow(), 2500);
+        window.setTimeout(() => checkAllSourcesNow(), 5000);
+        window.setTimeout(() => checkAllSourcesNow(), 8500);
+        resumeGraceTimerId = window.setTimeout(() => {
+          resumeGraceTimerId = null;
+          if (
+            !settled &&
+            !exchangeInFlight &&
+            document.visibilityState === 'visible'
+          ) {
+            finishError(
+              new Error(
+                'Google Sign-In did not finish. Please complete login in Chrome or tap "Continue with Google" again.'
+              )
+            );
+          }
+        }, 15_000);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        wentBackground = true;
+        if (resumeGraceTimerId !== null) {
+          window.clearTimeout(resumeGraceTimerId);
+          resumeGraceTimerId = null;
+        }
+      } else {
+        handleAppResume();
+      }
     };
 
     const timeoutId = window.setTimeout(() => {
       finishError(new Error('Google Sign-In timed out. Please try again or use Email & Password.'));
     }, 180_000);
 
-    window.addEventListener('focus', checkPendingOnResume);
-    document.addEventListener('visibilitychange', checkPendingOnResume);
+    const pollIntervalId = window.setInterval(() => {
+      if (!settled) {
+        void pollServerRelay();
+      }
+    }, 2200);
+
+    window.addEventListener('focus', handleAppResume);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     void nativeFloatingOverlay
       .onGoogleAuthRedirect(({ url }) => {

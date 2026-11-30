@@ -272,3 +272,158 @@ export function GoldenTrophyGraphic({ className = 'h-16 w-16' }: { className?: s
     </svg>
   );
 }
+
+export function CrimsonStudyRobotMascot({ className = 'h-32 w-32' }: { className?: string }) {
+  return (
+    <div className={`relative select-none ${className}`} aria-hidden="true">
+      <div className="pointer-events-none absolute inset-1 rounded-full bg-gradient-to-tr from-rose-600/55 via-red-500/40 to-amber-400/25 blur-2xl" />
+      <svg
+        viewBox="0 0 240 240"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className="animate-mascot-float relative z-10 h-full w-full drop-shadow-[0_10px_24px_rgba(225,29,72,0.55)]"
+      >
+        <defs>
+          <linearGradient id="cr-helmet" x1="65" y1="60" x2="180" y2="165" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="60%" stopColor="#FFE4E6" />
+            <stop offset="100%" stopColor="#FDA4AF" />
+          </linearGradient>
+          <linearGradient id="cr-visor" x1="75" y1="88" x2="165" y2="145" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#090D1F" />
+            <stop offset="100%" stopColor="#1B1235" />
+          </linearGradient>
+          <linearGradient id="cr-cap" x1="65" y1="22" x2="190" y2="78" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FF1E56" />
+            <stop offset="52%" stopColor="#BE123C" />
+            <stop offset="100%" stopColor="#881337" />
+          </linearGradient>
+          <linearGradient id="cr-book-l" x1="65" y1="154" x2="128" y2="218" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#F43F5E" />
+            <stop offset="100%" stopColor="#9F1239" />
+          </linearGradient>
+          <linearGradient id="cr-book-r" x1="128" y1="154" x2="192" y2="218" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#E11D48" />
+            <stop offset="100%" stopColor="#7F1D1D" />
+          </linearGradient>
+          <linearGradient id="cr-cyan" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#67E8F9" />
+            <stop offset="100%" stopColor="#22D3EE" />
+          </linearGradient>
+          <linearGradient id="cr-gold" x1="160" y1="45" x2="195" y2="108" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FEF08A" />
+            <stop offset="100%" stopColor="#F59E0B" />
+          </linearGradient>
+        </defs>
+
+        {/* Golden Lightbulb Doodle (Top Left) */}
+        <g transform="translate(18 46) rotate(-14)">
+          <path
+            d="M15 4C9 4 4 8.8 4 14.8C4 18.6 6.1 22 9.2 23.8V27.2C9.2 28.2 10 29 11 29H19C20 29 20.8 28.2 20.8 27.2V23.8C23.9 22 26 18.6 26 14.8C26 8.8 21 4 15 4Z"
+            stroke="#FDE047"
+            strokeWidth="2.3"
+            fill="rgba(250, 204, 21, 0.16)"
+          />
+          <path d="M11 32.5H19" stroke="#FEF08A" strokeWidth="2.1" strokeLinecap="round" />
+          <path d="M15 0V-4M4 4L1 1M26 4L29 1M0 15H-4M30 15H34" stroke="#FACC15" strokeWidth="1.8" strokeLinecap="round" />
+        </g>
+
+        {/* Crimson Sparkles */}
+        <path
+          d="M214 140L216.6 146.5L223 147.2L218 151.6L219.6 158L214 154.5L208.4 158L210 151.6L205 147.2L211.4 146.5L214 140Z"
+          fill="#FF2A6D"
+        />
+        <circle cx="48" cy="138" r="2.8" fill="#FB7185" />
+
+        {/* Body */}
+        <rect x="86" y="148" width="72" height="54" rx="26" fill="url(#cr-helmet)" stroke="#FB7185" strokeWidth="2" />
+
+        {/* Left Thumbs-Up Hand */}
+        <g transform="translate(36 122)">
+          <rect x="14" y="24" width="24" height="32" rx="11" fill="url(#cr-helmet)" stroke="#FB7185" strokeWidth="2" />
+          <path
+            d="M22 26V12C22 8 28 8 28 12V24"
+            fill="url(#cr-helmet)"
+            stroke="#FB7185"
+            strokeWidth="2"
+            strokeLinecap="round"
+          />
+        </g>
+
+        {/* Head Ear Pods */}
+        <rect x="54" y="96" width="16" height="36" rx="8" fill="#881337" stroke="#FF2A6D" strokeWidth="2.2" />
+        <rect x="174" y="96" width="16" height="36" rx="8" fill="#881337" stroke="#FF2A6D" strokeWidth="2.2" />
+
+        {/* Head Helmet */}
+        <rect x="66" y="68" width="112" height="84" rx="40" fill="url(#cr-helmet)" stroke="#FECDD3" strokeWidth="2.2" />
+
+        {/* Dark Visor */}
+        <rect x="78" y="82" width="88" height="58" rx="26" fill="url(#cr-visor)" stroke="#38BDF8" strokeWidth="2.4" />
+
+        {/* Glowing Happy Cyan Eyes & Smile */}
+        <path d="M95 108C98 99 110 99 113 108" stroke="url(#cr-cyan)" strokeWidth="5.5" strokeLinecap="round" />
+        <path d="M131 108C134 99 146 99 149 108" stroke="url(#cr-cyan)" strokeWidth="5.5" strokeLinecap="round" />
+        <path d="M113 122C117 128 127 128 131 122" stroke="#67E8F9" strokeWidth="4.2" strokeLinecap="round" />
+
+        {/* Crimson Graduation Cap */}
+        <path
+          d="M80 65C84 54 102 47 122 47C142 47 160 54 164 65L162 76C148 69 135 67 122 67C109 67 96 69 82 76L80 65Z"
+          fill="#881337"
+          stroke="#FB7185"
+          strokeWidth="1.8"
+        />
+        <path
+          d="M124 23L56 47L124 68L196 47L124 23Z"
+          fill="url(#cr-cap)"
+          stroke="#FDA4AF"
+          strokeWidth="2"
+          strokeLinejoin="round"
+        />
+        {/* Golden Tassel */}
+        <path d="M128 45C154 47 178 56 186 74L186 95" stroke="url(#cr-gold)" strokeWidth="3.2" strokeLinecap="round" />
+        <path d="M181 95H191L193 111H179L181 95Z" fill="url(#cr-gold)" />
+
+        {/* Open Crimson Study Book */}
+        <path
+          d="M74 162L130 178L130 222L81 207C76 205 73 201 73 196L74 162Z"
+          fill="url(#cr-book-l)"
+          stroke="#FDA4AF"
+          strokeWidth="2"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M188 162L130 178L130 222L181 207C186 205 189 201 189 196L188 162Z"
+          fill="url(#cr-book-r)"
+          stroke="#FB7185"
+          strokeWidth="2"
+          strokeLinejoin="round"
+        />
+        <path d="M78 156L130 172L184 156L180 163L130 178L82 163L78 156Z" fill="#FFF1F2" opacity="0.94" />
+        {/* White Cap Emblem on Book Cover */}
+        <path d="M158 186L146 191.5L158 197L170 191.5L158 186Z" fill="#FFFFFF" />
+        <path d="M152 195V200C154 202 162 202 164 200V195" stroke="#FFFFFF" strokeWidth="1.6" />
+      </svg>
+    </div>
+  );
+}
+
+export function CrimsonTargetGraphic({ className = 'h-16 w-16' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 88 88"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="42" cy="48" r="28" stroke="#FF2A6D" strokeWidth="4" opacity="0.88" />
+      <circle cx="42" cy="48" r="19" stroke="#FB7185" strokeWidth="3.5" opacity="0.92" />
+      <circle cx="42" cy="48" r="10" stroke="#FF1E56" strokeWidth="3.5" />
+      <circle cx="42" cy="48" r="4.5" fill="#FF2A6D" />
+      {/* Dart Arrow */}
+      <path d="M44 46L73 17" stroke="#FDA4AF" strokeWidth="3.5" strokeLinecap="round" />
+      <path d="M64 15L75 15L75 26" stroke="#FF2A6D" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M68 22L78 12" stroke="#FFE4E6" strokeWidth="2.4" strokeLinecap="round" />
+    </svg>
+  );
+}
