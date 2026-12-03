@@ -195,8 +195,15 @@ public class GoogleAuthPlugin extends Plugin {
                                         : ""
                                 );
                                 call.resolve(out);
-                            } catch (GoogleIdTokenParsingException parseEx) {
-                                call.reject("Invalid Google ID token response: " + parseEx.getMessage());
+                            } catch (Exception parseEx) {
+                                String detail = parseEx.getMessage() != null && !parseEx.getMessage().trim().isEmpty()
+                                    ? parseEx.getMessage()
+                                    : parseEx.getClass().getSimpleName();
+                                if (parseEx instanceof GoogleIdTokenParsingException) {
+                                    call.reject("Invalid Google ID token response: " + detail);
+                                } else {
+                                    call.reject("Failed to parse Google ID token credential: " + detail);
+                                }
                             }
                         } else {
                             call.reject("Unsupported credential type returned by Google Sign-In.");
