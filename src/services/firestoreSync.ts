@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { QuizAttemptSummary, QuizFile, QuizQuestion } from '../types';
+import { normalizeQuizQuestion } from './localOfflineStore';
 
 // Blueprint constants synchronized verbatim with firebase-blueprint.json & firestore.rules
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -102,7 +103,7 @@ function sanitizeQuestionForCloud(q: QuizQuestion, stripPersonalStats: boolean):
     clampOptionalString(opts[3], 400),
   ];
 
-  return {
+  const base: Record<string, unknown> = {
     id: sanitizeId(q.id || `q-${Math.random().toString(36).slice(2, 8)}`, 'q'),
     question: clampString(q.question, 1200, 'Question'),
     options: safeOpts,
@@ -140,6 +141,15 @@ function sanitizeQuestionForCloud(q: QuizQuestion, stripPersonalStats: boolean):
         },
     createdAt: clampString(q.createdAt, 64, new Date().toISOString()),
   };
+
+  if (typeof q.isImportantFlashcard === 'boolean') {
+    base.isImportantFlashcard = q.isImportantFlashcard;
+  }
+  if (typeof q.importanceReason === 'string' && q.importanceReason.trim()) {
+    base.importanceReason = clampOptionalString(q.importanceReason, 400);
+  }
+
+  return base;
 }
 
 function sanitizeAttemptForCloud(a: QuizAttemptSummary): Record<string, unknown> {
@@ -569,7 +579,11 @@ export function subscribeCloudMyQuizzes(
           language: String(data.language || 'auto'),
           pinned: Boolean(data.pinned),
           captureCount: typeof data.captureCount === 'number' ? data.captureCount : 0,
-          questions: Array.isArray(data.questions) ? (data.questions as QuizQuestion[]) : [],
+          questions: Array.isArray(data.questions)
+            ? (data.questions as Partial<QuizQuestion>[]).map((item, idx) =>
+                normalizeQuizQuestion(item, idx)
+              )
+            : [],
           attemptHistory: Array.isArray(data.attemptHistory)
             ? (data.attemptHistory as QuizAttemptSummary[])
             : [],
@@ -620,7 +634,11 @@ export function subscribeCloudSharedQuizzes(
 
       for (const d of snapshot.docs) {
         const data = d.data();
-        const questions = Array.isArray(data.questions) ? (data.questions as QuizQuestion[]) : [];
+        const questions = Array.isArray(data.questions)
+          ? (data.questions as Partial<QuizQuestion>[]).map((item, idx) =>
+              normalizeQuizQuestion(item, idx)
+            )
+          : [];
         if (questions.length < MIN_SHARED_QUIZ_QUESTIONS) {
           continue;
         }

@@ -1,4 +1,5 @@
 import type { ExamMarkingScheme, QuizFile } from '../types';
+import { exportFileCrossPlatform } from '../services/nativeFileExporter';
 import { formatMathAndChemistry } from './mathChemistryFormat';
 import { formatMarkValue } from './quizLogic';
 
@@ -29,11 +30,19 @@ const FONT_STACK =
   '"Noto Sans Devanagari", "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif';
 
 interface PageCanvasState {
-  pages: HTMLCanvasElement[];
+  encodedPages: string[];
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   y: number;
   pageNumber: number;
+}
+
+function flushCurrentCanvasToJpeg(state: PageCanvasState): void {
+  const imgData = state.canvas.toDataURL('image/jpeg', 0.9);
+  state.encodedPages.push(imgData);
+  // Immediately release ~8.7 MB RGBA bitmap memory on Android WebView
+  state.canvas.width = 0;
+  state.canvas.height = 0;
 }
 
 function createPage(pageNumber: number, quizTitle: string): {
@@ -135,18 +144,18 @@ function wrapTextLines(
 
 function ensureSpace(state: PageCanvasState, neededHeight: number, quizTitle: string): void {
   if (state.y + neededHeight <= PAGE_H - MARGIN_BOTTOM) return;
+  flushCurrentCanvasToJpeg(state);
   state.pageNumber += 1;
   const next = createPage(state.pageNumber, quizTitle);
-  state.pages.push(next.canvas);
   state.canvas = next.canvas;
   state.ctx = next.ctx;
   state.y = MARGIN_TOP + 12;
 }
 
 function startNewPage(state: PageCanvasState, quizTitle: string): void {
+  flushCurrentCanvasToJpeg(state);
   state.pageNumber += 1;
   const next = createPage(state.pageNumber, quizTitle);
-  state.pages.push(next.canvas);
   state.canvas = next.canvas;
   state.ctx = next.ctx;
   state.y = MARGIN_TOP + 12;
@@ -193,7 +202,7 @@ export async function exportQuizAsPdf(
 
   const first = createPage(1, quiz.title);
   const state: PageCanvasState = {
-    pages: [first.canvas],
+    encodedPages: [],
     canvas: first.canvas,
     ctx: first.ctx,
     y: MARGIN_TOP,
@@ -431,6 +440,9 @@ export async function exportQuizAsPdf(
     }
   }
 
+  // Flush the final active canvas and release its bitmap memory immediately
+  flushCurrentCanvasToJpeg(state);
+
   // Lazy-load jsPDF only when exporting so initial app boot stays fast and crash-free
   const { jsPDF } = await import('jspdf');
   const pdf = new jsPDF({
@@ -440,11 +452,11 @@ export async function exportQuizAsPdf(
     compress: true,
   });
 
-  state.pages.forEach((pageCanvas, idx) => {
+  state.encodedPages.forEach((imgData, idx) => {
     if (idx > 0) pdf.addPage('a4', 'portrait');
-    const imgData = pageCanvas.toDataURL('image/jpeg', 0.92);
     pdf.addImage(imgData, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
   });
+  state.encodedPages.length = 0;
 
   const slug =
     quiz.title
@@ -457,39 +469,14 @@ export async function exportQuizAsPdf(
 
   const blob = pdf.output('blob');
 
-  // Prefer native Web Share with PDF File on mobile/Android APK (lets user Save or send on WhatsApp!)
-  try {
-    const pdfFile = new File([blob], filename, { type: 'application/pdf' });
-    if (
-      typeof navigator !== 'undefined' &&
-      typeof navigator.share === 'function' &&
-      typeof navigator.canShare === 'function' &&
-      navigator.canShare({ files: [pdfFile] })
-    ) {
-      await navigator.share({
-        title: quiz.title,
-        text: options.includeAnswerKey
-          ? `${quiz.title} — Question Paper & Answer Key (StudyQuiz AI)`
-          : `${quiz.title} — Practice Question Paper (StudyQuiz AI)`,
-        files: [pdfFile],
-      });
-      return { filename, shared: true };
-    }
-  } catch (err) {
-    // If user explicitly dismissed the native share sheet, don't force a fallback download
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return { filename, shared: false };
-    }
-  }
-
-  // Standard direct PDF download fallback
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return { filename, shared: false };
+  return exportFileCrossPlatform({
+    filename,
+    mimeType: 'application/pdf',
+    data: blob,
+    shareTitle: quiz.title,
+    shareText: options.includeAnswerKey
+      ? `${quiz.title} — Question Paper & Answer Key (StudyQuiz AI)`
+      : `${quiz.title} — Practice Question Paper (StudyQuiz AI)`,
+    saveToDownloads: true,
+  });
 }

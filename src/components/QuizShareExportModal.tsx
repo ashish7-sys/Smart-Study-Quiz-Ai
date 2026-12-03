@@ -13,6 +13,10 @@ import {
 } from 'lucide-react';
 import type { ExamMarkingScheme, FriendChallenge, QuizFile } from '../types';
 import { api } from '../services/api';
+import {
+  exportFileCrossPlatform,
+  shareTextCrossPlatform,
+} from '../services/nativeFileExporter';
 import { exportQuizAsPdf } from '../utils/quizPdfExport';
 import { exportQuizToMarkdown, formatMarkValue } from '../utils/quizLogic';
 
@@ -165,16 +169,28 @@ export function QuizShareExportModal({
     }
   };
 
-  const handleExportMarkdown = () => {
-    const md = exportQuizToMarkdown(quiz);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${quiz.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'study-quiz'}.md`;
-    link.click();
-    URL.revokeObjectURL(url);
-    setPdfFeedback('Markdown study sheet downloaded.');
+  const handleExportMarkdown = async () => {
+    setPdfError(null);
+    setPdfFeedback(null);
+    try {
+      const md = exportQuizToMarkdown(quiz);
+      const filename = `${quiz.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'study-quiz'}.md`;
+      const res = await exportFileCrossPlatform({
+        filename,
+        mimeType: 'text/markdown;charset=utf-8',
+        data: md,
+        shareTitle: `${quiz.title} — Study Notes`,
+        shareText: `Markdown study sheet for "${quiz.title}" (StudyQuiz AI)`,
+        saveToDownloads: true,
+      });
+      setPdfFeedback(
+        res.shared
+          ? `Markdown study sheet ready (${res.filename}).`
+          : `Markdown study sheet saved: ${res.filename}`
+      );
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Unable to export Markdown right now.');
+    }
   };
 
   const inviteMessage = challengeData
@@ -195,18 +211,12 @@ export function QuizShareExportModal({
 
   const handleNativeShareChallenge = async () => {
     if (!challengeData || !shareUrl) return;
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: `StudyQuiz AI Challenge: ${quiz.title}`,
-          text: inviteMessage,
-          url: shareUrl,
-        });
-        return;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-      }
-    }
+    const shared = await shareTextCrossPlatform({
+      title: `StudyQuiz AI Challenge: ${quiz.title}`,
+      text: inviteMessage,
+      url: shareUrl,
+    });
+    if (shared) return;
     const ok = await copyTextSafe(inviteMessage);
     if (ok) {
       setCopiedField('message');

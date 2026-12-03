@@ -30,6 +30,12 @@ import {
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
 import { TopicPerformanceBarChart } from './AnalyticsCharts';
 import { QuizShareExportModal } from './QuizShareExportModal';
+import { RichAiText, stripRichAiMarkup } from './RichAiText';
+import {
+  loadCachedFullExplainMap,
+  loadCachedTutorReplyMap,
+  subscribeBackgroundJobs,
+} from '../services/backgroundJobs';
 
 type AnswerFilter = 'all' | 'correct' | 'wrong' | 'skipped';
 
@@ -95,8 +101,10 @@ export function QuizResultAnalysis({
   const [filter, setFilter] = useState<AnswerFilter>('all');
   const [shareModalTab, setShareModalTab] = useState<'pdf' | 'challenge' | null>(null);
 
-  // "Full Explain" Post-Quiz Doubt Solver state (strictly post-quiz, cached per question)
-  const [fullExplainCache, setFullExplainCache] = useState<Record<string, FullExplainEntry>>({});
+  // "Full Explain" Post-Quiz Doubt Solver state (hydrated from persistent background cache!)
+  const [fullExplainCache, setFullExplainCache] = useState<Record<string, FullExplainEntry>>(() =>
+    loadCachedFullExplainMap()
+  );
   const [expandedExplainIds, setExpandedExplainIds] = useState<Record<string, boolean>>({});
   const [loadingExplainId, setLoadingExplainId] = useState<string | null>(null);
   const [explainErrorMap, setExplainErrorMap] = useState<Record<string, string>>({});
@@ -106,13 +114,36 @@ export function QuizResultAnalysis({
   const [playingTtsId, setPlayingTtsId] = useState<string | null>(null);
   const [ttsErrorMap, setTtsErrorMap] = useState<Record<string, string>>({});
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
 
-  // Optional follow-up custom doubt tutor state
+  // Optional follow-up custom doubt tutor state (hydrated from persistent background cache!)
   const [openTutorId, setOpenTutorId] = useState<string | null>(null);
   const [doubtMap, setDoubtMap] = useState<Record<string, string>>({});
-  const [replyMap, setReplyMap] = useState<Record<string, TutorReplyEntry>>({});
+  const [replyMap, setReplyMap] = useState<Record<string, TutorReplyEntry>>(() =>
+    loadCachedTutorReplyMap()
+  );
   const [loadingTutorId, setLoadingTutorId] = useState<string | null>(null);
   const [tutorErrorMap, setTutorErrorMap] = useState<Record<string, string>>({});
+
+  React.useEffect(() => {
+    return subscribeBackgroundJobs(() => {
+      setFullExplainCache((prev) => ({ ...prev, ...loadCachedFullExplainMap() }));
+      setReplyMap((prev) => ({ ...prev, ...loadCachedTutorReplyMap() }));
+    });
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const evaluation = useMemo(
     () => evaluateCbtQuiz(quiz.questions, answers, quiz.subject, markingScheme),
@@ -143,6 +174,7 @@ export function QuizResultAnalysis({
 
     try {
       const res = await api.explainQuestionFull({
+        questionId: q.id,
         question: q.question,
         options: q.options,
         selectedOptionIndex: picked !== undefined ? picked : null,
@@ -185,6 +217,10 @@ export function QuizResultAnalysis({
       audioRef.current.currentTime = 0;
       audioRef.current = null;
     }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
     setPlayingTtsId(null);
   };
 
@@ -198,20 +234,27 @@ export function QuizResultAnalysis({
     setTtsErrorMap((prev) => ({ ...prev, [questionId]: '' }));
 
     try {
-      const res = await api.speakHindiAudio(hindiText);
-      const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+      const res = await api.speakHindiAudio(stripRichAiMarkup(hindiText));
+      const binary = atob(res.audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: res.mimeType || 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
+      const audio = new Audio(url);
       audioRef.current = audio;
       setPlayingTtsId(questionId);
       audio.onended = () => {
-        setPlayingTtsId(null);
-        audioRef.current = null;
+        stopAudioPlayback();
       };
       audio.onerror = () => {
-        setPlayingTtsId(null);
-        audioRef.current = null;
+        stopAudioPlayback();
       };
       await audio.play();
     } catch (err) {
+      stopAudioPlayback();
       setTtsErrorMap((prev) => ({
         ...prev,
         [questionId]: err instanceof Error ? err.message : 'Hindi audio read-aloud unavailable right now.',
@@ -228,6 +271,7 @@ export function QuizResultAnalysis({
     setTutorErrorMap((prev) => ({ ...prev, [q.id]: '' }));
     try {
       const res = await api.askTutor({
+        questionId: q.id,
         question: q.question,
         options: q.options,
         correctOption: q.options[q.correctIndex],
@@ -624,9 +668,9 @@ export function QuizResultAnalysis({
                     <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                       Quick Answer Key Explanation
                     </p>
-                    <p className="font-devanagari mt-1 text-sm text-slate-700 dark:text-indigo-100/85">
-                      {formatMathAndChemistry(q.explanation)}
-                    </p>
+                    <div className="font-devanagari mt-1 text-sm text-slate-700 dark:text-indigo-100/85">
+                      <RichAiText content={q.explanation} compact />
+                    </div>
                   </div>
 
                   {/* Action Row: Compact "Full Explain" + Optional Custom Doubt Tutor */}
@@ -757,8 +801,8 @@ export function QuizResultAnalysis({
 
                       {!isExplainLoading && cachedFull && (
                         <>
-                          <div className="font-devanagari text-sm leading-relaxed whitespace-pre-line text-slate-800 dark:text-indigo-50/95">
-                            {formatMathAndChemistry(cachedFull.explanation)}
+                          <div className="font-devanagari text-sm leading-relaxed text-slate-800 dark:text-indigo-50/95">
+                            <RichAiText content={cachedFull.explanation} />
                           </div>
                           {ttsErrorMap[q.id] && (
                             <p className="mt-2 text-[11px] text-amber-600 dark:text-amber-300">
@@ -788,7 +832,7 @@ export function QuizResultAnalysis({
                           }
                           placeholder="Ask your specific doubt about this question..."
                           aria-label={`Ask doubt for question ${originalIndex + 1}`}
-                          className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-purple-500 focus:bg-white focus:outline-none dark:border-purple-500/30 dark:bg-[#141038] dark:text-white"
+                          className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:bg-white focus:text-slate-900 focus:outline-none dark:border-purple-500/35 dark:bg-[#141038] dark:text-white dark:placeholder:text-indigo-300/60 dark:focus:border-purple-400 dark:focus:bg-[#1b154a] dark:focus:text-white"
                         />
                         <button
                           type="submit"
@@ -819,9 +863,9 @@ export function QuizResultAnalysis({
                               </span>
                             </div>
                           )}
-                          <p className="font-devanagari text-sm whitespace-pre-line text-slate-700 dark:text-indigo-100/90">
-                            {formatMathAndChemistry(tutorReply.answer)}
-                          </p>
+                          <div className="font-devanagari text-sm text-slate-700 dark:text-indigo-100/90">
+                            <RichAiText content={tutorReply.answer} />
+                          </div>
                         </div>
                       )}
                     </div>

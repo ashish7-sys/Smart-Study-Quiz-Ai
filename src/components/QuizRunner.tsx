@@ -170,7 +170,8 @@ export function QuizRunner({
   const startedAtRef = useRef<number>(Date.now());
   const submittedRef = useRef<boolean>(false);
 
-  // Reset exam cleanly whenever quiz file or activeChallenge changes
+  // Reset exam cleanly whenever quiz ID or challenge code changes (never reset mid-exam when background captures append questions)
+  const challengeCode = activeChallenge?.code ?? null;
   useEffect(() => {
     const nextScheme = activeChallenge?.markingScheme
       ? { ...activeChallenge.markingScheme }
@@ -190,7 +191,8 @@ export function QuizRunner({
     setSubmitted(false);
     submittedRef.current = false;
     startedAtRef.current = Date.now();
-  }, [quiz.id, quiz.questions.length, activeChallenge]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quiz.id, challengeCode]);
 
   const currentQuestion = quiz.questions[currentIndex];
 
@@ -234,15 +236,11 @@ export function QuizRunner({
         answers: payloadAnswers,
       });
 
-      // If this attempt belongs to a Friend Challenge, submit live score to challenge leaderboard
+      // If this attempt belongs to a Friend Challenge, submit raw answers for authoritative server-side scoring
       if (liveChallenge?.code) {
-        const evalResult = evaluateCbtQuiz(quiz.questions, answers, quiz.subject, markingScheme);
         const updated = await api.submitChallengeScore(liveChallenge.code, {
           playerName: userName?.trim() || 'You',
-          score: evalResult.score,
-          maxScore: evalResult.maxScore,
-          scorePercent: evalResult.scorePercent,
-          accuracyPercent: evalResult.accuracyPercent,
+          answers: payloadAnswers,
           durationSeconds: duration,
         });
         if (updated) {

@@ -1,0 +1,572 @@
+package com.studyquiz.ai;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import android.util.Base64;
+import androidx.activity.result.ActivityResult;
+import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Independent Capacitor Bridge Plugin for the Gemini-style Hinata Assist Overlay &
+ * One-Time First-Launch Permissions setup.
+ *
+ * Completely separate from FloatingOverlayPlugin (Question Finder) — zero shared state,
+ * zero shared services, zero coupling.
+ */
+@CapacitorPlugin(
+    name = "HinataAssistant",
+    permissions = {
+        @Permission(strings = { Manifest.permission.CAMERA }, alias = "camera"),
+        @Permission(strings = { Manifest.permission.RECORD_AUDIO }, alias = "microphone"),
+        @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = "notifications")
+    }
+)
+public class HinataAssistantPlugin extends Plugin {
+    public static final String ACTION_HINATA_ASSIST = "com.studyquiz.ai.ACTION_HINATA_ASSIST";
+    public static final String EXTRA_LAUNCHED_FROM_ASSIST = "hinata_launched_from_assist";
+    public static final String PREFS_NAME = "hinata_assist_prefs";
+    public static final String PREF_API_BASE_URL = "api_base_url";
+    public static final String PREF_PERMISSIONS_SETUP_DONE = "permissions_setup_done";
+    public static final String DEFAULT_API_BASE_URL = "https://studyquiz-ai-api.onrender.com";
+
+    private static final long ASSIST_SCREENSHOT_TTL_MS = 180_000L;
+
+    private static final Object ASSIST_LOCK = new Object();
+    private static volatile HinataAssistantPlugin sActiveInstance = null;
+    private static volatile boolean sPendingAssistLaunch = false;
+    private static volatile Bitmap sCachedAssistBitmap = null;
+    private static volatile long sCachedAssistBitmapTs = 0L;
+    private static volatile String sPendingAssistPreviewBase64 = null;
+
+    @Override
+    public void load() {
+        super.load();
+        sActiveInstance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (sActiveInstance == this) {
+            sActiveInstance = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    public static String getStoredApiBaseUrl(Context context) {
+        if (context == null) return DEFAULT_API_BASE_URL;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String saved = prefs.getString(PREF_API_BASE_URL, "");
+            if (saved != null && (saved.startsWith("https://") || saved.startsWith("http://"))) {
+                return saved.replaceAll("/+$", "");
+            }
+        } catch (Throwable ignored) {}
+        return DEFAULT_API_BASE_URL;
+    }
+
+    public static void saveStoredApiBaseUrl(Context context, String url) {
+        if (context == null || url == null) return;
+        String trimmed = url.trim().replaceAll("/+$", "");
+        if (!(trimmed.startsWith("https://") || trimmed.startsWith("http://"))) return;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putString(PREF_API_BASE_URL, trimmed).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Stores the RAM screenshot delivered by Android's VoiceInteractionSession.onHandleScreenshot().
+     * Never writes anything to external storage or device gallery.
+     */
+    public static void deliverAssistLaunch(Context context, @Nullable Bitmap screenshot) {
+        Bitmap safeCopy = null;
+        if (screenshot != null && !screenshot.isRecycled()) {
+            try {
+                Bitmap.Config cfg = screenshot.getConfig() != null
+                    ? screenshot.getConfig()
+                    : Bitmap.Config.ARGB_8888;
+                safeCopy = screenshot.copy(cfg, false);
+            } catch (Throwable ignored) {
+                safeCopy = null;
+            }
+        }
+
+        synchronized (ASSIST_LOCK) {
+            recycleAssistBitmapLocked();
+            sCachedAssistBitmap = safeCopy;
+            sCachedAssistBitmapTs = safeCopy != null ? System.currentTimeMillis() : 0L;
+            sPendingAssistPreviewBase64 = null;
+            sPendingAssistLaunch = false;
+        }
+    }
+
+    /**
+     * Strictly clears and recycles any in-RAM screenshot bitmaps and temporary overlay session
+     * whenever the user fully closes the overlay or dismisses the Hinata sticker.
+     */
+    public static void clearAssistMemory() {
+        synchronized (ASSIST_LOCK) {
+            recycleAssistBitmapLocked();
+            sPendingAssistPreviewBase64 = null;
+            sPendingAssistLaunch = false;
+        }
+        HinataAssistActivity.clearSessionState();
+    }
+
+    private static void recycleAssistBitmapLocked() {
+        if (sCachedAssistBitmap != null && !sCachedAssistBitmap.isRecycled()) {
+            try {
+                sCachedAssistBitmap.recycle();
+            } catch (Throwable ignored) {}
+        }
+        sCachedAssistBitmap = null;
+        sCachedAssistBitmapTs = 0L;
+    }
+
+    /**
+     * Called from MainActivity.onCreate / onNewIntent if a device routes ACTION_ASSIST
+     * directly to MainActivity instead of VoiceInteractionSession.
+     */
+    public static void handleAssistIntent(@Nullable Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        boolean isAssistAction =
+            Intent.ACTION_ASSIST.equals(action)
+                || ACTION_HINATA_ASSIST.equals(action)
+                || intent.getBooleanExtra(EXTRA_LAUNCHED_FROM_ASSIST, false);
+        if (!isAssistAction) return;
+
+        HinataAssistantPlugin inst = sActiveInstance;
+        if (inst != null && inst.getContext() != null) {
+            launchNativeAssistOverlay(inst.getContext(), HinataAssistActivity.MODE_ASSIST_FRESH);
+        }
+    }
+
+    public static void launchNativeAssistOverlay(Context context, String mode) {
+        if (context == null) return;
+        try {
+            Intent overlayIntent = new Intent(context, HinataAssistActivity.class);
+            overlayIntent.setAction(ACTION_HINATA_ASSIST);
+            overlayIntent.putExtra(HinataAssistActivity.EXTRA_OPEN_MODE, mode);
+            overlayIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_NO_ANIMATION
+            );
+            context.startActivity(overlayIntent);
+        } catch (Throwable ignored) {}
+    }
+
+    @Nullable
+    public static Bitmap getFreshAssistBitmapCopy() {
+        synchronized (ASSIST_LOCK) {
+            if (sCachedAssistBitmap == null || sCachedAssistBitmap.isRecycled()) {
+                return null;
+            }
+            if (System.currentTimeMillis() - sCachedAssistBitmapTs > ASSIST_SCREENSHOT_TTL_MS) {
+                recycleAssistBitmapLocked();
+                return null;
+            }
+            try {
+                Bitmap.Config cfg = sCachedAssistBitmap.getConfig() != null
+                    ? sCachedAssistBitmap.getConfig()
+                    : Bitmap.Config.ARGB_8888;
+                return sCachedAssistBitmap.copy(cfg, false);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    public static void emitOpenSheet(Context context, String source) {
+        // Reopen the transparent native overlay activity directly over the current app (NEVER opaque MainActivity!)
+        launchNativeAssistOverlay(context, HinataAssistActivity.MODE_RESUME_FROM_STICKER);
+    }
+
+    public static void emitScreenSelected(
+        Context context,
+        String imageBase64,
+        String mimeType,
+        String source
+    ) {
+        if (context == null) return;
+        try {
+            Intent overlayIntent = new Intent(context, HinataAssistActivity.class);
+            overlayIntent.setAction(ACTION_HINATA_ASSIST);
+            overlayIntent.putExtra(HinataAssistActivity.EXTRA_OPEN_MODE, HinataAssistActivity.MODE_CROPPED_IMAGE);
+            overlayIntent.putExtra(HinataAssistActivity.EXTRA_CROPPED_BASE64, imageBase64);
+            overlayIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_NO_ANIMATION
+            );
+            context.startActivity(overlayIntent);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void emitStickerClosed() {
+        clearAssistMemory();
+        HinataAssistantPlugin inst = sActiveInstance;
+        if (inst != null) {
+            inst.notifyListeners("hinataStickerClosed", new JSObject());
+        }
+    }
+
+    private boolean isOverlayGranted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        return Settings.canDrawOverlays(getContext());
+    }
+
+    private boolean isCameraGranted() {
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isMicrophoneGranted() {
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isNotificationGranted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true;
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isDefaultAssistantSelected() {
+        try {
+            Context ctx = getContext();
+            String pkg = ctx.getPackageName();
+            String assistant = Settings.Secure.getString(ctx.getContentResolver(), "assistant");
+            if (assistant != null && assistant.contains(pkg)) return true;
+            String voiceSvc = Settings.Secure.getString(
+                ctx.getContentResolver(),
+                "voice_interaction_service"
+            );
+            return voiceSvc != null && voiceSvc.contains(pkg);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isPermissionsSetupDone() {
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            return prefs.getBoolean(PREF_PERMISSIONS_SETUP_DONE, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void getStatus(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("hasOverlayPermission", isOverlayGranted());
+        res.put("isDefaultAssistant", isDefaultAssistantSelected());
+        res.put("isRunning", HinataAssistantService.isStickerVisible());
+        res.put("hasScreenCapture", HinataAssistantService.hasActiveProjection());
+        res.put("hasCameraPermission", isCameraGranted());
+        res.put("hasMicrophonePermission", isMicrophoneGranted());
+        res.put("hasNotificationPermission", isNotificationGranted());
+        res.put("permissionsSetupDone", isPermissionsSetupDone());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestAllRuntimePermissions(PluginCall call) {
+        List<String> aliases = new ArrayList<>();
+        if (!isCameraGranted()) aliases.add("camera");
+        if (!isMicrophoneGranted()) aliases.add("microphone");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isNotificationGranted()) {
+            aliases.add("notifications");
+        }
+        if (aliases.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("camera", true);
+            res.put("microphone", true);
+            res.put("notifications", true);
+            call.resolve(res);
+            return;
+        }
+        requestPermissionForAliases(
+            aliases.toArray(new String[0]),
+            call,
+            "onAllRuntimePermissionsResult"
+        );
+    }
+
+    @PermissionCallback
+    private void onAllRuntimePermissionsResult(PluginCall call) {
+        if (call == null) return;
+        JSObject res = new JSObject();
+        res.put("camera", isCameraGranted());
+        res.put("microphone", isMicrophoneGranted());
+        res.put("notifications", isNotificationGranted());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void setApiBaseUrl(PluginCall call) {
+        String url = call.getString("apiBaseUrl", "");
+        saveStoredApiBaseUrl(getContext(), url);
+        call.resolve(new JSObject().put("saved", true));
+    }
+
+    @PluginMethod
+    public void markPermissionsSetupDone(PluginCall call) {
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putBoolean(PREF_PERMISSIONS_SETUP_DONE, true).apply();
+        } catch (Throwable ignored) {}
+        call.resolve(new JSObject().put("saved", true));
+    }
+
+    @PluginMethod
+    public void requestOverlayPermission(PluginCall call) {
+        if (isOverlayGranted()) {
+            call.resolve(new JSObject().put("granted", true));
+            return;
+        }
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getContext().getPackageName())
+            );
+            startActivityForResult(call, intent, "onOverlayPermissionResult");
+        } catch (Exception e) {
+            call.reject("Could not open Android overlay permission settings: " + e.getMessage());
+        }
+    }
+
+    @ActivityCallback
+    private void onOverlayPermissionResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        call.resolve(new JSObject().put("granted", isOverlayGranted()));
+    }
+
+    @PluginMethod
+    public void requestMicrophonePermission(PluginCall call) {
+        if (isMicrophoneGranted()) {
+            call.resolve(new JSObject().put("granted", true));
+            return;
+        }
+        requestPermissionForAlias("microphone", call, "onMicrophonePermissionResult");
+    }
+
+    @PermissionCallback
+    private void onMicrophonePermissionResult(PluginCall call) {
+        if (call == null) return;
+        call.resolve(new JSObject().put("granted", isMicrophoneGranted()));
+    }
+
+    @PluginMethod
+    public void requestCameraPermission(PluginCall call) {
+        if (isCameraGranted()) {
+            call.resolve(new JSObject().put("granted", true));
+            return;
+        }
+        requestPermissionForAlias("camera", call, "onCameraPermissionResult");
+    }
+
+    @PermissionCallback
+    private void onCameraPermissionResult(PluginCall call) {
+        if (call == null) return;
+        call.resolve(new JSObject().put("granted", isCameraGranted()));
+    }
+
+    @PluginMethod
+    public void openDefaultAssistantSettings(PluginCall call) {
+        Context ctx = getContext();
+        String[] actions = new String[] {
+            Settings.ACTION_VOICE_INPUT_SETTINGS,
+            "android.settings.MANAGE_DEFAULT_APPS_SETTINGS",
+            Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
+            try {
+                Intent intent = new Intent(action);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                call.resolve(new JSObject().put("opened", true));
+                return;
+            } catch (Exception ignored) {}
+        }
+        call.resolve(new JSObject().put("opened", false));
+    }
+
+    @PluginMethod
+    public void startMinimizedSticker(PluginCall call) {
+        if (!isOverlayGranted()) {
+            call.reject("OVERLAY_PERMISSION_REQUIRED");
+            return;
+        }
+        try {
+            Intent svc = new Intent(getContext(), HinataAssistantService.class);
+            svc.setAction(HinataAssistantService.ACTION_SHOW_STICKER);
+            getContext().startService(svc);
+
+            Activity act = getActivity();
+            if (act != null) {
+                act.moveTaskToBack(true);
+            }
+            call.resolve(new JSObject().put("started", true));
+        } catch (Exception e) {
+            call.reject("Could not start Hinata sticker overlay: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopSticker(PluginCall call) {
+        try {
+            Intent svc = new Intent(getContext(), HinataAssistantService.class);
+            svc.setAction(HinataAssistantService.ACTION_STOP);
+            getContext().startService(svc);
+        } catch (Exception ignored) {
+            try {
+                getContext().stopService(new Intent(getContext(), HinataAssistantService.class));
+            } catch (Exception ignored2) {}
+        }
+        clearAssistMemory();
+        call.resolve(new JSObject().put("stopped", true));
+    }
+
+    @PluginMethod
+    public void startScreenSelection(PluginCall call) {
+        if (!isOverlayGranted()) {
+            call.reject("OVERLAY_PERMISSION_REQUIRED");
+            return;
+        }
+        boolean hasAssistScreenshot = getFreshAssistBitmapCopy() != null;
+        if (hasAssistScreenshot) {
+            try {
+                Intent svc = new Intent(getContext(), HinataAssistantService.class);
+                svc.setAction(HinataAssistantService.ACTION_START_SELECT_FROM_ASSIST);
+                getContext().startService(svc);
+                call.resolve(new JSObject().put("started", true).put("needsProjection", false));
+                return;
+            } catch (Exception e) {
+                call.reject("Could not launch screen region selector: " + e.getMessage());
+                return;
+            }
+        }
+        if (HinataAssistantService.hasActiveProjection()) {
+            try {
+                Activity act = getActivity();
+                if (act != null) act.moveTaskToBack(true);
+                Intent svc = new Intent(getContext(), HinataAssistantService.class);
+                svc.setAction(HinataAssistantService.ACTION_START_SELECT_LIVE);
+                getContext().startService(svc);
+                call.resolve(new JSObject().put("started", true).put("needsProjection", false));
+                return;
+            } catch (Exception e) {
+                call.reject("Could not open live screen selector: " + e.getMessage());
+                return;
+            }
+        }
+        MediaProjectionManager mpm =
+            (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) {
+            call.reject("Screen capture service is unavailable on this device.");
+            return;
+        }
+        try {
+            Intent captureIntent = mpm.createScreenCaptureIntent();
+            startActivityForResult(call, captureIntent, "onHinataScreenCaptureResult");
+        } catch (Exception e) {
+            call.reject("Could not open Android screen capture prompt: " + e.getMessage());
+        }
+    }
+
+    @ActivityCallback
+    private void onHinataScreenCaptureResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.resolve(new JSObject().put("started", false).put("needsProjection", true));
+            return;
+        }
+        try {
+            Intent svc = new Intent(getContext(), HinataAssistantService.class);
+            svc.setAction(HinataAssistantService.ACTION_START_PROJECTION_AND_SELECT);
+            svc.putExtra(HinataAssistantService.EXTRA_RESULT_CODE, result.getResultCode());
+            svc.putExtra(HinataAssistantService.EXTRA_RESULT_DATA, result.getData());
+            ContextCompat.startForegroundService(getContext(), svc);
+            Activity act = getActivity();
+            if (act != null) act.moveTaskToBack(true);
+            call.resolve(new JSObject().put("started", true).put("needsProjection", true));
+        } catch (Exception e) {
+            call.reject("Could not start Hinata screen capture: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingAssistLaunch(PluginCall call) {
+        boolean launched;
+        String previewBase64;
+        synchronized (ASSIST_LOCK) {
+            launched = sPendingAssistLaunch;
+            previewBase64 = sPendingAssistPreviewBase64;
+            sPendingAssistLaunch = false;
+            sPendingAssistPreviewBase64 = null;
+        }
+        JSObject res = new JSObject();
+        res.put("launchedFromAssist", launched);
+        res.put("hasScreenshot", previewBase64 != null && !previewBase64.isEmpty());
+        if (previewBase64 != null && !previewBase64.isEmpty()) {
+            res.put("imageBase64", previewBase64);
+            res.put("mimeType", "image/jpeg");
+        }
+        call.resolve(res);
+    }
+
+    @Nullable
+    public static String encodeBitmapJpeg(@Nullable Bitmap bmp, int maxDimension, int quality) {
+        if (bmp == null || bmp.isRecycled()) return null;
+        Bitmap toEncode = bmp;
+        boolean scaled = false;
+        try {
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            int longest = Math.max(w, h);
+            if (longest > maxDimension) {
+                float scale = (float) maxDimension / (float) longest;
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                toEncode = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                scaled = (toEncode != bmp);
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            toEncode.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+            return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (scaled && toEncode != null && !toEncode.isRecycled()) {
+                toEncode.recycle();
+            }
+        }
+    }
+}

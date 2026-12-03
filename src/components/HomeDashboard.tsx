@@ -11,6 +11,7 @@ import {
   ListChecks,
   Play,
   Target,
+  Video,
 } from 'lucide-react';
 import type { QuizFile, StudyProfileStats } from '../types';
 import { aggregateOverallAnalytics } from '../utils/quizLogic';
@@ -21,6 +22,7 @@ interface HomeDashboardProps {
   stats: StudyProfileStats | null;
   onStartStudying: () => void;
   onOpenFlashcards: () => void;
+  onOpenVideoStudy: () => void;
   onOpenAnalytics: () => void;
   onOpenAllQuizzes: () => void;
   onSelectQuiz: (quizId: string) => void;
@@ -44,6 +46,7 @@ export function HomeDashboard({
   stats,
   onStartStudying,
   onOpenFlashcards,
+  onOpenVideoStudy,
   onOpenAnalytics,
   onOpenAllQuizzes,
   onSelectQuiz,
@@ -99,10 +102,11 @@ export function HomeDashboard({
     };
   };
 
-  const heroScan = getScanProps(0, 920);
-  const startStudyScan = getScanProps(220, 700);
-  const flashcardScan = getScanProps(440, 480);
-  const perfScan = getScanProps(680, 240);
+  const heroScan = getScanProps(0, 960);
+  const startStudyScan = getScanProps(200, 760);
+  const flashcardScan = getScanProps(380, 580);
+  const videoStudyScan = getScanProps(520, 440);
+  const perfScan = getScanProps(720, 220);
   const recentScan = getScanProps(920, 0);
 
   // User's own quizzes for personal performance & recent activity
@@ -199,18 +203,20 @@ export function HomeDashboard({
               </div>
 
               {/* Futuristic AI Student Robot Mascot — Interactive AI Chat Trigger */}
-              <button
-                type="button"
-                onClick={onOpenAiChat}
-                aria-label="Open StudyQuiz AI Chat"
-                title="Tap to chat with StudyQuiz AI"
-                className="group flex shrink-0 cursor-pointer flex-col items-center rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-400"
-              >
-                <AiStudentRobotMascot className="h-32 w-32 sm:h-44 sm:w-44" />
-                <span className="-mt-1 text-xs font-semibold tracking-wide text-purple-200 transition-colors group-hover:text-white sm:text-sm">
-                  Chat with me
-                </span>
-              </button>
+              <div className="flex shrink-0 flex-col items-center">
+                <button
+                  type="button"
+                  onClick={onOpenAiChat}
+                  aria-label="Open StudyQuiz AI Chat"
+                  title="Tap to open AI Chat"
+                  className="group flex shrink-0 cursor-pointer flex-col items-center rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-400"
+                >
+                  <AiStudentRobotMascot className="h-32 w-32 sm:h-44 sm:w-44" />
+                  <span className="-mt-1 inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-300/45 bg-gradient-to-r from-fuchsia-600 via-purple-600 to-indigo-600 px-3.5 py-1.5 text-xs font-extrabold tracking-wider text-white shadow-[0_6px_18px_rgba(168,85,247,0.45)] transition-all group-hover:brightness-110 sm:px-4 sm:py-1.5 sm:text-sm">
+                    AI CHAT
+                  </span>
+                </button>
+              </div>
             </div>
           </section>
 
@@ -273,6 +279,32 @@ export function HomeDashboard({
             </div>
             <ChevronRight
               className="h-5 w-5 shrink-0 text-rose-100/90 transition-transform group-hover:translate-x-0.5"
+              aria-hidden="true"
+            />
+          </button>
+
+          {/* DEDICATED STUDY FROM VIDEO LINK BUTTON (YouTube -> Quiz, Explain, Important Qs, Summary) */}
+          <button
+            type="button"
+            onClick={onOpenVideoStudy}
+            style={videoStudyScan.scanStyle}
+            className={`${videoStudyScan.scanClass} group flex w-full items-center justify-between gap-3 rounded-2xl border border-cyan-400/40 bg-gradient-to-r from-[#1d1b5c]/95 via-[#2e186a]/95 to-[#5b1449]/95 px-4 py-3 text-left text-white shadow-[0_0_24px_-4px_rgba(34,211,238,0.35),0_0_22px_-6px_rgba(244,63,94,0.42),inset_0_1px_0_rgba(255,255,255,0.2)] transition-all duration-150 hover:scale-[1.006] hover:border-cyan-300/65 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400`}
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-red-300/45 bg-gradient-to-br from-red-500/80 via-rose-600/75 to-purple-600/80 text-white shadow-[0_0_16px_rgba(239,68,68,0.5)]">
+                <Video className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-display text-base font-bold leading-tight text-white">
+                  Study from Video Link
+                </p>
+                <p className="mt-0.5 text-xs font-medium text-cyan-100/90">
+                  YouTube Link → Quiz, Explain &amp; Summary
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className="h-5 w-5 shrink-0 text-cyan-100/90 transition-transform group-hover:translate-x-0.5"
               aria-hidden="true"
             />
           </button>

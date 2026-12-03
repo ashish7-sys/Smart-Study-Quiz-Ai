@@ -21,8 +21,17 @@ export function isConfiguredViaEnv(): boolean {
   return getEnvPassword().length > 0;
 }
 
+export function isProductionFirstRunBlocked(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' &&
+    !isConfiguredViaEnv() &&
+    process.env.ALLOW_ADMIN_FIRST_RUN_SETUP !== 'true'
+  );
+}
+
 export function isSetupRequired(): boolean {
   if (isConfiguredViaEnv()) return false;
+  if (isProductionFirstRunBlocked()) return false;
   const db = loadDb();
   return db.adminCredential === null;
 }
@@ -45,11 +54,18 @@ function safeEqualString(a: string, b: string): boolean {
 
 /**
  * One-time atomic admin password setup when ADMIN_PASSWORD env var is not configured.
- * Locks itself once claimed.
+ * Blocked in production by default (set ADMIN_PASSWORD env var instead) and locks once claimed.
  */
 export function claimFirstRunAdminPassword(password: string): { ok: boolean; error?: string } {
   if (isConfiguredViaEnv()) {
     return { ok: false, error: 'Admin password is already managed by environment configuration.' };
+  }
+  if (isProductionFirstRunBlocked()) {
+    return {
+      ok: false,
+      error:
+        'First-run admin setup is disabled in production. Configure ADMIN_PASSWORD in your server environment variables.',
+    };
   }
   const db = loadDb();
   if (db.adminCredential !== null) {

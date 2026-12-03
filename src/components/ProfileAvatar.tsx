@@ -1,5 +1,4 @@
 import React, { useEffect, useRef } from "react";
-import "./ProfileAvatar.css";
 
 interface ProfileAvatarProps {
   name: string;
@@ -939,6 +938,23 @@ function renderStaticAvatar(identity: Identity): HTMLCanvasElement {
   return canvas;
 }
 
+function renderScaledAvatarLayer(identity: Identity, targetPx: number): HTMLCanvasElement {
+  const full = renderStaticAvatar(identity);
+  const scaled = document.createElement("canvas");
+  scaled.width = targetPx;
+  scaled.height = targetPx;
+  const sctx = scaled.getContext("2d");
+  if (sctx) {
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = "high";
+    sctx.drawImage(full, 0, 0, targetPx, targetPx);
+  }
+  // Release 4 MB temporary 1024x1024 RGBA buffer immediately
+  full.width = 0;
+  full.height = 0;
+  return scaled;
+}
+
 export default function ProfileAvatar({
   name,
   size = 120,
@@ -949,17 +965,30 @@ export default function ProfileAvatar({
 
   useEffect(() => {
     const canvas = canvasRef.current;
+    const wrapper = wrapperRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    const renderPx = Math.min(384, Math.max(96, Math.round(size * dpr)));
+    const scale = renderPx / 1024;
+    if (canvas.width !== renderPx || canvas.height !== renderPx) {
+      canvas.width = renderPx;
+      canvas.height = renderPx;
+    }
+
     const identity = getIdentity(name);
-    let baseLayer = renderStaticAvatar(identity);
+    let baseLayer = renderScaledAvatarLayer(identity, renderPx);
     let cancelled = false;
     let rafId = 0;
+    let isVisible = true;
+    let lastDrawAt = 0;
+    const minFrameMs = size <= 64 ? 55 : 33; // ~18fps for small navbar avatars, ~30fps for large profile cards
 
     const rand = createRng(identity.seed + 77);
-    const sparkles: Sparkle[] = Array.from({ length: 24 }, () => ({
+    const sparkleCount = size <= 64 ? 12 : 24;
+    const sparkles: Sparkle[] = Array.from({ length: sparkleCount }, () => ({
       x: 175 + rand() * 674,
       y: 205 + rand() * 620,
       r: 1.4 + rand() * 2.6,
@@ -969,10 +998,12 @@ export default function ProfileAvatar({
     }));
 
     const drawFrame = (timeSec: number) => {
-      ctx.clearRect(0, 0, 1024, 1024);
-      ctx.drawImage(baseLayer, 0, 0);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, renderPx, renderPx);
+      ctx.drawImage(baseLayer, 0, 0, renderPx, renderPx);
 
       ctx.save();
+      ctx.scale(scale, scale);
       ctx.globalCompositeOperation = "lighter";
       for (const sp of sparkles) {
         const pulse = 0.22 + 0.78 * (0.5 + 0.5 * Math.sin(timeSec * sp.speed + sp.phase));
@@ -998,7 +1029,10 @@ export default function ProfileAvatar({
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => {
         if (cancelled) return;
-        baseLayer = renderStaticAvatar(identity);
+        const prev = baseLayer;
+        baseLayer = renderScaledAvatarLayer(identity, renderPx);
+        prev.width = 0;
+        prev.height = 0;
         drawFrame(0);
       });
     }
@@ -1007,21 +1041,66 @@ export default function ProfileAvatar({
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-    if (!reducedMotion) {
-      const start = performance.now();
-      const tick = (now: number) => {
-        if (cancelled) return;
+    const start = performance.now();
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    const tick = (now: number) => {
+      if (cancelled || !isVisible || document.hidden) {
+        rafId = 0;
+        return;
+      }
+      if (now - lastDrawAt >= minFrameMs) {
+        lastDrawAt = now;
         drawFrame((now - start) / 1000);
-        rafId = requestAnimationFrame(tick);
-      };
+      }
       rafId = requestAnimationFrame(tick);
+    };
+    const startLoop = () => {
+      if (reducedMotion || cancelled || !isVisible || document.hidden || rafId) return;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+
+    let observer: IntersectionObserver | null = null;
+    if (!reducedMotion && wrapper && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          isVisible = Boolean(entry?.isIntersecting);
+          if (isVisible) {
+            startLoop();
+          } else {
+            stopLoop();
+          }
+        },
+        { threshold: 0.05 }
+      );
+      observer.observe(wrapper);
     }
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    startLoop();
 
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
+      stopLoop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      observer?.disconnect();
+      baseLayer.width = 0;
+      baseLayer.height = 0;
     };
-  }, [name]);
+  }, [name, size]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const el = wrapperRef.current;
@@ -1043,7 +1122,7 @@ export default function ProfileAvatar({
   return (
     <div
       ref={wrapperRef}
-      className={`royal-avatar ${className}`}
+      className={`relative inline-flex items-center justify-center shrink-0 isolate bg-transparent transition-transform duration-150 ease-out motion-reduce:transition-none ${className}`}
       style={{ width: size, height: size }}
       onPointerMove={handlePointerMove}
       onPointerLeave={handlePointerLeave}
@@ -1051,9 +1130,9 @@ export default function ProfileAvatar({
     >
       <canvas
         ref={canvasRef}
-        className="royal-avatar-canvas"
-        width={1024}
-        height={1024}
+        className="block w-full h-full relative z-[2]"
+        width={192}
+        height={192}
       />
     </div>
   );

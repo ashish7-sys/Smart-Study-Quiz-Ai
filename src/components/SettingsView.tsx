@@ -55,6 +55,7 @@ interface SettingsViewProps {
   onDownloadBackup: () => Promise<void>;
   onRestoreBackupFile: (file: File) => Promise<void>;
   onOpenAdminVault: () => void;
+  adminToken?: string | null;
   onTestFloatingOrb: () => void;
   appVersionName: string;
   checkingForUpdate: boolean;
@@ -77,6 +78,7 @@ export function SettingsView({
   onDownloadBackup,
   onRestoreBackupFile,
   onOpenAdminVault,
+  adminToken,
   onTestFloatingOrb,
   appVersionName,
   checkingForUpdate,
@@ -152,10 +154,14 @@ export function SettingsView({
     setRouterSaving(true);
     setErrorMessage(null);
     try {
-      const res = await api.updateAiModels({ aiRouter: nextConfig });
-      setPools(res.pools);
+      const res = await api.updateAiModels({ aiRouter: nextConfig }, adminToken);
+      if (res.pools.length > 0) setPools(res.pools);
       await onUpdateSettings({ aiRouter: res.settings.aiRouter });
-      flashStatus(successMsg);
+      flashStatus(
+        res.savedLocallyOnly
+          ? `${successMsg} (Saved locally; unlock Backend Vault to apply server-wide.)`
+          : successMsg
+      );
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Could not update AI model configuration.'
@@ -241,7 +247,7 @@ export function SettingsView({
     setRouterSaving(true);
     setErrorMessage(null);
     try {
-      const res = await api.updateAiModels({ clearCooldowns: true });
+      const res = await api.updateAiModels({ clearCooldowns: true }, adminToken);
       setPools(res.pools);
       flashStatus('All model cooldown timers cleared.');
     } catch (err) {

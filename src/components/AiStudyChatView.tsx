@@ -11,20 +11,29 @@ import {
   Globe,
   ImagePlus,
   Loader2,
+  Menu,
+  MessageSquare,
   Plus,
+  Search,
   Sparkles,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react';
-import type { AiChatMessage, QuizFile, StudyProfileStats } from '../types';
+import type { AiChatMessage, AiChatSession, QuizFile, StudyProfileStats } from '../types';
 import { api } from '../services/api';
 import { compressImageFile, type CapturedImagePayload } from '../utils/mediaCapture';
-import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
+import { RichAiText, stripRichAiMarkup } from './RichAiText';
 
 interface AiStudyChatViewProps {
   userName: string | null;
   messages: AiChatMessage[];
   onSetMessages: React.Dispatch<React.SetStateAction<AiChatMessage[]>>;
+  chatSessions: AiChatSession[];
+  activeSessionId: string | null;
+  onSelectSession: (sessionId: string) => void;
+  onDeleteSession: (sessionId: string) => void;
+  onNewChatSession: () => void;
   onQuizCreated: (quiz: QuizFile, stats?: StudyProfileStats) => void;
   onOpenQuiz: (quizId: string) => void;
   onBackHome: () => void;
@@ -54,67 +63,33 @@ const STARTER_PROMPTS = [
   },
 ];
 
-function renderFormattedText(text: string): React.ReactNode {
-  const formatted = formatMathAndChemistry(text);
-  const lines = formatted.split('\n');
-  return lines.map((line, lineIdx) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return <div key={lineIdx} className="h-2" />;
-    }
-
-    const isHeading = /^#{1,3}\s+/.test(trimmed);
-    const cleaned = isHeading ? trimmed.replace(/^#{1,3}\s+/, '') : line;
-    const segments = cleaned.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-
-    const content = segments.map((seg, segIdx) => {
-      if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
-        return (
-          <strong key={segIdx} className="font-semibold text-slate-950 dark:text-white">
-            {seg.slice(2, -2)}
-          </strong>
-        );
-      }
-      if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
-        return (
-          <code
-            key={segIdx}
-            className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[12px] text-purple-700 dark:bg-purple-950/80 dark:text-cyan-300"
-          >
-            {seg.slice(1, -1)}
-          </code>
-        );
-      }
-      return <React.Fragment key={segIdx}>{seg}</React.Fragment>;
-    });
-
-    if (isHeading) {
-      return (
-        <p
-          key={lineIdx}
-          className="mt-2.5 mb-1 font-display text-sm font-bold text-slate-950 dark:text-cyan-200"
-        >
-          {content}
-        </p>
-      );
-    }
-
-    return (
-      <p key={lineIdx} className="leading-relaxed">
-        {content}
-      </p>
-    );
-  });
+function formatChatSessionDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startMsg = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startToday - startMsg) / 86_400_000);
+  if (diffDays === 0) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
 export function AiStudyChatView({
   userName,
   messages,
   onSetMessages,
+  chatSessions,
+  activeSessionId,
+  onSelectSession,
+  onDeleteSession,
+  onNewChatSession,
   onQuizCreated,
   onOpenQuiz,
   onBackHome,
-  onOpenServerSettings,
 }: AiStudyChatViewProps) {
   const [inputText, setInputText] = useState('');
   const [stagedImages, setStagedImages] = useState<CapturedImagePayload[]>([]);
@@ -125,12 +100,26 @@ export function AiStudyChatView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+
+  const stopAudioPlayback = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+  };
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -138,10 +127,7 @@ export function AiStudyChatView({
 
   useEffect(() => {
     return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
+      stopAudioPlayback();
     };
   }, []);
 
@@ -161,12 +147,13 @@ export function AiStudyChatView({
   };
 
   const handleCopy = async (id: string, text: string) => {
+    const cleanText = stripRichAiMarkup(text);
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(cleanText);
       } else {
         const ta = document.createElement('textarea');
-        ta.value = text;
+        ta.value = cleanText;
         ta.style.position = 'fixed';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
@@ -183,15 +170,14 @@ export function AiStudyChatView({
 
   const handleSpeak = async (id: string, text: string) => {
     if (speakingId === id) {
-      audioRef.current?.pause();
-      audioRef.current = null;
+      stopAudioPlayback();
       setSpeakingId(null);
       return;
     }
     try {
-      audioRef.current?.pause();
+      stopAudioPlayback();
       setSpeakingId(id);
-      const res = await api.speakHindiAudio(text.slice(0, 1200));
+      const res = await api.speakHindiAudio(stripRichAiMarkup(text).slice(0, 1200));
       const binary = atob(res.audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) {
@@ -199,18 +185,20 @@ export function AiStudyChatView({
       }
       const blob = new Blob([bytes], { type: res.mimeType || 'audio/wav' });
       const url = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
       const audio = new Audio(url);
       audioRef.current = audio;
       audio.onended = () => {
-        URL.revokeObjectURL(url);
+        stopAudioPlayback();
         setSpeakingId(null);
       };
       audio.onerror = () => {
-        URL.revokeObjectURL(url);
+        stopAudioPlayback();
         setSpeakingId(null);
       };
       await audio.play();
     } catch {
+      stopAudioPlayback();
       setSpeakingId(null);
     }
   };
@@ -274,6 +262,7 @@ export function AiStudyChatView({
         id: `chat-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         role: 'assistant',
         text: res.reply,
+        chatTitle: res.chatTitle,
         createdQuiz: res.createdQuiz,
         modelUsed: res.modelUsed,
         modelLabel: res.modelLabel,
@@ -314,17 +303,36 @@ export function AiStudyChatView({
   const handleNewChat = () => {
     audioRef.current?.pause();
     setSpeakingId(null);
-    onSetMessages([]);
+    onNewChatSession();
     setStagedImages([]);
     setInputText('');
     setQuizMode(false);
     setLocalError(null);
+    setHistoryOpen(false);
   };
+
+  const handleLoadOldChat = (sessionId: string) => {
+    audioRef.current?.pause();
+    setSpeakingId(null);
+    onSelectSession(sessionId);
+    setLocalError(null);
+    setHistoryOpen(false);
+  };
+
+  const filteredSessions = historySearch.trim()
+    ? chatSessions.filter((s) => {
+        const q = historySearch.trim().toLowerCase();
+        return (
+          s.title.toLowerCase().includes(q) ||
+          s.messages.some((m) => m.text.toLowerCase().includes(q))
+        );
+      })
+    : chatSessions;
 
   const displayName = userName?.trim() || 'Student';
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-4xl flex-col">
+    <div className="relative mx-auto flex h-full w-full max-w-4xl flex-col">
       {/* Sticky Gemini-Style Top Bar */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/80 px-3 py-2.5 backdrop-blur-xl sm:px-5 dark:border-purple-500/20 dark:bg-[#0b0822]/85">
         <div className="flex min-w-0 items-center gap-2">
@@ -351,15 +359,153 @@ export function AiStudyChatView({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleNewChat}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-purple-400 dark:border-purple-500/30 dark:bg-[#141038] dark:text-indigo-100 dark:hover:border-cyan-400/60"
-        >
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>New Chat</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-purple-400 dark:border-purple-500/30 dark:bg-[#141038] dark:text-indigo-100 dark:hover:border-cyan-400/60"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>New Chat</span>
+          </button>
+
+          {/* Three-Line (≡) Old Chats History Button (Gemini / ChatGPT style) */}
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((prev) => !prev)}
+            aria-label="Old chats history"
+            title="Old Chats"
+            className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition ${
+              historyOpen
+                ? 'border-cyan-400/70 bg-purple-600 text-white shadow-[0_0_14px_rgba(168,85,247,0.55)]'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-purple-400 dark:border-purple-500/30 dark:bg-[#141038] dark:text-indigo-100 dark:hover:border-cyan-400/60'
+            }`}
+          >
+            <Menu className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
+
+      {/* OLD CHATS HISTORY DRAWER (Gemini / ChatGPT Style) */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-xs">
+          <button
+            type="button"
+            aria-label="Close chat history"
+            onClick={() => setHistoryOpen(false)}
+            className="flex-1 cursor-default"
+          />
+          <aside className="flex h-full w-full max-w-xs flex-col border-l border-purple-500/30 bg-white shadow-2xl sm:max-w-sm dark:bg-[#0e0a2b]">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3.5 dark:border-purple-500/20">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="h-4 w-4 text-purple-600 dark:text-cyan-300" />
+                <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Old Chats ({chatSessions.length})
+                </h2>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-fuchsia-600 to-purple-600 px-2.5 py-1 text-[11px] font-bold text-white hover:brightness-110"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryOpen(false)}
+                  aria-label="Close history"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-indigo-200 dark:hover:bg-purple-900/40"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {chatSessions.length > 3 && (
+              <div className="border-b border-slate-200/70 px-3.5 py-2.5 dark:border-purple-500/15">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 dark:text-indigo-300/60" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Search old chats..."
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#1a1345] dark:text-white dark:placeholder:text-indigo-300/55 dark:focus:border-cyan-400 dark:focus:bg-[#221957] dark:focus:text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto px-3 py-3">
+              {filteredSessions.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-12 text-center">
+                  <MessageSquare className="h-8 w-8 text-slate-300 dark:text-purple-400/40" />
+                  <p className="mt-2 text-xs font-semibold text-slate-600 dark:text-indigo-200/80">
+                    {chatSessions.length === 0
+                      ? 'No old chats yet'
+                      : 'No matching chats found'}
+                  </p>
+                  <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 dark:text-indigo-300/60">
+                    Every conversation you have with StudyQuiz AI is automatically saved here.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {filteredSessions.map((session) => {
+                    const isActive = session.id === activeSessionId;
+                    return (
+                      <div
+                        key={session.id}
+                        className={`group flex items-center gap-1.5 rounded-2xl border p-2.5 transition ${
+                          isActive
+                            ? 'border-cyan-400/50 bg-purple-600/15 dark:bg-purple-600/25'
+                            : 'border-transparent bg-slate-50/90 hover:border-purple-400/35 hover:bg-slate-100 dark:bg-[#15103d]/85 dark:hover:bg-[#1e1754]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleLoadOldChat(session.id)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                              {session.title}
+                            </p>
+                            {isActive && (
+                              <span className="shrink-0 rounded-md bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-cyan-700 dark:text-cyan-300">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-500 dark:text-indigo-200/65">
+                            <span>{session.messages.length} msgs</span>
+                            <span>·</span>
+                            <span>{formatChatSessionDate(session.updatedAt)}</span>
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(session.id);
+                          }}
+                          aria-label={`Delete chat ${session.title}`}
+                          title="Delete chat"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 opacity-80 hover:bg-rose-500/15 hover:text-rose-500 hover:opacity-100 dark:text-indigo-300/60 dark:hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {/* Scrollable Message Thread */}
       <div className="flex-1 overflow-y-auto px-3.5 py-4 sm:px-6">
@@ -447,7 +593,7 @@ export function AiStudyChatView({
                       {isUser ? (
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.text}</p>
                       ) : (
-                        renderFormattedText(msg.text)
+                        <RichAiText content={msg.text} />
                       )}
                     </div>
 

@@ -429,11 +429,22 @@ export function aggregateOverallAnalytics(quizzes: QuizFile[]): OverallAnalytics
  * SM-2 inspired spaced repetition scheduler for active recall flashcards.
  */
 export function computeSpacedRepetition(
-  current: SpacedRepetitionState,
+  current: SpacedRepetitionState | undefined | null,
   rating: ReviewRating,
   nowDate: Date = new Date()
 ): SpacedRepetitionState {
-  let { intervalDays, easeFactor, repetitions } = current;
+  let intervalDays =
+    typeof current?.intervalDays === 'number' && Number.isFinite(current.intervalDays)
+      ? current.intervalDays
+      : 1;
+  let easeFactor =
+    typeof current?.easeFactor === 'number' && Number.isFinite(current.easeFactor)
+      ? current.easeFactor
+      : 2.5;
+  let repetitions =
+    typeof current?.repetitions === 'number' && Number.isFinite(current.repetitions)
+      ? current.repetitions
+      : 0;
 
   if (rating === 'again') {
     repetitions = 0;

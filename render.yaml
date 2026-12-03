@@ -11,3 +11,9 @@ services:
         value: production
       - key: GEMINI_API_KEY
         sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      # For full persistence of background jobs & challenges across container sleep/restarts,
+      # attach a Render Persistent Disk (e.g. mountPath: /var/data) on a Starter+ plan and set:
+      # - key: STUDYQUIZ_DATA_DIR
+      #   value: /var/data

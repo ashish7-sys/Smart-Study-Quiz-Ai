@@ -7,6 +7,7 @@ export type WorkspaceTab =
   | 'home'
   | 'quizzes'
   | 'capture'
+  | 'video'
   | 'quiz'
   | 'chat'
   | 'flashcards'
@@ -240,17 +241,82 @@ export interface AdminStatusResponse {
     attemptsCount: number;
     dbSizeBytes: number;
     lastUpdatedAt: string;
-  };
+  } | null;
 }
 
 export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  chatTitle?: string;
   imagePreviews?: string[];
   createdQuiz?: QuizFile | null;
   modelUsed?: string;
   modelLabel?: string;
   isError?: boolean;
   timestamp: string;
+}
+
+export interface AiChatSession {
+  id: string;
+  title: string;
+  aiTitle?: string;
+  messages: AiChatMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type VideoStudyAction =
+  | 'make_quiz'
+  | 'explain'
+  | 'important_questions'
+  | 'important_quiz'
+  | 'summarize';
+
+export interface VideoImportantQuestionItem {
+  id: string;
+  question: string;
+  answer: string;
+  reason: string;
+  conceptTag: string;
+  timestamp?: string;
+}
+
+export type VideoQuestionCountMode =
+  | '10'
+  | '20'
+  | '50'
+  | '70'
+  | '100'
+  | 'max'
+  | 'all_from_video'
+  | 'other';
+
+export interface VideoQuizPart {
+  partNumber: number;
+  totalParts: number;
+  title: string;
+  questions: QuizQuestion[];
+}
+
+export interface VideoStudyAnalysisResult {
+  action: VideoStudyAction;
+  videoUrl: string;
+  videoId?: string | null;
+  sourceKind: 'youtube_native' | 'web_url_context';
+  videoTitle: string;
+  durationSeconds?: number | null;
+  segmentsProcessed?: number;
+  totalSegments?: number;
+  detectedSubject: string;
+  detectedLanguage: string;
+  suggestedTitle: string;
+  summary: string;
+  topicsCovered: string[];
+  markdownContent?: string;
+  importantQuestions?: VideoImportantQuestionItem[];
+  questions?: QuizQuestion[];
+  quizParts?: VideoQuizPart[];
+  modelUsed: string;
+  modelLabel: string;
 }

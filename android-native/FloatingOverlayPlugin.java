@@ -321,6 +321,25 @@ public class FloatingOverlayPlugin extends Plugin {
         }
     }
 
+    private boolean safeDispatchToRunningService(Intent svcIntent) {
+        if (!FloatingOverlayService.isRunning()) {
+            return false;
+        }
+        try {
+            getContext().startService(svcIntent);
+            return true;
+        } catch (IllegalStateException | SecurityException ignored) {
+            try {
+                ContextCompat.startForegroundService(getContext(), svcIntent);
+                return true;
+            } catch (Exception ignored2) {
+                return false;
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     @PluginMethod
     public void stopOverlaySession(PluginCall call) {
         try {
@@ -345,7 +364,11 @@ public class FloatingOverlayPlugin extends Plugin {
         }
         Intent svcIntent = new Intent(getContext(), FloatingOverlayService.class);
         svcIntent.setAction(FloatingOverlayService.ACTION_CAPTURE_NOW);
-        getContext().startService(svcIntent);
+        boolean sent = safeDispatchToRunningService(svcIntent);
+        if (!sent) {
+            call.reject("Could not reach active Floating Overlay Service.");
+            return;
+        }
         JSObject res = new JSObject();
         res.put("triggered", true);
         call.resolve(res);
@@ -358,7 +381,7 @@ public class FloatingOverlayPlugin extends Plugin {
             Intent svcIntent = new Intent(getContext(), FloatingOverlayService.class);
             svcIntent.setAction(FloatingOverlayService.ACTION_SET_AUTOSCAN);
             svcIntent.putExtra(FloatingOverlayService.EXTRA_AUTO_SCAN_ENABLED, enabled);
-            getContext().startService(svcIntent);
+            safeDispatchToRunningService(svcIntent);
         }
         JSObject res = new JSObject();
         res.put("autoScanEnabled", enabled);
@@ -370,7 +393,7 @@ public class FloatingOverlayPlugin extends Plugin {
         if (FloatingOverlayService.isRunning()) {
             Intent svcIntent = new Intent(getContext(), FloatingOverlayService.class);
             svcIntent.setAction(FloatingOverlayService.ACTION_NEXT_QUIZ);
-            getContext().startService(svcIntent);
+            safeDispatchToRunningService(svcIntent);
         }
         call.resolve(new JSObject().put("triggered", true));
     }
@@ -415,8 +438,8 @@ public class FloatingOverlayPlugin extends Plugin {
         if (existingJson != null) {
             svcIntent.putExtra(FloatingOverlayService.EXTRA_EXISTING_QUESTIONS_JSON, existingJson);
         }
-        getContext().startService(svcIntent);
-        call.resolve(new JSObject().put("updated", true));
+        boolean sent = safeDispatchToRunningService(svcIntent);
+        call.resolve(new JSObject().put("updated", sent));
     }
 
     @PluginMethod

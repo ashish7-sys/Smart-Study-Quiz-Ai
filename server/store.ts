@@ -36,7 +36,9 @@ export interface StudyDatabase {
 }
 
 const DB_SCHEMA_VERSION = 4;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.STUDYQUIZ_DATA_DIR?.trim()
+  ? path.resolve(process.env.STUDYQUIZ_DATA_DIR.trim())
+  : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'studyvault.db.json');
 
 const LEGACY_SEEDED_QUIZ_IDS = new Set([
@@ -96,6 +98,106 @@ function ensureDataDir(): void {
   }
 }
 
+function normalizeServerQuestion(q: Partial<QuizQuestion>, idx: number): QuizQuestion {
+  const nowIso = new Date().toISOString();
+  const rawOptions = Array.isArray(q?.options) ? q.options : [];
+  const options: [string, string, string, string] = [
+    String(rawOptions[0] ?? ''),
+    String(rawOptions[1] ?? ''),
+    String(rawOptions[2] ?? ''),
+    String(rawOptions[3] ?? ''),
+  ];
+  const sr = q?.spacedRepetition;
+  const nextReviewAt =
+    typeof sr?.nextReviewAt === 'string' && !Number.isNaN(new Date(sr.nextReviewAt).getTime())
+      ? sr.nextReviewAt
+      : nowIso;
+  return {
+    id: typeof q?.id === 'string' && q.id.trim() ? q.id : `q-${Date.now().toString(36)}-${idx}`,
+    question: String(q?.question ?? ''),
+    options,
+    correctIndex:
+      typeof q?.correctIndex === 'number' && Number.isFinite(q.correctIndex)
+        ? Math.min(3, Math.max(0, Math.round(q.correctIndex)))
+        : 0,
+    explanation: String(q?.explanation ?? ''),
+    hint: String(q?.hint ?? ''),
+    importance: q?.importance === 'high' ? 'high' : 'medium',
+    conceptTag: String(q?.conceptTag ?? 'General'),
+    sourceLabel: String(q?.sourceLabel ?? 'AI Quiz'),
+    sourceType: (q?.sourceType as SourceType) || 'notes',
+    flashcardFront: String(q?.flashcardFront ?? q?.question ?? ''),
+    flashcardBack: String(q?.flashcardBack ?? ''),
+    bookmarked: Boolean(q?.bookmarked),
+    attempts: typeof q?.attempts === 'number' && Number.isFinite(q.attempts) ? q.attempts : 0,
+    wrongCount:
+      typeof q?.wrongCount === 'number' && Number.isFinite(q.wrongCount) ? q.wrongCount : 0,
+    skippedCount:
+      typeof q?.skippedCount === 'number' && Number.isFinite(q.skippedCount) ? q.skippedCount : 0,
+    lastAnsweredCorrect:
+      typeof q?.lastAnsweredCorrect === 'boolean' ? q.lastAnsweredCorrect : null,
+    spacedRepetition: {
+      intervalDays:
+        typeof sr?.intervalDays === 'number' && Number.isFinite(sr.intervalDays)
+          ? Math.max(1, sr.intervalDays)
+          : 1,
+      easeFactor:
+        typeof sr?.easeFactor === 'number' && Number.isFinite(sr.easeFactor)
+          ? Math.max(1.3, sr.easeFactor)
+          : 2.5,
+      repetitions:
+        typeof sr?.repetitions === 'number' && Number.isFinite(sr.repetitions)
+          ? Math.max(0, sr.repetitions)
+          : 0,
+      nextReviewAt,
+    },
+    ...(typeof q?.isImportantFlashcard === 'boolean'
+      ? { isImportantFlashcard: q.isImportantFlashcard }
+      : {}),
+    ...(typeof q?.importanceReason === 'string' && q.importanceReason.trim()
+      ? { importanceReason: q.importanceReason }
+      : {}),
+    createdAt: typeof q?.createdAt === 'string' && q.createdAt ? q.createdAt : nowIso,
+  };
+}
+
+export function normalizeServerQuizFile(raw: Partial<QuizFile>): QuizFile {
+  const nowIso = new Date().toISOString();
+  const questions = Array.isArray(raw?.questions)
+    ? (raw.questions as unknown[])
+        .filter((item): item is Partial<QuizQuestion> => Boolean(item) && typeof item === 'object')
+        .map((item, idx) => normalizeServerQuestion(item, idx))
+    : [];
+  return {
+    id: typeof raw?.id === 'string' && raw.id.trim() ? raw.id : `quiz-${crypto.randomUUID().slice(0, 8)}`,
+    title: typeof raw?.title === 'string' && raw.title.trim() ? raw.title : 'Untitled Study Session',
+    subject: typeof raw?.subject === 'string' && raw.subject.trim() ? raw.subject : 'General',
+    language: typeof raw?.language === 'string' && raw.language.trim() ? raw.language : 'auto',
+    pinned: Boolean(raw?.pinned),
+    captureCount:
+      typeof raw?.captureCount === 'number' && Number.isFinite(raw.captureCount)
+        ? raw.captureCount
+        : 0,
+    questions,
+    attemptHistory: Array.isArray(raw?.attemptHistory) ? raw.attemptHistory : [],
+    bestScorePercent:
+      typeof raw?.bestScorePercent === 'number' && Number.isFinite(raw.bestScorePercent)
+        ? raw.bestScorePercent
+        : null,
+    authorName: typeof raw?.authorName === 'string' ? raw.authorName : undefined,
+    isCommunity: Boolean(raw?.isCommunity),
+    isShared: typeof raw?.isShared === 'boolean' ? raw.isShared : false,
+    sharedAt: typeof raw?.sharedAt === 'string' ? raw.sharedAt : null,
+    contentFingerprint:
+      typeof raw?.contentFingerprint === 'string' ? raw.contentFingerprint : undefined,
+    isWeakPractice: Boolean(raw?.isWeakPractice),
+    isTransientSolve: Boolean(raw?.isTransientSolve),
+    sourceSummary: typeof raw?.sourceSummary === 'string' ? raw.sourceSummary : 'AI Study Quiz',
+    createdAt: typeof raw?.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso,
+    updatedAt: typeof raw?.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : nowIso,
+  };
+}
+
 export function loadDb(): StudyDatabase {
   if (cachedDb) return cachedDb;
   ensureDataDir();
@@ -127,6 +229,8 @@ export function loadDb(): StudyDatabase {
           }
           dirty = true;
         }
+        // Always normalize loaded quizzes so missing spacedRepetition fields can never throw
+        parsed.quizzes = parsed.quizzes.map((qz) => normalizeServerQuizFile(qz));
         if (typeof parsed.userName === 'undefined') {
           parsed.userName = null;
           dirty = true;
@@ -871,7 +975,9 @@ export function getStudyProfileStats(): StudyProfileStats {
           weakQuestionsCount += 1;
         }
       }
-      if (new Date(q.spacedRepetition.nextReviewAt).getTime() <= nowMs) {
+      const nextReviewIso = q?.spacedRepetition?.nextReviewAt;
+      const nextReviewMs = nextReviewIso ? new Date(nextReviewIso).getTime() : NaN;
+      if (!Number.isFinite(nextReviewMs) || nextReviewMs <= nowMs) {
         dueForReviewCount += 1;
       }
     }
@@ -973,7 +1079,7 @@ export function restoreFromBackupSnapshot(payload: unknown): {
       typeof (item as QuizFile).title === 'string' &&
       Array.isArray((item as QuizFile).questions)
     ) {
-      sanitized.push(item as QuizFile);
+      sanitized.push(normalizeServerQuizFile(item as Partial<QuizFile>));
     }
   }
 

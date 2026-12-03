@@ -2,7 +2,9 @@ import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
+import { attachLiveAssistantWebSocket } from './server/liveAssistant.ts';
 import {
   claimFirstRunAdminPassword,
   createAdminSession,
@@ -14,6 +16,7 @@ import {
   verifyAdminPassword,
 } from './server/auth.ts';
 import {
+  analyzeVideoLinkWithGemini,
   chatWithStudyAiRouter,
   clearAllModelCooldowns,
   curateImportantFlashcardsWithGemini,
@@ -25,7 +28,17 @@ import {
   isDisallowedModelId,
   synthesizeHindiSpeechWithRouter,
   type StudyImageInput,
+  type VideoQuestionCountModeType,
+  type VideoStudyActionType,
 } from './server/gemini.ts';
+import {
+  createAndRunBackgroundJob,
+  deleteBackgroundJobForClient,
+  getBackgroundJobForClient,
+  listBackgroundJobsForClient,
+  sanitizeClientKey,
+  type BackgroundJobKind,
+} from './server/jobManager.ts';
 import {
   appendExtractedQuestions,
   buildTransientWeakPracticeQuiz,
@@ -97,10 +110,81 @@ function requireAdmin(
   next();
 }
 
+function getClientIp(req: express.Request): string {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  return String(ip).slice(0, 64);
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  keyPrefix: string;
+  message: string;
+}): express.RequestHandler {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  const MAX_BUCKETS = 5000;
+
+  return (req, res, next) => {
+    const now = Date.now();
+    if (buckets.size > MAX_BUCKETS) {
+      for (const [key, entry] of buckets.entries()) {
+        if (entry.resetAt <= now) buckets.delete(key);
+      }
+      if (buckets.size > MAX_BUCKETS) {
+        const oldest = buckets.keys().next().value;
+        if (oldest) buckets.delete(oldest);
+      }
+    }
+
+    const bucketKey = `${options.keyPrefix}:${getClientIp(req)}`;
+    const existing = buckets.get(bucketKey);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(bucketKey, { count: 1, resetAt: now + options.windowMs });
+      next();
+      return;
+    }
+
+    existing.count += 1;
+    if (existing.count > options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: options.message });
+      return;
+    }
+    next();
+  };
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '24mb' }));
+
+  const aiRateLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 45,
+    keyPrefix: 'ai',
+    message: 'Too many AI requests right now. Please wait a minute and try again.',
+  });
+  const adminAuthLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 10,
+    keyPrefix: 'admin-auth',
+    message: 'Too many admin authentication attempts. Please try again in 15 minutes.',
+  });
+  const challengeLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 30,
+    keyPrefix: 'challenge',
+    message: 'Too many challenge requests. Please wait a moment and try again.',
+  });
+  const mobileAuthLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 15,
+    keyPrefix: 'mobile-auth',
+    message: 'Too many sign-in relay requests. Please wait a moment and try again.',
+  });
 
   const isAllowedOrigin = (origin: string): boolean => {
     if (!origin) return true;
@@ -116,7 +200,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-StudyQuiz-Client-Id');
       res.setHeader('Access-Control-Max-Age', '86400');
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -151,7 +235,7 @@ async function startServer() {
     }
   };
 
-  app.post('/api/mobile-auth/complete', (req, res) => {
+  app.post('/api/mobile-auth/complete', mobileAuthLimiter, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     pruneExpiredMobileAuthTokens();
     const state = typeof req.body?.state === 'string' ? req.body.state.trim() : '';
@@ -171,6 +255,10 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid token payload size.' });
       return;
     }
+    if (mobileAuthPendingTokens.has(state)) {
+      res.status(409).json({ error: 'Auth state already used.' });
+      return;
+    }
 
     mobileAuthPendingTokens.set(state, {
       idToken,
@@ -180,7 +268,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/mobile-auth/poll', (req, res) => {
+  app.get('/api/mobile-auth/poll', mobileAuthLimiter, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     pruneExpiredMobileAuthTokens();
     const state = typeof req.query?.state === 'string' ? req.query.state.trim() : '';
@@ -204,7 +292,7 @@ async function startServer() {
 
   // --- Health, Release Proxy, Profile & Settings ---
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, developerEmail: getDeveloperEmail() });
+    res.json({ ok: true });
   });
 
   let cachedLatestRelease: { expiresAt: number; payload: Record<string, unknown> } | null = null;
@@ -313,11 +401,11 @@ async function startServer() {
     res.status(404).json({ error: 'No release metadata available yet.' });
   });
 
-  app.get('/api/stats', (_req, res) => {
+  app.get('/api/stats', requireAdmin, (_req, res) => {
     res.json(getStudyProfileStats());
   });
 
-  app.patch('/api/profile', (req, res) => {
+  app.patch('/api/profile', requireAdmin, (req, res) => {
     const rawName = typeof req.body?.userName === 'string' ? req.body.userName.trim() : undefined;
     const rawClass =
       typeof req.body?.studentClass === 'string' ? req.body.studentClass.trim() : undefined;
@@ -332,27 +420,27 @@ async function startServer() {
     res.json({ stats });
   });
 
-  app.delete('/api/profile', (_req, res) => {
+  app.delete('/api/profile', requireAdmin, (_req, res) => {
     const stats = resetUserName();
     res.json({ stats });
   });
 
-  app.get('/api/settings', (_req, res) => {
+  app.get('/api/settings', requireAdmin, (_req, res) => {
     res.json({ settings: getAppSettings() });
   });
 
-  app.patch('/api/settings', (req, res) => {
+  app.patch('/api/settings', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const settings = updateAppSettings(body);
     res.json({ settings });
   });
 
-  // --- Student Data Backup & Restore ---
-  app.get('/api/backup', (_req, res) => {
+  // --- Student Data Backup & Restore (Legacy server DB protected by admin auth) ---
+  app.get('/api/backup', requireAdmin, (_req, res) => {
     res.json(getDbSnapshotForExport());
   });
 
-  app.post('/api/backup/restore', (req, res) => {
+  app.post('/api/backup/restore', requireAdmin, (req, res) => {
     const result = restoreFromBackupSnapshot(req.body);
     if (!result.ok) {
       res.status(400).json({ error: result.error });
@@ -365,8 +453,8 @@ async function startServer() {
     });
   });
 
-  // --- Quiz Files CRUD ---
-  app.get('/api/quizzes', (_req, res) => {
+  // --- Quiz Files CRUD (Legacy server DB protected by admin auth; users sync via localOfflineStore + Firestore) ---
+  app.get('/api/quizzes', requireAdmin, (_req, res) => {
     res.json({
       quizzes: listQuizzes(),
       stats: getStudyProfileStats(),
@@ -374,7 +462,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/quizzes/:id', (req, res) => {
+  app.get('/api/quizzes/:id', requireAdmin, (req, res) => {
     const quiz = getQuizById(req.params.id);
     if (!quiz) {
       res.status(404).json({ error: 'Quiz file not found.' });
@@ -383,7 +471,7 @@ async function startServer() {
     res.json({ quiz });
   });
 
-  app.post('/api/quizzes', (req, res) => {
+  app.post('/api/quizzes', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
     const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 60) : 'General';
@@ -401,7 +489,7 @@ async function startServer() {
   });
 
   // Build a transient Weak Practice CBT session (NOT saved to My Quizzes or Others' Quizzes)
-  app.post('/api/quizzes/weak-practice', (req, res) => {
+  app.post('/api/quizzes/weak-practice', requireAdmin, (req, res) => {
     const questionIds = Array.isArray(req.body?.questionIds)
       ? req.body.questionIds.filter((id: unknown): id is string => typeof id === 'string')
       : [];
@@ -418,7 +506,7 @@ async function startServer() {
   });
 
   // Submit a transient Weak Practice CBT session: clears mastered questions from Weak Bank directly
-  app.post('/api/weak-bank/practice-submit', (req, res) => {
+  app.post('/api/weak-bank/practice-submit', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const questionIds = Array.isArray(body.questionIds)
       ? body.questionIds.filter((id: unknown): id is string => typeof id === 'string')
@@ -445,7 +533,7 @@ async function startServer() {
   });
 
   // Clone an Others' Quiz into My Quizzes
-  app.post('/api/quizzes/:id/clone', (req, res) => {
+  app.post('/api/quizzes/:id/clone', requireAdmin, (req, res) => {
     const quiz = cloneQuizToMyLibrary(req.params.id);
     if (!quiz) {
       res.status(404).json({ error: 'Source quiz file not found.' });
@@ -454,7 +542,7 @@ async function startServer() {
     res.status(201).json({ quiz, stats: getStudyProfileStats() });
   });
 
-  app.patch('/api/quizzes/:id', (req, res) => {
+  app.patch('/api/quizzes/:id', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const updated = updateQuizMeta(req.params.id, {
       title: typeof body.title === 'string' ? body.title : undefined,
@@ -469,7 +557,7 @@ async function startServer() {
     res.json({ quiz: updated, stats: getStudyProfileStats() });
   });
 
-  app.delete('/api/quizzes/:id', (req, res) => {
+  app.delete('/api/quizzes/:id', requireAdmin, (req, res) => {
     const deleted = deleteQuizFile(req.params.id);
     if (!deleted) {
       res.status(404).json({ error: 'Quiz file not found.' });
@@ -479,7 +567,7 @@ async function startServer() {
   });
 
   // --- Background AI Extraction Route (Always generates Hindi Devanagari quiz content) ---
-  app.post('/api/quizzes/:id/extract', async (req, res) => {
+  app.post('/api/quizzes/:id/extract', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       let quiz = getQuizById(req.params.id);
@@ -614,7 +702,7 @@ async function startServer() {
   });
 
   // --- Record Completed CBT Quiz Attempt ---
-  app.post('/api/quizzes/:id/attempt', (req, res) => {
+  app.post('/api/quizzes/:id/attempt', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const mode = body.mode === 'practice' ? 'practice' : 'exam';
     const durationSeconds =
@@ -648,7 +736,7 @@ async function startServer() {
   });
 
   // --- Update Single Question ---
-  app.patch('/api/questions/:questionId', (req, res) => {
+  app.patch('/api/questions/:questionId', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     const validRatings = new Set<ReviewRating>(['again', 'good', 'easy']);
     const updated = updateQuestionState(req.params.questionId, {
@@ -667,7 +755,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/questions/:questionId', (req, res) => {
+  app.delete('/api/questions/:questionId', requireAdmin, (req, res) => {
     const removed = deleteQuestionById(req.params.questionId);
     if (!removed) {
       res.status(404).json({ error: 'Question not found.' });
@@ -677,7 +765,7 @@ async function startServer() {
   });
 
   // --- Full StudyQuiz AI Chatbot Route (Doubts, Photos & Instant Quiz Creation) ---
-  app.post('/api/chat', async (req, res) => {
+  app.post('/api/chat', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const rawMessages = Array.isArray(body.messages) ? body.messages : [];
@@ -750,6 +838,43 @@ async function startServer() {
       ) {
         const nowIso = new Date().toISOString();
         const quizId = `quiz-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const sourceLabel = sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat';
+        const fullQuestions = chatResult.extracted.questions.map((cand, idx) => {
+          const opts = Array.isArray(cand.options) ? cand.options : [];
+          const normalizedOpts: [string, string, string, string] = [
+            String(opts[0] ?? 'Option A'),
+            String(opts[1] ?? 'Option B'),
+            String(opts[2] ?? 'Option C'),
+            String(opts[3] ?? 'Option D'),
+          ];
+          const safeCorrect = Math.min(3, Math.max(0, Number(cand.correctIndex) || 0));
+          return {
+            id: `q-chat-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            question: String(cand.question || '').trim(),
+            options: normalizedOpts,
+            correctIndex: safeCorrect,
+            explanation: String(cand.explanation || '').trim(),
+            hint: String(cand.hint || '').trim(),
+            importance: cand.importance === 'high' ? ('high' as const) : ('medium' as const),
+            conceptTag: String(cand.conceptTag || chatResult.extracted?.detectedSubject || 'General'),
+            sourceLabel,
+            sourceType: sanitizedImages.length > 0 ? ('photos' as const) : ('notes' as const),
+            flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
+            flashcardBack: String(cand.flashcardBack || normalizedOpts[safeCorrect] || '').trim(),
+            bookmarked: false,
+            attempts: 0,
+            wrongCount: 0,
+            skippedCount: 0,
+            lastAnsweredCorrect: null,
+            spacedRepetition: {
+              intervalDays: 1,
+              easeFactor: 2.5,
+              repetitions: 0,
+              nextReviewAt: nowIso,
+            },
+            createdAt: nowIso,
+          };
+        });
         const createdQuiz = {
           id: quizId,
           title: chatResult.extracted.suggestedTitle || 'AI Chat Study Quiz',
@@ -758,18 +883,22 @@ async function startServer() {
           createdAt: nowIso,
           updatedAt: nowIso,
           pinned: false,
+          captureCount: 1,
+          bestScorePercent: null,
           isShared: settings.autoShareQuizzes,
+          sharedAt: null,
           authorName: callerUserName || 'Student',
           authorClass: callerStudentClass || 'All Classes',
           isCommunity: false,
-          sourceSummary: sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat',
-          questions: chatResult.extracted.questions,
+          sourceSummary: sourceLabel,
+          questions: fullQuestions,
           attemptHistory: [],
         };
 
         res.json({
           mode: 'quiz',
           reply: chatResult.reply,
+          chatTitle: chatResult.chatTitle,
           createdQuiz,
           modelUsed: chatResult.modelUsed,
           modelLabel: chatResult.modelLabel,
@@ -781,6 +910,7 @@ async function startServer() {
       res.json({
         mode: 'chat',
         reply: chatResult.reply,
+        chatTitle: chatResult.chatTitle,
         createdQuiz: null,
         modelUsed: chatResult.modelUsed,
         modelLabel: chatResult.modelLabel,
@@ -792,8 +922,72 @@ async function startServer() {
     }
   });
 
+  // Hinata Live Assistant — Screen Selection & Rich Formatted Study Q&A (independent of Question Finder)
+  app.post('/api/assistant/screen-ask', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : '';
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const rawMime = typeof body.mimeType === 'string' ? body.mimeType : 'image/jpeg';
+      const mimeType: 'image/jpeg' | 'image/png' | 'image/webp' =
+        rawMime === 'image/png' || rawMime === 'image/webp' ? rawMime : 'image/jpeg';
+
+      if (!question && !imageBase64) {
+        res.status(400).json({ error: 'Please select a screen region or ask a question.' });
+        return;
+      }
+
+      const images: StudyImageInput[] =
+        imageBase64.length > 20
+          ? [
+              {
+                mimeType,
+                data: imageBase64.replace(/^data:[^;]+;base64,/, ''),
+                label: 'Selected Screen Region',
+              },
+            ]
+          : [];
+
+      const history = Array.isArray(body.history)
+        ? body.history
+            .filter(
+              (m: unknown): m is { role: 'user' | 'assistant'; text: string } =>
+                Boolean(m) &&
+                typeof m === 'object' &&
+                ((m as { role?: unknown }).role === 'user' ||
+                  (m as { role?: unknown }).role === 'assistant') &&
+                typeof (m as { text?: unknown }).text === 'string'
+            )
+            .slice(-6)
+        : [];
+
+      const promptText =
+        question ||
+        'Carefully read the selected screen region (question, formula, MCQ, diagram, or text) and explain the exact answer clearly in simple student-friendly language using rich formatting (bold, highlights, colors, and underlines for key points).';
+
+      const chatResult = await chatWithStudyAiRouter({
+        messages: [...history, { role: 'user', text: promptText }],
+        images,
+        forceQuiz: false,
+        userName: typeof body.userName === 'string' ? body.userName.trim().slice(0, 60) : null,
+        studentClass:
+          typeof body.studentClass === 'string' ? body.studentClass.trim().slice(0, 60) : null,
+      });
+
+      res.json({
+        reply: chatResult.reply,
+        modelUsed: chatResult.modelUsed,
+        modelLabel: chatResult.modelLabel,
+        poolUsed: chatResult.poolUsed,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   // --- Stateless Study Material Extraction Preview (Photos, Camera, Video Frames, PDFs, Docs) ---
-  app.post('/api/study/extract-preview', async (req, res) => {
+  app.post('/api/study/extract-preview', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const rawFiles = Array.isArray(body.files)
@@ -899,7 +1093,7 @@ async function startServer() {
   });
 
   // --- Stateless Structured AI Quiz Generator (Subject + Class + Chapter + Question Count) ---
-  app.post('/api/study/generate-quiz', async (req, res) => {
+  app.post('/api/study/generate-quiz', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const subject = typeof body.subject === 'string' ? body.subject.trim().slice(0, 80) : '';
@@ -979,8 +1173,793 @@ async function startServer() {
     }
   });
 
+  // --- Video Link Study Analyzer (YouTube Native Multimodal + Public URL Context) ---
+  app.post('/api/video/analyze', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const videoUrl =
+        typeof body.videoUrl === 'string' ? body.videoUrl.trim().slice(0, 1000) : '';
+      const rawAction = typeof body.action === 'string' ? body.action.trim() : '';
+      const validActions: VideoStudyActionType[] = [
+        'make_quiz',
+        'explain',
+        'important_questions',
+        'important_quiz',
+        'summarize',
+      ];
+      if (!videoUrl) {
+        res.status(400).json({ error: 'Please paste a YouTube or public lecture video link first.' });
+        return;
+      }
+      if (!validActions.includes(rawAction as VideoStudyActionType)) {
+        res.status(400).json({ error: 'Invalid video study action selected.' });
+        return;
+      }
+
+      const additionalComment =
+        typeof body.additionalComment === 'string'
+          ? body.additionalComment.trim().slice(0, 1000)
+          : '';
+      const validQuestionModes: VideoQuestionCountModeType[] = [
+        '10',
+        '20',
+        '50',
+        '70',
+        '100',
+        'max',
+        'all_from_video',
+        'other',
+      ];
+      const questionMode: VideoQuestionCountModeType = validQuestionModes.includes(
+        body.questionMode as VideoQuestionCountModeType
+      )
+        ? (body.questionMode as VideoQuestionCountModeType)
+        : '20';
+      const rawCount = Number(body.questionCount);
+      const questionCount = Number.isFinite(rawCount)
+        ? Math.min(500, Math.max(5, Math.round(rawCount)))
+        : 20;
+      const studentClass =
+        typeof body.studentClass === 'string' && body.studentClass.trim()
+          ? body.studentClass.trim().slice(0, 60)
+          : getStudyProfileStats().studentClass;
+
+      const analyzed = await analyzeVideoLinkWithGemini({
+        videoUrl,
+        action: rawAction as VideoStudyActionType,
+        additionalComment,
+        questionMode,
+        questionCount,
+        studentClass,
+      });
+
+      const nowIso = new Date().toISOString();
+      const mapVideoQuestion = (
+        d: NonNullable<typeof analyzed.questions>[number],
+        idx: number,
+        prefix: string
+      ) => ({
+        id: `${prefix}-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        question: d.question,
+        options: d.options,
+        correctIndex: d.correctIndex,
+        explanation: d.explanation,
+        hint: d.hint,
+        importance: d.importance,
+        isImportantFlashcard: d.isImportantFlashcard,
+        importanceReason: d.importanceReason,
+        conceptTag: d.conceptTag,
+        sourceLabel: d.sourceLabel || analyzed.videoTitle,
+        sourceType: 'video' as const,
+        flashcardFront: d.flashcardFront,
+        flashcardBack: d.flashcardBack,
+        bookmarked: false,
+        attempts: 0,
+        wrongCount: 0,
+        skippedCount: 0,
+        lastAnsweredCorrect: null,
+        spacedRepetition: {
+          intervalDays: 1,
+          easeFactor: 2.5,
+          repetitions: 0,
+          nextReviewAt: nowIso,
+        },
+        createdAt: nowIso,
+      });
+
+      const normalizedQuestions = Array.isArray(analyzed.questions)
+        ? analyzed.questions.map((d, idx) => mapVideoQuestion(d, idx, 'vid'))
+        : undefined;
+      const normalizedQuizParts = Array.isArray(analyzed.quizParts)
+        ? analyzed.quizParts.map((part) => ({
+            partNumber: part.partNumber,
+            totalParts: part.totalParts,
+            title: part.title,
+            questions: part.questions.map((d, idx) =>
+              mapVideoQuestion(d, idx, `vidp${part.partNumber}`)
+            ),
+          }))
+        : undefined;
+
+      res.json({
+        action: analyzed.action,
+        videoUrl: analyzed.videoUrl,
+        videoId: analyzed.videoId,
+        sourceKind: analyzed.sourceKind,
+        videoTitle: analyzed.videoTitle,
+        durationSeconds: analyzed.durationSeconds,
+        segmentsProcessed: analyzed.segmentsProcessed,
+        totalSegments: analyzed.totalSegments,
+        detectedSubject: analyzed.detectedSubject,
+        detectedLanguage: analyzed.detectedLanguage,
+        suggestedTitle: analyzed.suggestedTitle,
+        summary: analyzed.summary,
+        topicsCovered: analyzed.topicsCovered,
+        markdownContent: analyzed.markdownContent,
+        importantQuestions: analyzed.importantQuestions,
+        questions: normalizedQuestions,
+        quizParts: normalizedQuizParts,
+        modelUsed: analyzed.modelUsed,
+        modelLabel: analyzed.modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // --- Universal Persistent Background AI Job Queue (Survives App Close & Offline Disconnect) ---
+  const VALID_BG_JOB_KINDS: BackgroundJobKind[] = [
+    'chat',
+    'video_analyze',
+    'generate_quiz',
+    'extract_preview',
+    'explain_question',
+    'ask_tutor',
+    'curate_flashcards',
+  ];
+
+  const getReqClientKey = (req: express.Request): string | null =>
+    sanitizeClientKey(req.headers['x-studyquiz-client-id']) ??
+    sanitizeClientKey((req.body as { clientKey?: unknown } | undefined)?.clientKey);
+
+  app.post('/api/jobs/submit', aiRateLimiter, (req, res) => {
+    try {
+      const clientKey = getReqClientKey(req);
+      if (!clientKey) {
+        res.status(400).json({ error: 'Missing or invalid client identifier for background task.' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
+      if (!VALID_BG_JOB_KINDS.includes(kind as BackgroundJobKind)) {
+        res.status(400).json({ error: 'Unsupported background task type.' });
+        return;
+      }
+
+      const label =
+        typeof body.label === 'string' && body.label.trim()
+          ? body.label.trim().slice(0, 140)
+          : 'AI Study Task';
+      const payload = (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<
+        string,
+        unknown
+      >;
+      const meta =
+        body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)
+          ? (body.meta as Record<string, unknown>)
+          : undefined;
+
+      const buildRunner = (): ((
+        updateProgress: (message: string) => void
+      ) => Promise<unknown>) => {
+        switch (kind as BackgroundJobKind) {
+          case 'chat': {
+            const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+            const sanitizedMessages = rawMessages
+              .slice(-14)
+              .filter(
+                (m: unknown): m is { role: 'user' | 'assistant'; text: string } =>
+                  Boolean(m) &&
+                  ((m as { role?: unknown }).role === 'user' ||
+                    (m as { role?: unknown }).role === 'assistant') &&
+                  typeof (m as { text?: unknown }).text === 'string' &&
+                  (m as { text: string }).text.trim().length > 0
+              )
+              .map((m: { role: 'user' | 'assistant'; text: string }) => ({
+                role: m.role,
+                text: m.text.trim().slice(0, 4000),
+              }));
+
+            const rawImages = Array.isArray(payload.images) ? payload.images : [];
+            const sanitizedImages: StudyImageInput[] = [];
+            for (const item of rawImages.slice(0, 4)) {
+              const rec = item as Record<string, unknown> | null;
+              if (
+                rec &&
+                typeof rec.data === 'string' &&
+                rec.data.length > 20 &&
+                typeof rec.mimeType === 'string' &&
+                ALLOWED_MIME_TYPES.has(rec.mimeType)
+              ) {
+                sanitizedImages.push({
+                  mimeType: rec.mimeType as StudyImageInput['mimeType'],
+                  data: rec.data,
+                  label: typeof rec.label === 'string' ? rec.label.slice(0, 80) : undefined,
+                });
+              }
+            }
+            if (sanitizedMessages.length === 0 && sanitizedImages.length === 0) {
+              throw new Error('Please send a message or attach at least one image.');
+            }
+            const settings = getAppSettings();
+            const forceQuiz = payload.forceQuiz === true;
+            const questionCount =
+              typeof payload.questionCount === 'number' && Number.isFinite(payload.questionCount)
+                ? Math.min(200, Math.max(1, Math.round(payload.questionCount)))
+                : undefined;
+            const callerUserName =
+              typeof payload.userName === 'string' && payload.userName.trim()
+                ? payload.userName.trim().slice(0, 60)
+                : null;
+            const callerStudentClass =
+              typeof payload.studentClass === 'string' && payload.studentClass.trim()
+                ? payload.studentClass.trim().slice(0, 60)
+                : null;
+
+            return async () => {
+              const chatResult = await chatWithStudyAiRouter({
+                messages: sanitizedMessages,
+                images: sanitizedImages,
+                forceQuiz,
+                questionCount,
+                userName: callerUserName,
+                studentClass: callerStudentClass,
+              });
+              if (
+                chatResult.mode === 'quiz' &&
+                chatResult.extracted &&
+                chatResult.extracted.questions.length > 0
+              ) {
+                const nowIso = new Date().toISOString();
+                const quizId = `quiz-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+                const sourceLabel =
+                  sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat';
+                const fullQuestions = chatResult.extracted.questions.map((cand, idx) => {
+                  const opts = Array.isArray(cand.options) ? cand.options : [];
+                  const normalizedOpts: [string, string, string, string] = [
+                    String(opts[0] ?? 'Option A'),
+                    String(opts[1] ?? 'Option B'),
+                    String(opts[2] ?? 'Option C'),
+                    String(opts[3] ?? 'Option D'),
+                  ];
+                  const safeCorrect = Math.min(3, Math.max(0, Number(cand.correctIndex) || 0));
+                  return {
+                    id: `q-chat-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+                    question: String(cand.question || '').trim(),
+                    options: normalizedOpts,
+                    correctIndex: safeCorrect,
+                    explanation: String(cand.explanation || '').trim(),
+                    hint: String(cand.hint || '').trim(),
+                    importance: cand.importance === 'high' ? ('high' as const) : ('medium' as const),
+                    isImportantFlashcard: Boolean(cand.isImportantFlashcard),
+                    importanceReason: cand.importanceReason,
+                    conceptTag: String(
+                      cand.conceptTag || chatResult.extracted?.detectedSubject || 'General'
+                    ),
+                    sourceLabel,
+                    sourceType: sanitizedImages.length > 0 ? ('photo' as const) : ('notes' as const),
+                    flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
+                    flashcardBack: String(
+                      cand.flashcardBack || normalizedOpts[safeCorrect] || ''
+                    ).trim(),
+                    bookmarked: false,
+                    attempts: 0,
+                    wrongCount: 0,
+                    skippedCount: 0,
+                    lastAnsweredCorrect: null,
+                    spacedRepetition: {
+                      intervalDays: 1,
+                      easeFactor: 2.5,
+                      repetitions: 0,
+                      nextReviewAt: nowIso,
+                    },
+                    createdAt: nowIso,
+                  };
+                });
+                const createdQuiz = {
+                  id: quizId,
+                  title: chatResult.extracted.suggestedTitle || 'AI Chat Study Quiz',
+                  subject: chatResult.extracted.detectedSubject || 'General',
+                  language: chatResult.extracted.detectedLanguage || 'auto',
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  pinned: false,
+                  captureCount: 1,
+                  bestScorePercent: null,
+                  isShared: settings.autoShareQuizzes,
+                  sharedAt: null,
+                  authorName: callerUserName || 'Student',
+                  isCommunity: false,
+                  sourceSummary: sourceLabel,
+                  questions: fullQuestions,
+                  attemptHistory: [],
+                };
+                return {
+                  mode: 'quiz',
+                  reply: chatResult.reply,
+                  chatTitle: chatResult.chatTitle,
+                  createdQuiz,
+                  modelUsed: chatResult.modelUsed,
+                  modelLabel: chatResult.modelLabel,
+                  poolUsed: chatResult.poolUsed,
+                };
+              }
+              return {
+                mode: 'chat',
+                reply: chatResult.reply,
+                chatTitle: chatResult.chatTitle,
+                createdQuiz: null,
+                modelUsed: chatResult.modelUsed,
+                modelLabel: chatResult.modelLabel,
+                poolUsed: chatResult.poolUsed,
+              };
+            };
+          }
+
+          case 'video_analyze': {
+            const videoUrl =
+              typeof payload.videoUrl === 'string' ? payload.videoUrl.trim().slice(0, 1000) : '';
+            const rawAction = typeof payload.action === 'string' ? payload.action.trim() : '';
+            const validActions: VideoStudyActionType[] = [
+              'make_quiz',
+              'explain',
+              'important_questions',
+              'important_quiz',
+              'summarize',
+            ];
+            if (!videoUrl) {
+              throw new Error('Please paste a YouTube or public lecture video link first.');
+            }
+            if (!validActions.includes(rawAction as VideoStudyActionType)) {
+              throw new Error('Invalid video study action selected.');
+            }
+            const additionalComment =
+              typeof payload.additionalComment === 'string'
+                ? payload.additionalComment.trim().slice(0, 1000)
+                : '';
+            const validQuestionModes: VideoQuestionCountModeType[] = [
+              '10',
+              '20',
+              '50',
+              '70',
+              '100',
+              'max',
+              'all_from_video',
+              'other',
+            ];
+            const questionMode: VideoQuestionCountModeType = validQuestionModes.includes(
+              payload.questionMode as VideoQuestionCountModeType
+            )
+              ? (payload.questionMode as VideoQuestionCountModeType)
+              : '20';
+            const rawCount = Number(payload.questionCount);
+            const questionCount = Number.isFinite(rawCount)
+              ? Math.min(500, Math.max(5, Math.round(rawCount)))
+              : 20;
+            const studentClass =
+              typeof payload.studentClass === 'string' && payload.studentClass.trim()
+                ? payload.studentClass.trim().slice(0, 60)
+                : getStudyProfileStats().studentClass;
+
+            return async (updateProgress) => {
+              const analyzed = await analyzeVideoLinkWithGemini({
+                videoUrl,
+                action: rawAction as VideoStudyActionType,
+                additionalComment,
+                questionMode,
+                questionCount,
+                studentClass,
+                onProgress: updateProgress,
+              });
+              const nowIso = new Date().toISOString();
+              const mapVideoQuestion = (
+                d: NonNullable<typeof analyzed.questions>[number],
+                idx: number,
+                prefix: string
+              ) => ({
+                id: `${prefix}-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                question: d.question,
+                options: d.options,
+                correctIndex: d.correctIndex,
+                explanation: d.explanation,
+                hint: d.hint,
+                importance: d.importance,
+                isImportantFlashcard: d.isImportantFlashcard,
+                importanceReason: d.importanceReason,
+                conceptTag: d.conceptTag,
+                sourceLabel: d.sourceLabel || analyzed.videoTitle,
+                sourceType: 'video' as const,
+                flashcardFront: d.flashcardFront,
+                flashcardBack: d.flashcardBack,
+                bookmarked: false,
+                attempts: 0,
+                wrongCount: 0,
+                skippedCount: 0,
+                lastAnsweredCorrect: null,
+                spacedRepetition: {
+                  intervalDays: 1,
+                  easeFactor: 2.5,
+                  repetitions: 0,
+                  nextReviewAt: nowIso,
+                },
+                createdAt: nowIso,
+              });
+
+              const normalizedQuestions = Array.isArray(analyzed.questions)
+                ? analyzed.questions.map((d, idx) => mapVideoQuestion(d, idx, 'vid'))
+                : undefined;
+              const normalizedQuizParts = Array.isArray(analyzed.quizParts)
+                ? analyzed.quizParts.map((part) => ({
+                    partNumber: part.partNumber,
+                    totalParts: part.totalParts,
+                    title: part.title,
+                    questions: part.questions.map((d, idx) =>
+                      mapVideoQuestion(d, idx, `vidp${part.partNumber}`)
+                    ),
+                  }))
+                : undefined;
+
+              return {
+                action: analyzed.action,
+                videoUrl: analyzed.videoUrl,
+                videoId: analyzed.videoId,
+                sourceKind: analyzed.sourceKind,
+                videoTitle: analyzed.videoTitle,
+                durationSeconds: analyzed.durationSeconds,
+                segmentsProcessed: analyzed.segmentsProcessed,
+                totalSegments: analyzed.totalSegments,
+                detectedSubject: analyzed.detectedSubject,
+                detectedLanguage: analyzed.detectedLanguage,
+                suggestedTitle: analyzed.suggestedTitle,
+                summary: analyzed.summary,
+                topicsCovered: analyzed.topicsCovered,
+                markdownContent: analyzed.markdownContent,
+                importantQuestions: analyzed.importantQuestions,
+                questions: normalizedQuestions,
+                quizParts: normalizedQuizParts,
+                modelUsed: analyzed.modelUsed,
+                modelLabel: analyzed.modelLabel,
+              };
+            };
+          }
+
+          case 'generate_quiz': {
+            const subject =
+              typeof payload.subject === 'string' ? payload.subject.trim().slice(0, 80) : '';
+            const studentClass =
+              typeof payload.studentClass === 'string'
+                ? payload.studentClass.trim().slice(0, 60)
+                : '';
+            const chapter =
+              typeof payload.chapter === 'string' ? payload.chapter.trim().slice(0, 120) : '';
+            const language =
+              typeof payload.language === 'string' && payload.language.trim()
+                ? payload.language.trim().slice(0, 60)
+                : 'Hindi';
+            const rawCount = Number(payload.questionCount);
+            const questionCount = Number.isFinite(rawCount)
+              ? Math.min(100, Math.max(1, Math.round(rawCount)))
+              : 10;
+            const availableChapters = Array.isArray(payload.availableChapters)
+              ? payload.availableChapters.map(String).slice(0, 30)
+              : undefined;
+
+            if (!subject || !studentClass || !chapter) {
+              throw new Error('Please choose Subject, Class, and Chapter before generating a quiz.');
+            }
+
+            return async () => {
+              const generated = await generateStructuredQuizWithGemini({
+                subject,
+                studentClass,
+                chapter,
+                questionCount,
+                languageHint: language,
+                availableChapters,
+              });
+              const nowIso = new Date().toISOString();
+              const questions = generated.questions.map((d, idx) => ({
+                id: `gen-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                question: d.question,
+                options: d.options,
+                correctIndex: d.correctIndex,
+                explanation: d.explanation,
+                hint: d.hint,
+                importance: d.importance,
+                isImportantFlashcard: d.isImportantFlashcard,
+                importanceReason: d.importanceReason,
+                conceptTag: d.conceptTag,
+                sourceLabel: d.sourceLabel,
+                sourceType: d.sourceType,
+                flashcardFront: d.flashcardFront,
+                flashcardBack: d.flashcardBack,
+                bookmarked: false,
+                attempts: 0,
+                wrongCount: 0,
+                skippedCount: 0,
+                lastAnsweredCorrect: null,
+                spacedRepetition: {
+                  intervalDays: 1,
+                  easeFactor: 2.5,
+                  repetitions: 0,
+                  nextReviewAt: nowIso,
+                },
+                createdAt: nowIso,
+              }));
+              return {
+                questions,
+                suggestedTitle: generated.suggestedTitle,
+                detectedSubject: generated.detectedSubject,
+                detectedLanguage: generated.detectedLanguage || language,
+                summary: generated.summary,
+                modelUsed: generated.modelUsed,
+                modelLabel: generated.modelLabel,
+              };
+            };
+          }
+
+          case 'extract_preview': {
+            const rawFiles = Array.isArray(payload.files)
+              ? payload.files
+              : Array.isArray(payload.images)
+                ? payload.images
+                : [];
+            const sanitizedMedia: StudyImageInput[] = [];
+            for (const item of rawFiles.slice(0, 6)) {
+              const rec = item as Record<string, unknown> | null;
+              if (
+                rec &&
+                typeof rec.data === 'string' &&
+                rec.data.length > 20 &&
+                typeof rec.mimeType === 'string' &&
+                ALLOWED_STUDY_MEDIA_MIMES.has(rec.mimeType)
+              ) {
+                sanitizedMedia.push({
+                  mimeType: rec.mimeType as StudyImageInput['mimeType'],
+                  data: rec.data,
+                  label: typeof rec.label === 'string' ? rec.label.slice(0, 80) : undefined,
+                });
+              }
+            }
+            const studyText =
+              typeof payload.studyText === 'string' ? payload.studyText.trim().slice(0, 18000) : '';
+            if (sanitizedMedia.length === 0 && !studyText) {
+              throw new Error(
+                'Please upload a photo, video, PDF, or text document to extract questions.'
+              );
+            }
+            const sourceType: SourceType = ALLOWED_SOURCES.has(payload.sourceType as SourceType)
+              ? (payload.sourceType as SourceType)
+              : 'photo';
+            const sourceLabel =
+              typeof payload.sourceLabel === 'string' && payload.sourceLabel.trim()
+                ? payload.sourceLabel.trim().slice(0, 100)
+                : sanitizedMedia[0]?.label || 'Uploaded Study Material';
+            const questionCount =
+              typeof payload.questionCount === 'number' && Number.isFinite(payload.questionCount)
+                ? Math.min(30, Math.max(1, Math.round(payload.questionCount)))
+                : 10;
+            const studentClass =
+              typeof payload.studentClass === 'string' && payload.studentClass.trim()
+                ? payload.studentClass.trim().slice(0, 60)
+                : null;
+
+            return async () => {
+              const extracted = await extractQuestionsWithGemini({
+                subject: typeof payload.subject === 'string' ? payload.subject.trim() : '',
+                topicHint: sourceLabel,
+                sourceType,
+                sourceLabel,
+                studyText: studyText || undefined,
+                images: sanitizedMedia.length > 0 ? sanitizedMedia : undefined,
+                questionCount,
+                studentClass,
+              });
+              const nowIso = new Date().toISOString();
+              const questions = extracted.questions.map((d, idx) => ({
+                id: `ext-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                question: d.question,
+                options: d.options,
+                correctIndex: d.correctIndex,
+                explanation: d.explanation,
+                hint: d.hint,
+                importance: d.importance,
+                isImportantFlashcard: d.isImportantFlashcard,
+                importanceReason: d.importanceReason,
+                conceptTag: d.conceptTag,
+                sourceLabel: d.sourceLabel,
+                sourceType: d.sourceType,
+                flashcardFront: d.flashcardFront,
+                flashcardBack: d.flashcardBack,
+                bookmarked: false,
+                attempts: 0,
+                wrongCount: 0,
+                skippedCount: 0,
+                lastAnsweredCorrect: null,
+                spacedRepetition: {
+                  intervalDays: 1,
+                  easeFactor: 2.5,
+                  repetitions: 0,
+                  nextReviewAt: nowIso,
+                },
+                createdAt: nowIso,
+              }));
+              return {
+                questions,
+                suggestedTitle: extracted.suggestedTitle,
+                detectedSubject: extracted.detectedSubject,
+                detectedLanguage: extracted.detectedLanguage || 'auto',
+                summary: extracted.summary,
+                modelUsed: extracted.modelUsed,
+                modelLabel: extracted.modelLabel,
+              };
+            };
+          }
+
+          case 'explain_question': {
+            const question =
+              typeof payload.question === 'string' ? payload.question.trim().slice(0, 1200) : '';
+            const options = Array.isArray(payload.options)
+              ? payload.options.slice(0, 4).map((o) => String(o ?? '').slice(0, 400))
+              : [];
+            const correctOptionText =
+              typeof payload.correctOptionText === 'string'
+                ? payload.correctOptionText.trim().slice(0, 400)
+                : '';
+            if (!question || !correctOptionText) {
+              throw new Error('Question and correct option are required for Full Explanation.');
+            }
+            return () =>
+              explainQuestionFullWithRouter({
+                question,
+                options,
+                selectedOptionIndex:
+                  typeof payload.selectedOptionIndex === 'number'
+                    ? payload.selectedOptionIndex
+                    : null,
+                selectedOptionText:
+                  typeof payload.selectedOptionText === 'string'
+                    ? payload.selectedOptionText.slice(0, 400)
+                    : undefined,
+                correctIndex:
+                  typeof payload.correctIndex === 'number' ? payload.correctIndex : undefined,
+                correctOptionText,
+                subject: typeof payload.subject === 'string' ? payload.subject.slice(0, 80) : undefined,
+                conceptTag:
+                  typeof payload.conceptTag === 'string' ? payload.conceptTag.slice(0, 120) : undefined,
+                existingExplanation:
+                  typeof payload.existingExplanation === 'string'
+                    ? payload.existingExplanation.slice(0, 1200)
+                    : undefined,
+                studentClass:
+                  typeof payload.studentClass === 'string'
+                    ? payload.studentClass.slice(0, 60)
+                    : getStudyProfileStats().studentClass,
+              });
+          }
+
+          case 'ask_tutor': {
+            const question =
+              typeof payload.question === 'string' ? payload.question.trim().slice(0, 1200) : '';
+            const userDoubt =
+              typeof payload.userDoubt === 'string' ? payload.userDoubt.trim().slice(0, 800) : '';
+            const options = Array.isArray(payload.options)
+              ? payload.options.slice(0, 4).map((o) => String(o ?? '').slice(0, 400))
+              : [];
+            const correctOption =
+              typeof payload.correctOption === 'string' ? payload.correctOption.slice(0, 400) : '';
+            const explanation =
+              typeof payload.explanation === 'string' ? payload.explanation.slice(0, 1200) : '';
+            if (!question || !userDoubt) {
+              throw new Error('Please type your doubt before asking AI.');
+            }
+            return () =>
+              explainQuestionDoubtWithGemini({
+                question,
+                options,
+                correctOption,
+                explanation,
+                userDoubt,
+                studentClass:
+                  typeof payload.studentClass === 'string'
+                    ? payload.studentClass.slice(0, 60)
+                    : getStudyProfileStats().studentClass,
+              });
+          }
+
+          case 'curate_flashcards': {
+            const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
+            if (rawQuestions.length === 0) {
+              throw new Error('Provide quiz questions to curate important flashcards.');
+            }
+            const candidates = rawQuestions
+              .filter((q: unknown) => q && typeof (q as { id?: unknown }).id === 'string')
+              .slice(0, 120)
+              .map((q: unknown) => {
+                const rec = q as Record<string, unknown>;
+                return {
+                  id: String(rec.id),
+                  question: String(rec.question ?? '').slice(0, 500),
+                  answer: String(rec.answer ?? '').slice(0, 300),
+                  conceptTag: typeof rec.conceptTag === 'string' ? rec.conceptTag.slice(0, 80) : undefined,
+                  importance: typeof rec.importance === 'string' ? rec.importance : undefined,
+                  explanation:
+                    typeof rec.explanation === 'string' ? rec.explanation.slice(0, 300) : undefined,
+                };
+              });
+            return () =>
+              curateImportantFlashcardsWithGemini({
+                quizTitle: typeof payload.quizTitle === 'string' ? payload.quizTitle.slice(0, 120) : 'Quiz',
+                subject: typeof payload.subject === 'string' ? payload.subject.slice(0, 60) : 'General',
+                questions: candidates,
+              });
+          }
+        }
+      };
+
+      const runner = buildRunner();
+      const job = createAndRunBackgroundJob({
+        clientKey,
+        kind: kind as BackgroundJobKind,
+        label,
+        meta,
+        runner,
+      });
+
+      res.status(202).json({ job });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status === 500 ? 400 : formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    const clientKey = sanitizeClientKey(req.headers['x-studyquiz-client-id']);
+    if (!clientKey) {
+      res.status(400).json({ error: 'Missing client identifier.' });
+      return;
+    }
+    res.json({ jobs: listBackgroundJobsForClient(clientKey) });
+  });
+
+  app.get('/api/jobs/:id', (req, res) => {
+    const clientKey = sanitizeClientKey(req.headers['x-studyquiz-client-id']);
+    if (!clientKey) {
+      res.status(400).json({ error: 'Missing client identifier.' });
+      return;
+    }
+    const job = getBackgroundJobForClient(String(req.params.id || ''), clientKey);
+    if (!job) {
+      res.status(404).json({ error: 'Background task not found or expired.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/jobs/:id', (req, res) => {
+    const clientKey = sanitizeClientKey(req.headers['x-studyquiz-client-id']);
+    if (!clientKey) {
+      res.status(400).json({ error: 'Missing client identifier.' });
+      return;
+    }
+    const deleted = deleteBackgroundJobForClient(String(req.params.id || ''), clientKey);
+    res.json({ deleted });
+  });
+
   // --- AI Important Flashcards Curation (Selects ONLY High-Yield Questions) ---
-  app.post('/api/flashcards/curate', async (req, res) => {
+  app.post('/api/flashcards/curate', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const rawQuestions = Array.isArray(body.questions) ? body.questions : [];
@@ -1015,7 +1994,7 @@ async function startServer() {
   });
 
   // --- Post-Quiz "Full Explain" Doubt Solver (Pool C Live API -> Pool B Gemma 4 -> Pool A) ---
-  app.post('/api/explain-question', async (req, res) => {
+  app.post('/api/explain-question', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const question = typeof body.question === 'string' ? body.question.trim() : '';
@@ -1059,7 +2038,7 @@ async function startServer() {
   });
 
   // --- AI Tutor Inline Doubt Solver (Source-Language Explanation) ---
-  app.post('/api/tutor/explain', async (req, res) => {
+  app.post('/api/tutor/explain', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
       const question = typeof body.question === 'string' ? body.question.trim() : '';
@@ -1091,7 +2070,7 @@ async function startServer() {
   });
 
   // --- Optional Pool E: Hindi Audio Read-Aloud (TTS) ---
-  app.post('/api/tts/speak', async (req, res) => {
+  app.post('/api/tts/speak', aiRateLimiter, async (req, res) => {
     try {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       if (!text) {
@@ -1114,7 +2093,7 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/ai/models', (req, res) => {
+  app.patch('/api/ai/models', requireAdmin, (req, res) => {
     const body = req.body ?? {};
     if (body.clearCooldowns === true) {
       clearAllModelCooldowns();
@@ -1146,16 +2125,17 @@ async function startServer() {
 
   // --- Backend Admin Vault Routes ---
   app.get('/api/admin/status', (req, res) => {
+    const authenticated = isAdminAuthenticated(req);
     res.json({
       configuredViaEnv: isConfiguredViaEnv(),
       setupRequired: isSetupRequired(),
-      authenticated: isAdminAuthenticated(req),
-      developerEmail: getDeveloperEmail(),
-      stats: getAdminStorageStats(),
+      authenticated,
+      developerEmail: authenticated ? getDeveloperEmail() : '',
+      stats: authenticated ? getAdminStorageStats() : null,
     });
   });
 
-  app.post('/api/admin/setup', (req, res) => {
+  app.post('/api/admin/setup', adminAuthLimiter, (req, res) => {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const result = claimFirstRunAdminPassword(password);
     if (!result.ok) {
@@ -1171,7 +2151,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', adminAuthLimiter, (req, res) => {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!password) {
       res.status(400).json({ error: 'Password is required.' });
@@ -1224,7 +2204,10 @@ async function startServer() {
   });
 
   // --- Friend Challenge Link & Leaderboard Store ---
-  const CHALLENGES_FILE = path.resolve(process.cwd(), 'data', 'friend-challenges.json');
+  const CHALLENGES_DATA_DIR = process.env.STUDYQUIZ_DATA_DIR?.trim()
+    ? path.resolve(process.env.STUDYQUIZ_DATA_DIR.trim())
+    : path.resolve(process.cwd(), 'data');
+  const CHALLENGES_FILE = path.resolve(CHALLENGES_DATA_DIR, 'friend-challenges.json');
   interface StoredChallengeEntry {
     code: string;
     challengerName: string;
@@ -1297,7 +2280,7 @@ async function startServer() {
     return `SQ-${Date.now().toString(36).toUpperCase().slice(-6)}`;
   };
 
-  app.post('/api/challenges', (req, res) => {
+  app.post('/api/challenges', challengeLimiter, (req, res) => {
     try {
       const body = req.body ?? {};
       const quiz = body.quiz;
@@ -1335,16 +2318,54 @@ async function startServer() {
         instantFeedback: Boolean(rawScheme.instantFeedback),
       };
 
+      const sanitizedQuestions = quiz.questions.slice(0, 100).map((q: Record<string, unknown>, idx: number) => {
+        const rawOptions = Array.isArray(q.options) ? q.options : null;
+        return {
+          id: typeof q.id === 'string' ? q.id : `ch-q-${idx + 1}`,
+          question: String(q.question ?? '').slice(0, 600),
+          options: rawOptions
+            ? [0, 1, 2, 3].map((i) => String(rawOptions[i] ?? '').slice(0, 280))
+            : ['A', 'B', 'C', 'D'],
+          correctIndex: Math.min(3, Math.max(0, Number(q.correctIndex) || 0)),
+          explanation: String(q.explanation ?? '').slice(0, 700),
+          hint: String(q.hint ?? '').slice(0, 240),
+          importance: q.importance === 'high' ? 'high' : 'medium',
+          conceptTag: String(q.conceptTag ?? quiz.subject ?? 'General').slice(0, 80),
+          sourceLabel: String(q.sourceLabel ?? 'Friend Challenge').slice(0, 80),
+          sourceType: 'notes',
+          flashcardFront: String(q.flashcardFront ?? q.question ?? '').slice(0, 240),
+          flashcardBack: String(q.flashcardBack ?? '').slice(0, 240),
+          bookmarked: false,
+          attempts: 0,
+          wrongCount: 0,
+          skippedCount: 0,
+          lastAnsweredCorrect: null,
+          spacedRepetition: {
+            intervalDays: 1,
+            easeFactor: 2.5,
+            repetitions: 0,
+            nextReviewAt: new Date().toISOString(),
+          },
+          createdAt: new Date().toISOString(),
+        };
+      });
+
+      const authoritativeMaxScore = Number((sanitizedQuestions.length * correctMarks).toFixed(2));
+      const minPossibleScore = Number((-sanitizedQuestions.length * negativeMarks).toFixed(2));
       let challengerScore: StoredChallengeEntry['challengerScore'] = null;
       const leaderboard: StoredChallengeEntry['leaderboard'] = [];
       if (body.challengerScore && typeof body.challengerScore === 'object') {
         const s = body.challengerScore;
+        const clampedScore = Math.max(
+          minPossibleScore,
+          Math.min(authoritativeMaxScore, Number(s.score) || 0)
+        );
         challengerScore = {
-          score: Number(s.score) || 0,
-          maxScore: Number(s.maxScore) || quiz.questions.length * correctMarks,
+          score: Number(clampedScore.toFixed(2)),
+          maxScore: authoritativeMaxScore,
           scorePercent: Math.max(0, Math.min(100, Math.round(Number(s.scorePercent) || 0))),
           accuracyPercent: Math.max(0, Math.min(100, Math.round(Number(s.accuracyPercent) || 0))),
-          durationSeconds: Math.max(1, Math.round(Number(s.durationSeconds) || 1)),
+          durationSeconds: Math.max(1, Math.min(86_400, Math.round(Number(s.durationSeconds) || 1))),
         };
         leaderboard.push({
           playerName: challengerName,
@@ -1352,38 +2373,6 @@ async function startServer() {
           completedAt: new Date().toISOString(),
         });
       }
-
-      const sanitizedQuestions = quiz.questions.slice(0, 100).map((q: Record<string, unknown>, idx: number) => {
-        const rawOptions = Array.isArray(q.options) ? q.options : null;
-        return {
-        id: typeof q.id === 'string' ? q.id : `ch-q-${idx + 1}`,
-        question: String(q.question ?? '').slice(0, 600),
-        options: rawOptions
-          ? [0, 1, 2, 3].map((i) => String(rawOptions[i] ?? '').slice(0, 280))
-          : ['A', 'B', 'C', 'D'],
-        correctIndex: Math.min(3, Math.max(0, Number(q.correctIndex) || 0)),
-        explanation: String(q.explanation ?? '').slice(0, 700),
-        hint: String(q.hint ?? '').slice(0, 240),
-        importance: q.importance === 'high' ? 'high' : 'medium',
-        conceptTag: String(q.conceptTag ?? quiz.subject ?? 'General').slice(0, 80),
-        sourceLabel: String(q.sourceLabel ?? 'Friend Challenge').slice(0, 80),
-        sourceType: 'notes',
-        flashcardFront: String(q.flashcardFront ?? q.question ?? '').slice(0, 240),
-        flashcardBack: String(q.flashcardBack ?? '').slice(0, 240),
-        bookmarked: false,
-        attempts: 0,
-        wrongCount: 0,
-        skippedCount: 0,
-        lastAnsweredCorrect: null,
-        spacedRepetition: {
-          intervalDays: 1,
-          easeFactor: 2.5,
-          repetitions: 0,
-          nextReviewAt: new Date().toISOString(),
-        },
-        createdAt: new Date().toISOString(),
-        };
-      });
 
       const code = generateChallengeCode();
       const nowIso = new Date().toISOString();
@@ -1441,7 +2430,7 @@ async function startServer() {
     res.json({ challenge: entry });
   });
 
-  app.post('/api/challenges/:code/score', (req, res) => {
+  app.post('/api/challenges/:code/score', challengeLimiter, (req, res) => {
     const rawCode = String(req.params.code || '').trim().toUpperCase();
     const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
     const entry = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
@@ -1450,17 +2439,73 @@ async function startServer() {
       return;
     }
     const body = req.body ?? {};
+    if (!Array.isArray(body.answers)) {
+      res.status(400).json({
+        error: 'Submitted answers array is required for verified challenge scoring.',
+      });
+      return;
+    }
+
     const playerName =
       typeof body.playerName === 'string' && body.playerName.trim()
         ? body.playerName.trim().slice(0, 48)
         : 'Challenger';
+    const durationSeconds = Math.max(
+      1,
+      Math.min(86_400, Math.round(Number(body.durationSeconds) || 1))
+    );
+
+    // Authoritative server-side grading against stored challenge questions & marking scheme
+    const storedQuestions = Array.isArray(entry.quiz?.questions)
+      ? (entry.quiz.questions as Array<{ id?: string; correctIndex?: number }>)
+      : [];
+    const selectedByQuestionId = new Map<string, number>();
+    for (const item of body.answers) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { questionId?: unknown }).questionId === 'string' &&
+        typeof (item as { selectedIndex?: unknown }).selectedIndex === 'number' &&
+        Number.isInteger((item as { selectedIndex: number }).selectedIndex)
+      ) {
+        const idx = (item as { selectedIndex: number }).selectedIndex;
+        if (idx >= 0 && idx <= 3) {
+          selectedByQuestionId.set((item as { questionId: string }).questionId, idx);
+        }
+      }
+    }
+
+    const correctMarks = entry.markingScheme?.correctMarks ?? 1;
+    const negativeMarks = entry.markingScheme?.negativeMarks ?? 0;
+    let correctCount = 0;
+    let wrongCount = 0;
+    for (const q of storedQuestions) {
+      if (!q?.id) continue;
+      const selected = selectedByQuestionId.get(q.id);
+      if (selected === undefined) continue;
+      if (selected === Number(q.correctIndex)) {
+        correctCount += 1;
+      } else {
+        wrongCount += 1;
+      }
+    }
+
+    const totalCount = Math.max(1, storedQuestions.length);
+    const attemptedCount = correctCount + wrongCount;
+    const maxScore = Number((totalCount * correctMarks).toFixed(2));
+    const rawScore = Number((correctCount * correctMarks - wrongCount * negativeMarks).toFixed(2));
+    const scorePercent =
+      maxScore > 0 ? Math.max(0, Math.min(100, Math.round((Math.max(0, rawScore) / maxScore) * 100))) : 0;
+    const accuracyPercent =
+      attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
+
     const nextRow = {
       playerName,
-      score: Number(body.score) || 0,
-      maxScore: Number(body.maxScore) || 10,
-      scorePercent: Math.max(0, Math.min(100, Math.round(Number(body.scorePercent) || 0))),
-      accuracyPercent: Math.max(0, Math.min(100, Math.round(Number(body.accuracyPercent) || 0))),
-      durationSeconds: Math.max(1, Math.round(Number(body.durationSeconds) || 1)),
+      score: rawScore,
+      maxScore,
+      scorePercent,
+      accuracyPercent,
+      durationSeconds,
       completedAt: new Date().toISOString(),
     };
 
@@ -1497,8 +2542,11 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT}`);
+  const httpServer = http.createServer(app);
+  attachLiveAssistantWebSocket(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live API WS ready at /ws/live-assistant)`);
   });
 }
 

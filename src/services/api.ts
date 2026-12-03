@@ -10,7 +10,18 @@ import type {
 } from '../types';
 import { isNativeCapacitorApp } from '../firebase';
 import { DEFAULT_PRODUCTION_API_URL } from '../config/appVersion';
-import { localOfflineStore, syncServerSnapshotToLocal } from './localOfflineStore';
+import {
+  localOfflineStore,
+  normalizeQuizFile,
+  normalizeQuizQuestion,
+  syncServerSnapshotToLocal,
+} from './localOfflineStore';
+import {
+  saveCachedFullExplain,
+  saveCachedTutorReply,
+  saveLastVideoStudyResult,
+  submitAndAwaitBackgroundJob,
+} from './backgroundJobs';
 
 const CUSTOM_API_URL_KEY = 'studyquiz_custom_api_url';
 const REMOTE_API_URL_KEY = 'studyquiz_remote_api_url';
@@ -286,7 +297,11 @@ async function waitForCloudServerAwake(baseUrl: string, maxWaitMs = 55_000): Pro
   return false;
 }
 
-async function requestAiJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestAiJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutOverrideMs?: number
+): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error(
       'You are offline. Turn on Mobile Data or Wi-Fi to use AI features — all saved quizzes, CBT exams, flashcards, and Weak Bank still work offline!'
@@ -299,7 +314,8 @@ async function requestAiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      return await fetchJsonWithTimeout<T>(url, init, attempt === 1 ? 65_000 : 85_000);
+      const effectiveTimeout = timeoutOverrideMs ?? (attempt === 1 ? 65_000 : 85_000);
+      return await fetchJsonWithTimeout<T>(url, init, effectiveTimeout);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : '';
@@ -549,7 +565,8 @@ export const api = {
     return localOfflineStore.deleteQuestion(questionId);
   },
 
-  explainQuestionFull(payload: {
+  async explainQuestionFull(payload: {
+    questionId?: string;
     question: string;
     options: string[];
     selectedOptionIndex: number | null;
@@ -565,23 +582,68 @@ export const api = {
     modelLabel: string;
     poolUsed: string;
   }> {
-    return requestAiJson('/api/explain-question', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const { data } = await submitAndAwaitBackgroundJob<{
+      explanation: string;
+      modelUsed: string;
+      modelLabel: string;
+      poolUsed: string;
+    }>({
+      kind: 'explain_question',
+      label: `Full Explain · ${payload.question.slice(0, 48)}`,
+      payload: {
+        ...payload,
+        studentClass: currentProfile.studentClass ?? undefined,
+      },
+      meta: {
+        questionId: payload.questionId ?? payload.question.slice(0, 80),
+      },
+      fallbackDirect: () =>
+        requestAiJson('/api/explain-question', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
     });
+    if (payload.questionId) {
+      saveCachedFullExplain(payload.questionId, data);
+    }
+    return data;
   },
 
-  askTutor(payload: {
+  async askTutor(payload: {
+    questionId?: string;
     question: string;
     options: string[];
     correctOption: string;
     explanation: string;
     userDoubt: string;
   }): Promise<{ answer: string; modelUsed?: string; modelLabel?: string; poolUsed?: string }> {
-    return requestAiJson('/api/tutor/explain', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const { data } = await submitAndAwaitBackgroundJob<{
+      answer: string;
+      modelUsed?: string;
+      modelLabel?: string;
+      poolUsed?: string;
+    }>({
+      kind: 'ask_tutor',
+      label: `Doubt · ${payload.userDoubt.slice(0, 48)}`,
+      payload: {
+        ...payload,
+        studentClass: currentProfile.studentClass ?? undefined,
+      },
+      meta: {
+        questionId: payload.questionId ?? payload.question.slice(0, 80),
+      },
+      fallbackDirect: () =>
+        requestAiJson('/api/tutor/explain', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
     });
+    if (payload.questionId) {
+      saveCachedTutorReply(payload.questionId, data);
+    }
+    return data;
   },
 
   speakHindiAudio(text: string): Promise<{
@@ -608,6 +670,7 @@ export const api = {
   }): Promise<{
     mode: 'chat' | 'quiz';
     reply: string;
+    chatTitle?: string;
     createdQuiz: QuizFile | null;
     stats?: StudyProfileStats;
     modelUsed: string;
@@ -615,27 +678,44 @@ export const api = {
     poolUsed: string;
   }> {
     const currentProfile = localOfflineStore.listQuizzes().stats;
-    const res = await requestAiJson<{
+    const latestPrompt =
+      [...payload.messages].reverse().find((m) => m.role === 'user')?.text ?? 'AI Study Chat';
+    const requestBody = {
+      ...payload,
+      userName: currentProfile.userName ?? undefined,
+      studentClass: currentProfile.studentClass ?? undefined,
+    };
+
+    const { data: res } = await submitAndAwaitBackgroundJob<{
       mode: 'chat' | 'quiz';
       reply: string;
+      chatTitle?: string;
       createdQuiz: QuizFile | null;
       stats?: StudyProfileStats;
       modelUsed: string;
       modelLabel: string;
       poolUsed: string;
-    }>('/api/chat', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        userName: currentProfile.userName ?? undefined,
-        studentClass: currentProfile.studentClass ?? undefined,
-      }),
+    }>({
+      kind: 'chat',
+      label: payload.forceQuiz
+        ? `AI Chat Quiz · ${latestPrompt.slice(0, 44)}`
+        : `AI Chat · ${latestPrompt.slice(0, 48)}`,
+      payload: requestBody,
+      meta: { forceQuiz: Boolean(payload.forceQuiz) },
+      fallbackDirect: () =>
+        requestAiJson('/api/chat', {
+          method: 'POST',
+          body: JSON.stringify(requestBody),
+        }),
     });
-    if (res?.createdQuiz) {
-      syncServerSnapshotToLocal({ quizzes: [res.createdQuiz] });
+
+    const normalizedQuiz = res?.createdQuiz ? normalizeQuizFile(res.createdQuiz) : null;
+    if (normalizedQuiz) {
+      syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
     }
     return {
       ...res,
+      createdQuiz: normalizedQuiz,
       stats: localOfflineStore.listQuizzes().stats,
     };
   },
@@ -660,65 +740,89 @@ export const api = {
     modelLabel: string;
   }> {
     const currentProfile = localOfflineStore.listQuizzes().stats;
-    try {
-      return await requestAiJson('/api/study/extract-preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...payload,
-          studentClass: currentProfile.studentClass ?? undefined,
-        }),
-      });
-    } catch (err) {
-      // Backward-compatible fallback for older deployed Render servers that only expose /api/chat
-      const is404 = err instanceof ApiHttpError && err.status === 404;
-      if (!is404) throw err;
+    const requestBody = {
+      ...payload,
+      studentClass: currentProfile.studentClass ?? undefined,
+    };
 
-      const rasterImages = (payload.files ?? []).filter(
-        (f): f is { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; data: string; label?: string } =>
-          f.mimeType !== 'application/pdf'
-      );
-      if (rasterImages.length === 0 && !payload.studyText) {
-        throw new Error(
-          'Your cloud server needs the latest backend deployment to read PDF files directly. Redeploy the server or upload photos.'
-        );
-      }
-      const chatRes = await requestAiJson<{
-        createdQuiz: QuizFile | null;
-        reply: string;
-        modelUsed: string;
-        modelLabel: string;
-      }>('/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [
-            {
-              role: 'user',
-              text:
-                payload.studyText ||
-                'Extract exam-ready multiple choice questions from these uploaded study images in the exact same original language.',
-            },
-          ],
-          images: rasterImages.slice(0, 4),
-          forceQuiz: true,
-          questionCount: payload.questionCount ?? 10,
-          userName: currentProfile.userName ?? undefined,
-          studentClass: currentProfile.studentClass ?? undefined,
-        }),
-      });
-      const quiz = chatRes.createdQuiz;
-      if (!quiz || !quiz.questions?.length) {
-        throw new Error('No clear questions could be extracted from the uploaded image(s).');
-      }
-      return {
-        questions: quiz.questions,
-        suggestedTitle: quiz.title || payload.sourceLabel || 'Extracted Quiz',
-        detectedSubject: quiz.subject || 'General',
-        detectedLanguage: quiz.language || 'auto',
-        summary: chatRes.reply || `Extracted ${quiz.questions.length} questions.`,
-        modelUsed: chatRes.modelUsed,
-        modelLabel: chatRes.modelLabel,
-      };
-    }
+    const { data } = await submitAndAwaitBackgroundJob<{
+      questions: QuizQuestion[];
+      suggestedTitle: string;
+      detectedSubject: string;
+      detectedLanguage: string;
+      summary: string;
+      modelUsed: string;
+      modelLabel: string;
+    }>({
+      kind: 'extract_preview',
+      label: `Extract Quiz · ${payload.sourceLabel || 'Study Material'}`,
+      payload: requestBody,
+      meta: { sourceLabel: payload.sourceLabel || 'Study Material' },
+      fallbackDirect: async () => {
+        try {
+          return await requestAiJson('/api/study/extract-preview', {
+            method: 'POST',
+            body: JSON.stringify(requestBody),
+          });
+        } catch (err) {
+          const is404 = err instanceof ApiHttpError && err.status === 404;
+          if (!is404) throw err;
+
+          const rasterImages = (payload.files ?? []).filter(
+            (f): f is { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; data: string; label?: string } =>
+              f.mimeType !== 'application/pdf'
+          );
+          if (rasterImages.length === 0 && !payload.studyText) {
+            throw new Error(
+              'Your cloud server needs the latest backend deployment to read PDF files directly. Redeploy the server or upload photos.'
+            );
+          }
+          const chatRes = await requestAiJson<{
+            createdQuiz: QuizFile | null;
+            reply: string;
+            modelUsed: string;
+            modelLabel: string;
+          }>('/api/chat', {
+            method: 'POST',
+            body: JSON.stringify({
+              messages: [
+                {
+                  role: 'user',
+                  text:
+                    payload.studyText ||
+                    'Extract exam-ready multiple choice questions from these uploaded study images in the exact same original language.',
+                },
+              ],
+              images: rasterImages.slice(0, 4),
+              forceQuiz: true,
+              questionCount: payload.questionCount ?? 10,
+              userName: currentProfile.userName ?? undefined,
+              studentClass: currentProfile.studentClass ?? undefined,
+            }),
+          });
+          const quiz = chatRes.createdQuiz;
+          if (!quiz || !quiz.questions?.length) {
+            throw new Error('No clear questions could be extracted from the uploaded image(s).');
+          }
+          return {
+            questions: quiz.questions.map((q, idx) => normalizeQuizQuestion(q, idx)),
+            suggestedTitle: quiz.title || payload.sourceLabel || 'Extracted Quiz',
+            detectedSubject: quiz.subject || 'General',
+            detectedLanguage: quiz.language || 'auto',
+            summary: chatRes.reply || `Extracted ${quiz.questions.length} questions.`,
+            modelUsed: chatRes.modelUsed,
+            modelLabel: chatRes.modelLabel,
+          };
+        }
+      },
+    });
+
+    return {
+      ...data,
+      questions: Array.isArray(data.questions)
+        ? data.questions.map((q, idx) => normalizeQuizQuestion(q, idx))
+        : [],
+    };
   },
 
   async generateStructuredQuiz(payload: {
@@ -737,53 +841,82 @@ export const api = {
     modelUsed: string;
     modelLabel: string;
   }> {
-    try {
-      return await requestAiJson('/api/study/generate-quiz', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-    } catch (err) {
-      const is404 = err instanceof ApiHttpError && err.status === 404;
-      if (!is404) throw err;
+    const { data } = await submitAndAwaitBackgroundJob<{
+      questions: QuizQuestion[];
+      suggestedTitle: string;
+      detectedSubject: string;
+      detectedLanguage: string;
+      summary: string;
+      modelUsed: string;
+      modelLabel: string;
+    }>({
+      kind: 'generate_quiz',
+      label: `Quiz · ${payload.subject} (${payload.chapter.slice(0, 28)})`,
+      payload: payload as unknown as Record<string, unknown>,
+      meta: {
+        subject: payload.subject,
+        studentClass: payload.studentClass,
+        chapter: payload.chapter,
+        language: payload.language || 'Hindi',
+      },
+      fallbackDirect: async () => {
+        try {
+          return await requestAiJson('/api/study/generate-quiz', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        } catch (err) {
+          const is404 = err instanceof ApiHttpError && err.status === 404;
+          if (!is404) throw err;
 
-      const currentProfile = localOfflineStore.listQuizzes().stats;
-      const targetLang = (payload.language || 'Hindi').trim();
-      const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Language: Write ALL questions, options, answers, and explanations strictly in ${targetLang}. Avoid duplicate questions and include verified answers and explanations.`;
-      const chatRes = await requestAiJson<{
-        createdQuiz: QuizFile | null;
-        reply: string;
-        modelUsed: string;
-        modelLabel: string;
-      }>('/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ role: 'user', text: prompt }],
-          forceQuiz: true,
-          questionCount: payload.questionCount,
-          userName: currentProfile.userName ?? undefined,
-          studentClass: payload.studentClass,
-        }),
-      });
-      const quiz = chatRes.createdQuiz;
-      if (!quiz || !quiz.questions?.length) {
-        throw new Error('Could not generate quiz questions. Please try again.');
-      }
-      return {
-        questions: quiz.questions,
-        suggestedTitle:
-          payload.chapter === 'All Chapters'
-            ? `${payload.subject} (${payload.studentClass}) – Full Syllabus`
-            : `${payload.chapter} (${payload.studentClass})`,
-        detectedSubject: payload.subject,
-        detectedLanguage: quiz.language || targetLang,
-        summary: chatRes.reply || `Generated ${quiz.questions.length} questions.`,
-        modelUsed: chatRes.modelUsed,
-        modelLabel: chatRes.modelLabel,
-      };
-    }
+          const currentProfile = localOfflineStore.listQuizzes().stats;
+          const targetLang = (payload.language || 'Hindi').trim();
+          const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Language: Write ALL questions, options, answers, and explanations strictly in ${targetLang}. Avoid duplicate questions and include verified answers and explanations.`;
+          const chatRes = await requestAiJson<{
+            createdQuiz: QuizFile | null;
+            reply: string;
+            modelUsed: string;
+            modelLabel: string;
+          }>('/api/chat', {
+            method: 'POST',
+            body: JSON.stringify({
+              messages: [{ role: 'user', text: prompt }],
+              forceQuiz: true,
+              questionCount: payload.questionCount,
+              userName: currentProfile.userName ?? undefined,
+              studentClass: payload.studentClass,
+            }),
+          });
+          const quiz = chatRes.createdQuiz;
+          if (!quiz || !quiz.questions?.length) {
+            throw new Error('Could not generate quiz questions. Please try again.');
+          }
+          return {
+            questions: quiz.questions,
+            suggestedTitle:
+              payload.chapter === 'All Chapters'
+                ? `${payload.subject} (${payload.studentClass}) – Full Syllabus`
+                : `${payload.chapter} (${payload.studentClass})`,
+            detectedSubject: payload.subject,
+            detectedLanguage: quiz.language || targetLang,
+            summary: chatRes.reply || `Generated ${quiz.questions.length} questions.`,
+            modelUsed: chatRes.modelUsed,
+            modelLabel: chatRes.modelLabel,
+          };
+        }
+      },
+    });
+
+    return {
+      ...data,
+      questions: Array.isArray(data.questions)
+        ? data.questions.map((q, idx) => normalizeQuizQuestion(q, idx))
+        : [],
+    };
   },
 
   async curateImportantFlashcards(payload: {
+    quizId?: string;
     quizTitle: string;
     subject: string;
     questions: Array<{
@@ -801,10 +934,87 @@ export const api = {
     modelUsed: string;
     modelLabel: string;
   }> {
-    return requestAiJson('/api/flashcards/curate', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+    const { data } = await submitAndAwaitBackgroundJob<{
+      importantIds: string[];
+      reasonsById: Record<string, string>;
+      totalEvaluated: number;
+      modelUsed: string;
+      modelLabel: string;
+    }>({
+      kind: 'curate_flashcards',
+      label: `Flashcards · ${payload.quizTitle.slice(0, 42)}`,
+      payload: payload as unknown as Record<string, unknown>,
+      meta: { quizId: payload.quizId, quizTitle: payload.quizTitle },
+      fallbackDirect: () =>
+        requestAiJson('/api/flashcards/curate', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
     });
+    return data;
+  },
+
+  async analyzeVideoLink(payload: {
+    videoUrl: string;
+    action: import('../types').VideoStudyAction;
+    additionalComment?: string;
+    questionCount?: number;
+    questionMode?: import('../types').VideoQuestionCountMode;
+  }): Promise<import('../types').VideoStudyAnalysisResult> {
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const actionNames: Record<import('../types').VideoStudyAction, string> = {
+      make_quiz: 'Video Quiz',
+      explain: 'Video Explain',
+      important_questions: 'Video Important Qs',
+      important_quiz: 'Video Important Quiz',
+      summarize: 'Video Summary',
+    };
+    const requestBody = {
+      ...payload,
+      studentClass: currentProfile.studentClass ?? undefined,
+    };
+
+    const { data: res } = await submitAndAwaitBackgroundJob<
+      import('../types').VideoStudyAnalysisResult
+    >({
+      kind: 'video_analyze',
+      label: `${actionNames[payload.action]} · ${payload.videoUrl.slice(0, 44)}`,
+      payload: requestBody,
+      meta: {
+        videoUrl: payload.videoUrl,
+        action: payload.action,
+        questionMode: payload.questionMode ?? '20',
+      },
+      maxWaitMs: 900_000, // Up to 15 min for 7-hour to 12-hour segmented marathon lectures
+      fallbackDirect: () =>
+        requestAiJson<import('../types').VideoStudyAnalysisResult>(
+          '/api/video/analyze',
+          {
+            method: 'POST',
+            body: JSON.stringify(requestBody),
+          },
+          180_000
+        ),
+    });
+
+    const normalized: import('../types').VideoStudyAnalysisResult = {
+      ...res,
+      questions: Array.isArray(res.questions)
+        ? res.questions.map((q, idx) => normalizeQuizQuestion(q, idx))
+        : undefined,
+      quizParts: Array.isArray(res.quizParts)
+        ? res.quizParts.map((part, pIdx) => ({
+            ...part,
+            partNumber: Number(part.partNumber) || pIdx + 1,
+            totalParts: Number(part.totalParts) || res.quizParts!.length,
+            questions: Array.isArray(part.questions)
+              ? part.questions.map((q, qIdx) => normalizeQuizQuestion(q, qIdx))
+              : [],
+          }))
+        : undefined,
+    };
+    saveLastVideoStudyResult(normalized);
+    return normalized;
   },
 
   saveNewQuizWithQuestions(payload: {
@@ -842,29 +1052,39 @@ export const api = {
     );
   },
 
-  updateAiModels(payload: {
-    aiRouter?: import('../types').AiRouterSettings;
-    clearCooldowns?: boolean;
-  }): Promise<{
+  updateAiModels(
+    payload: {
+      aiRouter?: import('../types').AiRouterSettings;
+      clearCooldowns?: boolean;
+    },
+    adminToken?: string | null
+  ): Promise<{
     pools: import('../types').AiPoolRuntimeInfo[];
     settings: AppSettings;
+    savedLocallyOnly?: boolean;
   }> {
-    return withLocalFallback(
-      () =>
-        fetchJsonWithTimeout<{
-          pools: import('../types').AiPoolRuntimeInfo[];
-          settings: AppSettings;
-        }>('/api/ai/models', {
-          method: 'PATCH',
-          body: JSON.stringify(payload),
-        }),
-      () => ({
+    if (!adminToken) {
+      if (payload.clearCooldowns) {
+        return Promise.reject(
+          new Error('Unlock Backend Vault in Settings to reset server-wide AI model cooldowns.')
+        );
+      }
+      return Promise.resolve({
         pools: [],
         settings: localOfflineStore.updateSettings(
           payload.aiRouter ? { aiRouter: payload.aiRouter } : {}
         ).settings,
-      })
-    );
+        savedLocallyOnly: true,
+      });
+    }
+    return fetchJsonWithTimeout<{
+      pools: import('../types').AiPoolRuntimeInfo[];
+      settings: AppSettings;
+    }>('/api/ai/models', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify(payload),
+    });
   },
 
   getAdminStatus(token?: string | null): Promise<AdminStatusResponse> {
@@ -1006,10 +1226,7 @@ export const api = {
     code: string,
     entry: {
       playerName: string;
-      score: number;
-      maxScore: number;
-      scorePercent: number;
-      accuracyPercent: number;
+      answers: Array<{ questionId: string; selectedIndex: number }>;
       durationSeconds: number;
     }
   ): Promise<import('../types').FriendChallenge | null> {

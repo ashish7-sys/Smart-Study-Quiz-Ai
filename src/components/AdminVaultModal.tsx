@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { AdminStatusResponse, QuizFile, StudyProfileStats } from '../types';
 import { api } from '../services/api';
+import { exportFileCrossPlatform } from '../services/nativeFileExporter';
 
 interface AdminVaultModalProps {
   open: boolean;
@@ -122,16 +123,20 @@ export function AdminVaultModal({
     setError(null);
     try {
       const data = await api.exportDatabase(adminToken);
-      const blob = new Blob([JSON.stringify(data, null, 2)], {
-        type: 'application/json;charset=utf-8',
+      const filename = `studyvault-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const res = await exportFileCrossPlatform({
+        filename,
+        mimeType: 'application/json;charset=utf-8',
+        data: JSON.stringify(data, null, 2),
+        shareTitle: 'StudyVault Full Database Backup',
+        shareText: 'StudyQuiz AI backend database JSON backup',
+        saveToDownloads: true,
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `studyvault-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setNotice('Full database JSON backup downloaded.');
+      setNotice(
+        res.shared
+          ? `Database JSON backup ready (${res.filename}).`
+          : `Database JSON backup saved: ${res.filename}`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Export failed.');
     }
@@ -209,21 +214,23 @@ export function AdminVaultModal({
           </button>
         </div>
 
-        {/* Developer Contact & Live DB Summary */}
-        {status && (
+        {/* Developer Contact & Live DB Summary (shown only when unlocked) */}
+        {status && status.authenticated && status.stats && (
           <div className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                Developer Contact
-              </span>
-              <a
-                href={`mailto:${status.developerEmail}`}
-                className="font-mono font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                {status.developerEmail}
-              </a>
-            </div>
+            {status.developerEmail && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                  <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                  Developer Contact
+                </span>
+                <a
+                  href={`mailto:${status.developerEmail}`}
+                  className="font-mono font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  {status.developerEmail}
+                </a>
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
               <div>
                 <p className="text-slate-500 dark:text-slate-400">Quiz Files</p>

@@ -29,7 +29,7 @@ workflows:
           set -euo pipefail
           node scripts/bump-ci-version.mjs
 
-      - name: Install Node dependencies & build production web bundle
+      - name: Install Node dependencies, type-check & build production web bundle
         script: |
           set -euo pipefail
           if [ -f "package-lock.json" ]; then
@@ -37,6 +37,7 @@ workflows:
           else
             npm install --legacy-peer-deps
           fi
+          npm run lint
           npm run build
 
       - name: Initialize & sync Capacitor Android project
@@ -46,7 +47,24 @@ workflows:
             npx cap add android
           fi
           npx cap sync android
+          node --check scripts/setup-android-native.mjs
           node scripts/setup-android-native.mjs
+          for f in \
+            android/app/src/main/java/com/studyquiz/ai/HinataAssistActivity.java \
+            android/app/src/main/java/com/studyquiz/ai/HinataAssistantPlugin.java \
+            android/app/src/main/java/com/studyquiz/ai/HinataAssistantService.java \
+            android/app/src/main/java/com/studyquiz/ai/StudyAssistInteractionService.java \
+            android/app/src/main/java/com/studyquiz/ai/StudyAssistSessionService.java \
+            android/app/src/main/java/com/studyquiz/ai/GoogleAuthPlugin.java \
+            android/app/src/main/res/drawable-nodpi/chubby_hinata_sticker.png \
+            android/app/src/main/res/values/hinata_assist_styles.xml \
+            android/app/src/main/res/xml/assist_interaction_service.xml; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Missing required native Android file after setup: $f"
+              exit 1
+            fi
+          done
+          echo "Verified all native Android plugins, transparent assist overlay, and sticker assets."
 
       - name: Build Android Release APK via Gradle
         script: |
@@ -114,10 +132,8 @@ workflows:
               KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
               KEY_ALIAS="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS is required}"
               KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-            else
-              echo "WARNING: No permanent Codemagic keystore ('studyquiz') configured yet!"
-              echo "WARNING: Using an ephemeral keystore means Android cannot update an already-installed APK in-place without uninstalling first."
-              echo "Generating ephemeral PKCS12 release keystore for APK signing..."
+            elif [ "${ALLOW_EPHEMERAL_SIGNING:-false}" = "true" ]; then
+              echo "WARNING: ALLOW_EPHEMERAL_SIGNING=true — generating ephemeral PKCS12 keystore for non-production test APK."
               KEYSTORE_FILE="$WORK_DIR/studyquiz-release.keystore"
               KS_PASS="$(openssl rand -hex 16)"
               KEY_ALIAS="studyquiz_release"
@@ -132,6 +148,11 @@ workflows:
                 -keysize 2048 \
                 -validity 10000 \
                 -dname "CN=StudyQuiz AI, OU=Mobile, O=StudyQuiz, L=India, ST=India, C=IN"
+            else
+              echo "ERROR: Permanent release keystore ('studyquiz' / CM_KEYSTORE_PATH or ANDROID_KEYSTORE_BASE64) is missing!"
+              echo "Refusing to sign a production release APK with a random ephemeral key (breaks in-place APK upgrades and Firebase Google Sign-In SHA-1)."
+              echo "Configure the 'studyquiz' Android keystore in Codemagic Team/App settings (or set ALLOW_EPHEMERAL_SIGNING=true for throwaway debug tests)."
+              exit 1
             fi
 
             ALIGNED_APK="$RELEASE_DIR/app-release-aligned.apk"
@@ -168,13 +189,18 @@ workflows:
           TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-${GH_PAT:-}}}"
 
           if [ -z "$TOKEN" ]; then
+            if [ "${SKIP_GITHUB_RELEASE:-false}" = "true" ]; then
+              echo "SKIP_GITHUB_RELEASE=true — skipping GitHub Release publication."
+              exit 0
+            fi
             echo "-------------------------------------------------------------------"
-            echo "NOTICE: GITHUB_TOKEN is not set in Codemagic Environment Variables."
-            echo "To enable 100% automatic GitHub Release uploads (so older APKs pop up"
-            echo "the Update button right after every Codemagic build), add a variable"
-            echo "named GITHUB_TOKEN (with repo/Contents write scope) in Codemagic."
+            echo "ERROR: GITHUB_TOKEN is not set in Codemagic Environment Variables!"
+            echo "Refusing to silently succeed without publishing the GitHub Release"
+            echo "(otherwise installed APKs will never receive In-App Update popups)."
+            echo "Add GITHUB_TOKEN (Contents: Read & Write) in Codemagic env vars,"
+            echo "or set SKIP_GITHUB_RELEASE=true for non-release test builds."
             echo "-------------------------------------------------------------------"
-            exit 0
+            exit 1
           fi
 
           node -e '

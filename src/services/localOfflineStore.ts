@@ -98,6 +98,105 @@ export function resetGuestSessionStorage(): void {
   }
 }
 
+export function normalizeQuizQuestion(
+  raw: Partial<QuizQuestion> | null | undefined,
+  index = 0
+): QuizQuestion {
+  const now = new Date().toISOString();
+  const q = raw ?? {};
+  const rawOptions = Array.isArray(q.options) ? q.options : [];
+  const options: [string, string, string, string] = [
+    String(rawOptions[0] ?? 'Option A'),
+    String(rawOptions[1] ?? 'Option B'),
+    String(rawOptions[2] ?? 'Option C'),
+    String(rawOptions[3] ?? 'Option D'),
+  ];
+  const sr = q.spacedRepetition;
+  const correctIndex =
+    typeof q.correctIndex === 'number' && Number.isFinite(q.correctIndex)
+      ? Math.min(3, Math.max(0, Math.floor(q.correctIndex)))
+      : 0;
+
+  return {
+    id:
+      typeof q.id === 'string' && q.id.trim()
+        ? q.id.trim()
+        : `q-norm-${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 5)}`,
+    question: typeof q.question === 'string' ? q.question : '',
+    options,
+    correctIndex,
+    explanation: typeof q.explanation === 'string' ? q.explanation : '',
+    hint: typeof q.hint === 'string' ? q.hint : '',
+    importance: q.importance === 'high' ? 'high' : 'medium',
+    conceptTag: typeof q.conceptTag === 'string' && q.conceptTag.trim() ? q.conceptTag : 'General',
+    sourceLabel:
+      typeof q.sourceLabel === 'string' && q.sourceLabel.trim() ? q.sourceLabel : 'StudyQuiz AI',
+    sourceType: q.sourceType || 'notes',
+    flashcardFront:
+      typeof q.flashcardFront === 'string' && q.flashcardFront.trim()
+        ? q.flashcardFront
+        : typeof q.question === 'string'
+          ? q.question
+          : '',
+    flashcardBack:
+      typeof q.flashcardBack === 'string' && q.flashcardBack.trim()
+        ? q.flashcardBack
+        : options[correctIndex] || '',
+    isImportantFlashcard:
+      typeof q.isImportantFlashcard === 'boolean' ? q.isImportantFlashcard : undefined,
+    bookmarked: Boolean(q.bookmarked),
+    attempts: typeof q.attempts === 'number' && Number.isFinite(q.attempts) ? q.attempts : 0,
+    wrongCount:
+      typeof q.wrongCount === 'number' && Number.isFinite(q.wrongCount) ? q.wrongCount : 0,
+    skippedCount:
+      typeof q.skippedCount === 'number' && Number.isFinite(q.skippedCount) ? q.skippedCount : 0,
+    lastAnsweredCorrect:
+      typeof q.lastAnsweredCorrect === 'boolean' ? q.lastAnsweredCorrect : null,
+    spacedRepetition: {
+      intervalDays:
+        typeof sr?.intervalDays === 'number' && Number.isFinite(sr.intervalDays)
+          ? sr.intervalDays
+          : 1,
+      easeFactor:
+        typeof sr?.easeFactor === 'number' && Number.isFinite(sr.easeFactor) ? sr.easeFactor : 2.5,
+      repetitions:
+        typeof sr?.repetitions === 'number' && Number.isFinite(sr.repetitions) ? sr.repetitions : 0,
+      nextReviewAt:
+        typeof sr?.nextReviewAt === 'string' && sr.nextReviewAt.trim() ? sr.nextReviewAt : now,
+    },
+    createdAt: typeof q.createdAt === 'string' && q.createdAt.trim() ? q.createdAt : now,
+  };
+}
+
+export function normalizeQuizFile(raw: Partial<QuizFile>): QuizFile {
+  const now = new Date().toISOString();
+  return {
+    ...raw,
+    id:
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id
+        : `quiz-norm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : 'Untitled Study Quiz',
+    subject: typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject : 'General',
+    language: typeof raw.language === 'string' && raw.language.trim() ? raw.language : 'auto',
+    pinned: Boolean(raw.pinned),
+    captureCount:
+      typeof raw.captureCount === 'number' && Number.isFinite(raw.captureCount)
+        ? raw.captureCount
+        : 1,
+    bestScorePercent:
+      typeof raw.bestScorePercent === 'number' && Number.isFinite(raw.bestScorePercent)
+        ? raw.bestScorePercent
+        : null,
+    attemptHistory: Array.isArray(raw.attemptHistory) ? raw.attemptHistory : [],
+    questions: Array.isArray(raw.questions)
+      ? raw.questions.map((q, idx) => normalizeQuizQuestion(q, idx))
+      : [],
+    createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
+  };
+}
+
 export function loadLocalDb(): LocalOfflineDb {
   if (typeof window === 'undefined') return createBlankFreshDb();
 
@@ -137,7 +236,9 @@ export function loadLocalDb(): LocalOfflineDb {
         ...getDefaultOfflineSettings(),
         ...(parsed.settings ?? {}),
       },
-      quizzes: Array.isArray(parsed.quizzes) ? parsed.quizzes : [],
+      quizzes: Array.isArray(parsed.quizzes)
+        ? parsed.quizzes.filter(Boolean).map((q) => normalizeQuizFile(q))
+        : [],
       updatedAt:
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
@@ -173,7 +274,9 @@ export function syncServerSnapshotToLocal(payload: {
   if (Array.isArray(payload.quizzes)) {
     const merged = new Map<string, QuizFile>();
     for (const q of db.quizzes) merged.set(q.id, q);
-    for (const q of payload.quizzes) {
+    for (const rawQ of payload.quizzes) {
+      if (!rawQ) continue;
+      const q = normalizeQuizFile(rawQ);
       const existing = merged.get(q.id);
       if (
         !existing ||
@@ -231,7 +334,8 @@ export function computeLocalStats(db: LocalOfflineDb): StudyProfileStats {
         q.lastAnsweredCorrect === false ||
         ((q.skippedCount ?? 0) > 0 && q.lastAnsweredCorrect !== true);
       if (isWeak) weakQuestionsCount += 1;
-      if (new Date(q.spacedRepetition.nextReviewAt).getTime() <= nowMs) {
+      const nextReviewAt = q.spacedRepetition?.nextReviewAt;
+      if (!nextReviewAt || new Date(nextReviewAt).getTime() <= nowMs) {
         dueForReviewCount += 1;
       }
     }
@@ -668,13 +772,19 @@ export const localOfflineStore = {
   } {
     const raw = (payload && typeof payload === 'object' ? payload : {}) as Partial<LocalOfflineDb>;
     const current = loadLocalDb();
+    const normalizedQuizzes = Array.isArray(raw.quizzes)
+      ? (raw.quizzes as unknown[])
+          .filter((item): item is Partial<QuizFile> => Boolean(item) && typeof item === 'object')
+          .slice(0, 250)
+          .map((item) => normalizeQuizFile(item))
+      : current.quizzes;
     const restored: LocalOfflineDb = {
       ...current,
       userName: typeof raw.userName === 'string' ? raw.userName : current.userName,
       studentClass: typeof raw.studentClass === 'string' ? raw.studentClass : current.studentClass,
       streakDays: typeof raw.streakDays === 'number' ? raw.streakDays : current.streakDays,
       settings: raw.settings ? { ...current.settings, ...raw.settings } : current.settings,
-      quizzes: Array.isArray(raw.quizzes) ? raw.quizzes : current.quizzes,
+      quizzes: normalizedQuizzes,
       updatedAt: new Date().toISOString(),
     };
     saveLocalDb(restored);

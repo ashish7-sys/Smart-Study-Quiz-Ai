@@ -414,7 +414,7 @@ export function getAiRouterStatusSnapshot(): AiPoolRuntimeInfo[] {
 // 3. Gemini Client & Fallback Execution Engine
 // ---------------------------------------------------------------------------
 
-function getGeminiClient(): GoogleGenAI {
+export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
@@ -595,6 +595,23 @@ function buildStudentAcademicContext(studentClass?: string | null): string {
     '5. MATH & CHEMISTRY NOTATION (MANDATORY — NEVER WRITE RAW ^, _, OR $...$ LATEX): Always write powers/exponents, roots, units, ions, and chemical formulas using clean textbook Unicode characters directly. Examples: write x², x³, (a + b)² = a² + 2ab + b², 10⁻³, m/s², cm³, √2, π, θ, ×, ÷, ±, ≤, ≥, °C (NEVER x^2, 10^-3, m/s^2, or $x^2$). Write H₂O, CO₂, H₂SO₄, C₆H₁₂O₆, Ca(OH)₂, NaHCO₃, Fe³⁺, SO₄²⁻, 2H₂ + O₂ → 2H₂O (NEVER H2O, CO2, H2SO4, SO4^2-, or ->).',
   ].join('\n');
 }
+
+const RICH_FORMATTING_DIRECTIVE = [
+  'VISUAL RICH FORMATTING (USE INTELLIGENTLY & AUTOMATICALLY ON KEY POINTS — NEVER OVERUSE ON EVERY WORD):',
+  'You have special textbook-style formatting markers that render in bold, distinct colors, distinct fonts, highlights, and underlines. Decide smartly yourself which main points, formulas, rules, answers, or warnings deserve emphasis:',
+  '- **text** → Bold emphasis for important terms.',
+  '- ==text== → Highlight marker (glowing textbook highlight) for the single most crucial takeaway, final rule, or exam-winning fact.',
+  '- __text__ → Underline for key definitions, core principles, or crucial phrases students must remember.',
+  '- {{gold:text}} → Bold Gold/Amber in Display Font (best for main points, section keywords, exam tricks).',
+  '- {{cyan:text}} → Bold Cyan in Display Font (best for scientific/technical concepts & definitions).',
+  '- {{green:text}} → Bold Emerald Green in Display Font (best for the final correct answer or verified conclusion).',
+  '- {{pink:text}} → Bold Rose/Red in Display Font (best for common exam traps, exceptions, or "Do NOT confuse" warnings).',
+  '- {{purple:text}} → Bold Purple in Display Font (best for textbook chapters, author names, or memory mnemonics).',
+  '- {{formula:text}} → Distinct Monospace Formula Font pill (best for equations, chemical reactions, SI units, math laws).',
+  '- {{quote:text}} → Distinct Serif Italic Font (best for poem lines, literature quotes, or famous historical statements).',
+  '- Use ## Headings, bullet points (- ), numbered steps (1. ), and > Callout lines for quick exam tips.',
+  'RULE: Keep answers clean, scannable, and balanced — style only the genuinely important words/phrases so the answer looks like a topper’s color-coded study notes. Never output raw HTML tags like <span> or <font>.',
+].join('\n');
 
 function extractJsonObject(raw: string): string {
   const trimmed = raw.trim();
@@ -1620,6 +1637,7 @@ export async function explainQuestionFullWithRouter(
   const systemInstruction = [
     'You are an expert, friendly Indian Board, NCERT & Competitive Exam teacher.',
     buildStudentAcademicContext(input.studentClass),
+    RICH_FORMATTING_DIRECTIVE,
     'LANGUAGE RULE: Always respond in the EXACT SAME language as the question (or the student’s custom doubt). If the question is in Hindi (Devanagari), explain in clean Hindi (Devanagari). If the question is in English, explain in clear English. If in another language, match that language.',
   ].join('\n');
 
@@ -2018,10 +2036,63 @@ export interface StudyAiChatInput {
 export interface StudyAiChatResult {
   mode: 'chat' | 'quiz';
   reply: string;
+  chatTitle?: string;
   extracted?: ExtractionResult;
   modelUsed: string;
   modelLabel: string;
   poolUsed: ModelPoolId;
+}
+
+function sanitizeAiChatTitle(raw: string | undefined | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/^["'“”‘’*#\-:\s]+|["'“”‘’*#\-:\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length < 2) return undefined;
+  return cleaned.length > 52 ? `${cleaned.slice(0, 49).trimEnd()}…` : cleaned;
+}
+
+function extractAiChatTitleTag(rawText: string): { chatTitle?: string; cleanReply: string } {
+  const tagRegex = /^\s*\[\[\s*CHAT_TITLE\s*:\s*([^\]]+?)\s*\]\]\s*\r?\n?/i;
+  const match = rawText.match(tagRegex);
+  if (!match) {
+    return { cleanReply: rawText.trim() };
+  }
+  const chatTitle = sanitizeAiChatTitle(match[1]);
+  const cleanReply = rawText.replace(tagRegex, '').trim();
+  return { chatTitle, cleanReply: cleanReply || rawText.trim() };
+}
+
+async function generateFallbackChatTitle(
+  ai: GoogleGenAI,
+  userMessage: string,
+  assistantReply: string
+): Promise<string | undefined> {
+  try {
+    const prompt = [
+      'Generate a crisp, specific 2 to 5 word topic title for this student chat conversation.',
+      'Do NOT copy the user prompt verbatim. Pick a clean subject/concept title (like Gemini or ChatGPT sidebar titles), in the same script/language as the conversation.',
+      'Return ONLY the title text with no quotes, no markdown, and no punctuation at the end.',
+      `Student: ${userMessage.slice(0, 260)}`,
+      `Assistant: ${assistantReply.slice(0, 320)}`,
+    ].join('\n');
+    const resp = await withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      }),
+      6_000,
+      'gemini-4-hydrogen-title'
+    );
+    return sanitizeAiChatTitle(resp.text);
+  } catch {
+    return undefined;
+  }
 }
 
 function detectQuizCreationIntent(latestText: string, forceQuiz?: boolean): {
@@ -2169,6 +2240,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     return {
       mode: 'quiz',
       reply,
+      chatTitle: sanitizeAiChatTitle(extracted.suggestedTitle) || `${extracted.detectedSubject} Quiz`,
       extracted,
       modelUsed: extracted.modelUsed,
       modelLabel: extracted.modelLabel,
@@ -2181,11 +2253,13 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
   const systemInstruction = [
     `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
     buildStudentAcademicContext(input.studentClass),
+    RICH_FORMATTING_DIRECTIVE,
     'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, solve MCQs accurately with exact textbook/chapter/author citations when applicable, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
     'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You CAN create quizzes of ANY size up to 200 questions (e.g., 5, 10, 25, 50, or 100 questions) in a single saved CBT quiz using automatic multi-batch generation, and save them directly to My Quizzes and Others\' Quizzes. Never claim you are limited to only 5 questions.',
     'CONVERSATION RULE (CRITICAL): Always directly answer the user\'s LATEST question naturally in the SAME language/style they used (English, Hindi Devanagari, or Hinglish). NEVER simply repeat or translate your previous assistant message.',
     'If the student uploads a photo of a textbook page, diagram, or handwritten question, read it carefully and answer directly.',
     'CRITICAL ACCURACY CHECK: When given an MCQ or a poetic/literary line (like Hindi or English textbook poems/chapters), carefully check whether it comes from an NCERT or State Board textbook chapter (e.g. Bihar Board Godhuli, CBSE Kshitij/Kritika/Sparsh, UP Board, etc.) BEFORE answering. Never misclassify a textbook poem line as a generic proverb/idiom and never guess a wrong option with false confidence.',
+    'CHAT TITLE REQUIREMENT (MANDATORY): On the VERY FIRST LINE of your response, output a smart, specific 2-5 word topic title for this entire conversation wrapped strictly as [[CHAT_TITLE: Your Specific Topic Title]] (same language/script as the chat, e.g. [[CHAT_TITLE: Newton\'s Laws of Motion]] or [[CHAT_TITLE: प्रकाश संश्लेषण की प्रक्रिया]]). Do NOT simply copy the user\'s raw prompt words — summarize the actual topic concisely. Then put a blank line and write your normal helpful answer.',
   ].join('\n');
 
   const multiTurnContents = buildStructuredMultiTurnContents(cleanMessages, input.images);
@@ -2250,10 +2324,16 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
   }
 
   const routed = await runAcrossPools<string>(routingSteps);
+  const { chatTitle: taggedTitle, cleanReply } = extractAiChatTitleTag(routed.result);
+  let resolvedTitle = taggedTitle;
+  if (!resolvedTitle && cleanMessages.length <= 4) {
+    resolvedTitle = await generateFallbackChatTitle(ai, latestText, cleanReply);
+  }
 
   return {
     mode: 'chat',
-    reply: formatMathAndChemistry(routed.result),
+    reply: formatMathAndChemistry(cleanReply),
+    chatTitle: resolvedTitle,
     modelUsed: routed.modelUsed,
     modelLabel: routed.modelLabel,
     poolUsed: routed.poolUsed,
@@ -2595,5 +2675,947 @@ export async function generateStructuredQuizWithGemini(input: {
     detectedLanguage: effectiveLanguage,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 11. Video Link Study Analyzer (YouTube Native Multimodal + Auto-Chunked Long Videos up to 12h)
+// ---------------------------------------------------------------------------
+
+export type VideoStudyActionType =
+  | 'make_quiz'
+  | 'explain'
+  | 'important_questions'
+  | 'important_quiz'
+  | 'summarize';
+
+export type VideoQuestionCountModeType =
+  | '10'
+  | '20'
+  | '50'
+  | '70'
+  | '100'
+  | 'max'
+  | 'all_from_video'
+  | 'other';
+
+export const MAX_QUESTIONS_PER_VIDEO_QUIZ = 150;
+const MAX_TOTAL_VIDEO_QUESTIONS = 500;
+const LONG_VIDEO_SINGLE_PASS_LIMIT_SEC = 2700; // 45 minutes safely fits in 1 call
+const VIDEO_SEGMENT_DURATION_SEC = 2400; // 40-minute segments for multi-hour lectures (e.g. 7-hour marathon!)
+const MAX_SUPPORTED_VIDEO_DURATION_SEC = 12 * 3600; // Up to 12 hours via segmented videoMetadata
+
+export interface VideoImportantQuestionDraft {
+  id: string;
+  question: string;
+  answer: string;
+  reason: string;
+  conceptTag: string;
+  timestamp?: string;
+}
+
+export interface VideoQuizPartDraft {
+  partNumber: number;
+  totalParts: number;
+  title: string;
+  questions: IncomingQuestionDraft[];
+}
+
+export interface VideoStudyAnalysisOutput {
+  action: VideoStudyActionType;
+  videoUrl: string;
+  videoId: string | null;
+  sourceKind: 'youtube_native' | 'web_url_context';
+  videoTitle: string;
+  durationSeconds: number | null;
+  segmentsProcessed: number;
+  totalSegments: number;
+  detectedSubject: string;
+  detectedLanguage: string;
+  suggestedTitle: string;
+  summary: string;
+  topicsCovered: string[];
+  markdownContent?: string;
+  importantQuestions?: VideoImportantQuestionDraft[];
+  questions?: IncomingQuestionDraft[];
+  quizParts?: VideoQuizPartDraft[];
+  modelUsed: string;
+  modelLabel: string;
+}
+
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+
+  if (host === 'youtu.be') {
+    const id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+    return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+  }
+
+  if (
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com'
+  ) {
+    const vParam = parsed.searchParams.get('v')?.trim() ?? '';
+    if (/^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length >= 2 &&
+      ['shorts', 'live', 'embed', 'v'].includes(segments[0].toLowerCase()) &&
+      /^[a-zA-Z0-9_-]{11}$/.test(segments[1])
+    ) {
+      return segments[1];
+    }
+  }
+
+  return null;
+}
+
+function formatSecondsHhMmSs(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Fetches public YouTube video duration (lengthSeconds) & title strictly from YouTube's canonical watch URL
+ * for a pre-validated 11-character video ID (SSRF-safe).
+ */
+async function fetchYouTubePublicMetadata(
+  videoId: string
+): Promise<{ durationSeconds: number | null; title: string | null }> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return { durationSeconds: null, title: null };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; StudyQuizAI/1.0)',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!res.ok) return { durationSeconds: null, title: null };
+    const html = await res.text();
+    const lenMatch =
+      html.match(/"lengthSeconds":"(\d+)"/) ??
+      html.match(/"approxDurationMs":"(\d+)"/);
+    let durationSeconds: number | null = null;
+    if (lenMatch && lenMatch[1]) {
+      const rawNum = Number(lenMatch[1]);
+      if (Number.isFinite(rawNum) && rawNum > 0) {
+        durationSeconds = lenMatch[0].includes('approxDurationMs')
+          ? Math.round(rawNum / 1000)
+          : Math.round(rawNum);
+      }
+    }
+
+    let title: string | null = null;
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    if (titleMatch && titleMatch[1]) {
+      title = titleMatch[1]
+        .replace(/\s*-\s*YouTube\s*$/i, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .trim();
+    }
+    return { durationSeconds, title };
+  } catch {
+    return { durationSeconds: null, title: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function splitQuestionsIntoQuizParts(
+  questions: IncomingQuestionDraft[],
+  baseTitle: string,
+  maxPerQuiz = MAX_QUESTIONS_PER_VIDEO_QUIZ
+): VideoQuizPartDraft[] {
+  if (questions.length === 0) return [];
+  const totalParts = Math.ceil(questions.length / maxPerQuiz);
+  const parts: VideoQuizPartDraft[] = [];
+  for (let i = 0; i < totalParts; i += 1) {
+    const slice = questions.slice(i * maxPerQuiz, (i + 1) * maxPerQuiz);
+    parts.push({
+      partNumber: i + 1,
+      totalParts,
+      title: totalParts > 1 ? `${baseTitle} · Part ${i + 1}` : baseTitle,
+      questions: slice,
+    });
+  }
+  return parts;
+}
+
+export async function analyzeVideoLinkWithGemini(input: {
+  videoUrl: string;
+  action: VideoStudyActionType;
+  additionalComment?: string;
+  questionCount?: number;
+  questionMode?: VideoQuestionCountModeType;
+  studentClass?: string | null;
+  onProgress?: (message: string) => void;
+}): Promise<VideoStudyAnalysisOutput> {
+  const rawUrl = input.videoUrl.trim();
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Please paste a valid video URL starting with https:// (e.g., a YouTube link).');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('Only http:// or https:// video links are supported.');
+  }
+
+  const videoId = extractYouTubeVideoId(rawUrl);
+  const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : rawUrl;
+  const sourceKind: 'youtube_native' | 'web_url_context' = videoId
+    ? 'youtube_native'
+    : 'web_url_context';
+
+  const action = input.action;
+  const cleanComment = (input.additionalComment || '').trim().slice(0, 1000);
+  const questionMode: VideoQuestionCountModeType = input.questionMode ?? '20';
+  const isAllFromVideo = questionMode === 'all_from_video';
+  const isMaxMode = questionMode === 'max';
+
+  const targetTotalQuestions = isMaxMode
+    ? MAX_QUESTIONS_PER_VIDEO_QUIZ
+    : isAllFromVideo
+      ? MAX_TOTAL_VIDEO_QUESTIONS
+      : Math.min(
+          MAX_TOTAL_VIDEO_QUESTIONS,
+          Math.max(5, Math.round(input.questionCount || Number(questionMode) || 20))
+        );
+
+  const academicContext = buildStudentAcademicContext(input.studentClass);
+  const isQuizAction = action === 'make_quiz' || action === 'important_quiz';
+
+  // Step 1: Detect real YouTube duration & title so multi-hour lectures (e.g. 7-hour classes) are automatically chunked!
+  input.onProgress?.('Checking video duration & preparing AI analyzer...');
+  const ytMeta = videoId
+    ? await fetchYouTubePublicMetadata(videoId)
+    : { durationSeconds: null, title: null };
+  const durationSeconds = ytMeta.durationSeconds;
+
+  const segments: Array<{ startSec: number; endSec: number; label: string } | null> = [];
+  if (videoId && durationSeconds && durationSeconds > LONG_VIDEO_SINGLE_PASS_LIMIT_SEC) {
+    const cappedDuration = Math.min(durationSeconds, MAX_SUPPORTED_VIDEO_DURATION_SEC);
+    for (let start = 0; start < cappedDuration; start += VIDEO_SEGMENT_DURATION_SEC) {
+      const end = Math.min(cappedDuration, start + VIDEO_SEGMENT_DURATION_SEC);
+      // Avoid tiny <60s trailing slice by merging into previous segment
+      if (end - start < 90 && segments.length > 0) {
+        const last = segments[segments.length - 1]!;
+        last.endSec = end;
+        last.label = `${formatSecondsHhMmSs(last.startSec)} – ${formatSecondsHhMmSs(end)}`;
+      } else {
+        segments.push({
+          startSec: start,
+          endSec: end,
+          label: `${formatSecondsHhMmSs(start)} – ${formatSecondsHhMmSs(end)}`,
+        });
+      }
+    }
+  } else {
+    segments.push(null); // Single pass for short/medium videos (<= 45 min) or non-YouTube URLs
+  }
+
+  const totalSegments = segments.length;
+
+  const languageRule = cleanComment
+    ? 'LANGUAGE RULE: Follow any language instruction specified in the Student Additional Comment below. If no language is mentioned in the comment, match the exact primary teaching language used in the video (e.g., Hindi in Devanagari if taught in Hindi, English if taught in English, Hinglish if mixed).'
+    : 'LANGUAGE RULE: Match the exact primary teaching language used in the video (Hindi in natural Devanagari script if taught in Hindi, clear English if taught in English). Keep scientific symbols and chemical formulas standard.';
+
+  const commentSection = cleanComment
+    ? `\nSTUDENT ADDITIONAL COMMENT / SPECIAL INSTRUCTIONS (MUST OBEY CAREFULLY):\n"""\n${cleanComment}\n"""\n`
+    : '';
+
+  const ai = getGeminiClient();
+  const perCallTimeoutMs = 135_000;
+  const videoPriorityModels = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+  ];
+
+  // Helper to execute a single Gemini call (for either full short video or one timed segment of a multi-hour video)
+  const runVideoModelCall = async (
+    promptText: string,
+    seg: { startSec: number; endSec: number; label: string } | null
+  ): Promise<{ rawText: string; modelUsed: string; modelLabel: string }> => {
+    const routed = await runAcrossPools<string>([
+      {
+        pool: 'vision_quiz',
+        priorityIds: videoPriorityModels,
+        execute: async (spec) => {
+          if (videoId) {
+            const videoPartWithMeta: Record<string, unknown> = {
+              fileData: { fileUri: canonicalUrl },
+              videoMetadata: seg
+                ? {
+                    startOffset: `${seg.startSec}s`,
+                    endOffset: `${seg.endSec}s`,
+                    fps: 0.2,
+                  }
+                : {
+                    fps: 0.5,
+                  },
+            };
+            const videoPartPlain: Record<string, unknown> = {
+              fileData: { fileUri: canonicalUrl },
+            };
+
+            const config: Record<string, unknown> = {
+              responseMimeType: 'application/json',
+            };
+            if (spec.thinkingLevel && !/gemini-4/i.test(spec.id)) {
+              config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
+            }
+
+            try {
+              const response = await withTimeout(
+                ai.models.generateContent({
+                  model: spec.id,
+                  contents: { parts: [videoPartWithMeta, { text: promptText }] } as Parameters<
+                    typeof ai.models.generateContent
+                  >[0]['contents'],
+                  config,
+                }),
+                perCallTimeoutMs,
+                `${spec.id} (YouTube${seg ? ` ${seg.label}` : ''})`
+              );
+              const rawText = (response.text ?? '').trim();
+              if (!rawText) throw new Error(`${spec.id} returned an empty video analysis response.`);
+              return rawText;
+            } catch (primaryErr) {
+              const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+              // Retry cleanly without responseMimeType/thinkingConfig (keeping videoMetadata offsets for long videos!)
+              if (/json|mime|thinking|invalid_argument|400/i.test(msg)) {
+                const fallbackParts = seg
+                  ? [videoPartWithMeta, { text: promptText }]
+                  : [videoPartPlain, { text: promptText }];
+                const fallbackRes = await withTimeout(
+                  ai.models.generateContent({
+                    model: spec.id,
+                    contents: { parts: fallbackParts } as Parameters<
+                      typeof ai.models.generateContent
+                    >[0]['contents'],
+                  }),
+                  perCallTimeoutMs,
+                  `${spec.id} (YouTube fallback)`
+                );
+                const fallbackText = (fallbackRes.text ?? '').trim();
+                if (!fallbackText) throw primaryErr;
+                return fallbackText;
+              }
+              throw primaryErr;
+            }
+          } else {
+            const response = await withTimeout(
+              ai.models.generateContent({
+                model: spec.id,
+                contents: `${promptText}\n\nTarget Public Lecture/Video URL: ${canonicalUrl}`,
+                config: {
+                  tools: [{ urlContext: {} }, { googleSearch: {} }],
+                },
+              }),
+              perCallTimeoutMs,
+              `${spec.id} (URL context)`
+            );
+            const rawText = (response.text ?? '').trim();
+            if (!rawText) throw new Error(`${spec.id} could not read content from that URL.`);
+            return rawText;
+          }
+        },
+      },
+    ]);
+    return {
+      rawText: routed.result,
+      modelUsed: routed.modelUsed,
+      modelLabel: routed.modelLabel,
+    };
+  };
+
+  // Accumulators across all segments (works identically for 1-segment short videos & 11-segment 7-hour marathons!)
+  let detectedVideoTitle = ytMeta.title || '';
+  let detectedSubject = 'General';
+  let detectedLanguage = 'auto';
+  let suggestedTitle = '';
+  const allSummaries: string[] = [];
+  const allTopics = new Set<string>();
+  const allMarkdownSections: string[] = [];
+  const allImportantQuestions: VideoImportantQuestionDraft[] = [];
+  const allQuizDrafts: IncomingQuestionDraft[] = [];
+  let lastModelUsed = 'gemini-2.5-flash';
+  let lastModelLabel = 'Gemini 2.5 Flash';
+  let segmentsProcessed = 0;
+
+  // How many questions to ask per segment / batch (capped at 35 per single Gemini JSON call for rock-solid quality!)
+  const perSegmentQuota = isAllFromVideo
+    ? Math.min(35, Math.max(20, Math.ceil(60 / Math.max(1, totalSegments))))
+    : Math.min(35, Math.max(6, Math.ceil(targetTotalQuestions / Math.max(1, totalSegments))));
+
+  const buildPromptForCall = (
+    seg: { startSec: number; endSec: number; label: string } | null,
+    segIdx: number,
+    batchQuestionsNeeded: number,
+    alreadyHaveCount: number,
+    avoidList: string[]
+  ): string => {
+    const segScopeLine = seg
+      ? `SEGMENT SCOPE (PART ${segIdx + 1} OF ${totalSegments}): Focus strictly on the video segment from ${seg.label}. Analyze BOTH visual board/slides/on-screen questions AND spoken audio in this time range.`
+      : videoId
+        ? 'Analyze BOTH the visual content (blackboard/whiteboard writing, slides, on-screen questions, diagrams, formulas) AND the spoken audio lecture throughout the ENTIRE YouTube video from start to finish.'
+        : `Inspect the provided public lecture/video webpage URL (${canonicalUrl}) using URL context and search tools to identify every topic, concept, formula, and question taught in it.`;
+
+    const avoidBlock =
+      avoidList.length > 0
+        ? `\nDO NOT REPEAT OR PARAPHRASE ANY OF THESE ALREADY-CREATED QUESTIONS:\n${avoidList
+            .slice(-45)
+            .map((q, i) => `${i + 1}. ${q.slice(0, 120)}`)
+            .join('\n')}\n`
+        : '';
+
+    let actionDirective = '';
+    let jsonShapeInstruction = '';
+
+    if (action === 'make_quiz') {
+      actionDirective = [
+        `TASK: MAKE QUIZ (Comprehensive Video Quiz)`,
+        isAllFromVideo
+          ? `- Extract EVERY SINGLE question solved on screen/spoken by the teacher AND create MCQs for every core topic/formula taught in this ${seg ? 'segment' : 'video'} (aim for ${batchQuestionsNeeded} distinct, thorough MCQs here).`
+          : `- Create ${batchQuestionsNeeded} high-quality, non-duplicate MCQs from this ${seg ? 'segment' : 'video'} (${alreadyHaveCount} created so far toward ${targetTotalQuestions} total).`,
+        `- Prioritize actual questions solved on screen/spoken in the lecture first, then cover all key taught concepts, definitions, and formulas.`,
+        `- Every question MUST have exactly 4 plausible options, 1 objectively verified correctIndex (0-3), crisp explanation, hint, conceptTag, flashcardFront, and flashcardBack.`,
+        `- Mark isImportantFlashcard: true ONLY for the top 30-40% most exam-critical questions.`,
+      ].join('\n');
+
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+{
+  "videoTitle": "Exact or concise title of the lecture video",
+  "detectedSubject": "Subject name e.g. Physics, Chemistry, Biology, Mathematics, Hindi, History, General",
+  "detectedLanguage": "Hindi or English or Hinglish",
+  "suggestedTitle": "Concise 4-8 word quiz title",
+  "summary": "2 sentence overview of what this segment/video teaches",
+  "topicsCovered": ["Topic 1", "Topic 2"],
+  "questions": [
+    {
+      "question": "Clear exam-grade MCQ question",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanation": "Crisp 1-2 sentence explanation grounded in the video",
+      "hint": "Short clue without giving away the answer",
+      "importance": "high",
+      "isImportantFlashcard": true,
+      "importanceReason": "Short 2-5 word reason why it matters for exams",
+      "conceptTag": "Specific sub-topic from the video",
+      "flashcardFront": "Active recall prompt",
+      "flashcardBack": "Concise direct answer"
+    }
+  ]
+}`;
+    } else if (action === 'important_quiz') {
+      actionDirective = [
+        `TASK: QUIZ OF IMPORTANT QUESTIONS (High-Yield Exam Only)`,
+        `- Filter STRICTLY for ONLY the most important, high-yield, frequently asked board/competitive exam questions, formulas, exceptions, and numericals taught in this ${seg ? 'segment' : 'video'}.`,
+        `- Create ${batchQuestionsNeeded} high-yield MCQs (${alreadyHaveCount} created so far).`,
+        `- Set importance: "high" and isImportantFlashcard: true for EVERY question, with a crisp importanceReason.`,
+      ].join('\n');
+
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+{
+  "videoTitle": "Exact or concise title of the lecture video",
+  "detectedSubject": "Subject name",
+  "detectedLanguage": "Hindi or English or Hinglish",
+  "suggestedTitle": "Important Qs: <concise video topic>",
+  "summary": "2 sentence summary of the highest-yield exam areas",
+  "topicsCovered": ["High-yield topic 1", "High-yield topic 2"],
+  "questions": [
+    {
+      "question": "High-yield exam MCQ from the video",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanation": "Clear verified explanation",
+      "hint": "Short memory cue",
+      "importance": "high",
+      "isImportantFlashcard": true,
+      "importanceReason": "Why this question is high-yield for exams",
+      "conceptTag": "Specific concept name",
+      "flashcardFront": "Short recall question",
+      "flashcardBack": "Direct answer"
+    }
+  ]
+}`;
+    } else if (action === 'important_questions') {
+      actionDirective = [
+        `TASK: IMPORTANT QUESTIONS (Curated Exam Q&A Bank)`,
+        `- Extract the most important, high-yield questions and problems taught in this ${seg ? 'segment' : 'video'} (${seg ? '6 to 10' : '10 to 18'} crisp Q&As).`,
+        `- For each item, provide: clear question, complete accurate answer (with steps/formulas), why it is important (reason), conceptTag, and approximate timestamp.`,
+      ].join('\n');
+
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+{
+  "videoTitle": "Exact or concise title of the lecture video",
+  "detectedSubject": "Subject name",
+  "detectedLanguage": "Hindi or English or Hinglish",
+  "suggestedTitle": "Important Questions · <topic>",
+  "summary": "2 sentence overview of key exam focus areas",
+  "topicsCovered": ["Topic 1", "Topic 2"],
+  "importantQuestions": [
+    {
+      "question": "Important exam question from the video",
+      "answer": "Complete, clear, student-friendly answer with formulas/steps",
+      "reason": "Why this is important",
+      "conceptTag": "Sub-topic name",
+      "timestamp": "Optional mm:ss or hh:mm:ss timestamp"
+    }
+  ]
+}`;
+    } else if (action === 'explain') {
+      actionDirective = [
+        `TASK: FULL EXPLANATION OF THE ${seg ? `SEGMENT (${seg.label})` : 'VIDEO'}`,
+        `- Explain EVERY topic, concept, definition, formula, derivation, and question taught in this ${seg ? 'time segment' : 'video'} in a structured, crystal-clear, student-friendly way.`,
+        `- Organize with ## Headings, bullet points, step-by-step solved examples, formulas in clean Unicode, and rich semantic emphasis on key points.`,
+      ].join('\n');
+
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+{
+  "videoTitle": "Exact or concise title of the lecture video",
+  "detectedSubject": "Subject name",
+  "detectedLanguage": "Hindi or English or Hinglish",
+  "suggestedTitle": "Full Explanation · <topic>",
+  "summary": "2 sentence overview",
+  "topicsCovered": ["Topic 1", "Topic 2"],
+  "markdownContent": "## Topic Name\\nDetailed structured explanation..."
+}`;
+    } else {
+      actionDirective = [
+        `TASK: SUMMARIZE THE ${seg ? `SEGMENT (${seg.label})` : 'VIDEO'} (Crisp Revision Notes)`,
+        `- Produce crisp, high-retention revision notes: key concepts, formulas/definitions, questions solved + answers, and exam takeaways.`,
+      ].join('\n');
+
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+{
+  "videoTitle": "Exact or concise title of the lecture video",
+  "detectedSubject": "Subject name",
+  "detectedLanguage": "Hindi or English or Hinglish",
+  "suggestedTitle": "Summary · <topic>",
+  "summary": "2 sentence quick summary",
+  "topicsCovered": ["Topic 1", "Topic 2"],
+  "markdownContent": "## Key Takeaways\\n- ..."
+}`;
+    }
+
+    return [
+      'You are StudyQuiz AI — an expert Indian exam & school study mentor analyzing an educational video link.',
+      segScopeLine,
+      academicContext,
+      !isQuizAction ? RICH_FORMATTING_DIRECTIVE : '',
+      languageRule,
+      commentSection,
+      avoidBlock,
+      actionDirective,
+      jsonShapeInstruction,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  };
+
+  const ingestParsedSegment = (
+    rawText: string,
+    seg: { startSec: number; endSec: number; label: string } | null,
+    segIdx: number
+  ): number => {
+    let parsed: {
+      videoTitle?: string;
+      detectedSubject?: string;
+      detectedLanguage?: string;
+      suggestedTitle?: string;
+      summary?: string;
+      topicsCovered?: unknown;
+      markdownContent?: string;
+      importantQuestions?: Array<{
+        question?: string;
+        answer?: string;
+        reason?: string;
+        conceptTag?: string;
+        timestamp?: string;
+      }>;
+      questions?: Array<{
+        question?: string;
+        options?: string[];
+        correctIndex?: number;
+        explanation?: string;
+        hint?: string;
+        importance?: string;
+        isImportantFlashcard?: boolean;
+        importanceReason?: string;
+        conceptTag?: string;
+        flashcardFront?: string;
+        flashcardBack?: string;
+      }>;
+    } = {};
+
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(extractJsonObject(rawText));
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+
+    if (!parsedOk && (action === 'explain' || action === 'summarize')) {
+      const cleanText = formatMathAndChemistry(rawText.trim());
+      if (cleanText) {
+        const prefix = seg ? `## Part ${segIdx + 1} (${seg.label})\n\n` : '';
+        allMarkdownSections.push(`${prefix}${cleanText}`);
+        return 1;
+      }
+      return 0;
+    }
+
+    if (!parsedOk) return 0;
+
+    if (!detectedVideoTitle && parsed.videoTitle?.trim()) {
+      detectedVideoTitle = formatMathAndChemistry(parsed.videoTitle.trim()).slice(0, 130);
+    }
+    if (detectedSubject === 'General' && parsed.detectedSubject?.trim()) {
+      detectedSubject = parsed.detectedSubject.trim().slice(0, 60);
+    }
+    if (detectedLanguage === 'auto' && parsed.detectedLanguage?.trim()) {
+      detectedLanguage = parsed.detectedLanguage.trim().slice(0, 40);
+    }
+    if (!suggestedTitle && parsed.suggestedTitle?.trim()) {
+      suggestedTitle = formatMathAndChemistry(parsed.suggestedTitle.trim()).slice(0, 110);
+    }
+    if (parsed.summary?.trim()) {
+      allSummaries.push(formatMathAndChemistry(parsed.summary.trim()));
+    }
+    if (Array.isArray(parsed.topicsCovered)) {
+      for (const t of parsed.topicsCovered) {
+        const cleanT = formatMathAndChemistry(String(t ?? '').trim());
+        if (cleanT) allTopics.add(cleanT);
+      }
+    }
+
+    if (isQuizAction) {
+      const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions : [];
+      const mapped: IncomingQuestionDraft[] = rawQuestions
+        .filter(
+          (q) =>
+            typeof q?.question === 'string' &&
+            q.question.trim().length > 0 &&
+            Array.isArray(q.options) &&
+            q.options.length >= 4
+        )
+        .map((q) => {
+          const opts = q.options!
+            .slice(0, 4)
+            .map((o) => formatMathAndChemistry(String(o ?? '').trim())) as [
+            string,
+            string,
+            string,
+            string,
+          ];
+          const safeCorrect =
+            typeof q.correctIndex === 'number' &&
+            Number.isInteger(q.correctIndex) &&
+            q.correctIndex >= 0 &&
+            q.correctIndex <= 3
+              ? q.correctIndex
+              : 0;
+          const cleanQ = formatMathAndChemistry(q.question!.trim());
+          const isHigh = action === 'important_quiz' || q.importance === 'high';
+          return {
+            question: cleanQ,
+            options: opts,
+            correctIndex: safeCorrect,
+            explanation: formatMathAndChemistry(
+              (q.explanation || 'Grounded in the lecture video.').trim()
+            ),
+            hint: formatMathAndChemistry(
+              (q.hint || 'Recall the key concept taught in the video.').trim()
+            ),
+            importance: isHigh ? 'high' : 'medium',
+            isImportantFlashcard:
+              action === 'important_quiz' ? true : Boolean(q.isImportantFlashcard),
+            importanceReason: formatMathAndChemistry(
+              (
+                q.importanceReason ||
+                (action === 'important_quiz' ? 'High-Yield Video Question' : '')
+              ).trim()
+            ),
+            conceptTag: formatMathAndChemistry((q.conceptTag || detectedSubject).trim()),
+            sourceLabel: detectedVideoTitle || 'Lecture Video',
+            sourceType: 'video',
+            flashcardFront: formatMathAndChemistry((q.flashcardFront || cleanQ).trim()),
+            flashcardBack: formatMathAndChemistry((q.flashcardBack || opts[safeCorrect]).trim()),
+          };
+        });
+
+      const uniqueNew = deduplicateQuestions(allQuizDrafts, mapped);
+      allQuizDrafts.push(...uniqueNew);
+      return uniqueNew.length;
+    }
+
+    if (action === 'important_questions') {
+      const items = (Array.isArray(parsed.importantQuestions) ? parsed.importantQuestions : [])
+        .filter((item) => typeof item?.question === 'string' && item.question.trim().length > 0)
+        .map((item, idx) => ({
+          id: `vid-imp-${segIdx + 1}-${idx + 1}-${Date.now().toString(36)}`,
+          question: formatMathAndChemistry(item.question!.trim()),
+          answer: formatMathAndChemistry(
+            (item.answer || 'Refer to the core lecture explanation.').trim()
+          ),
+          reason: formatMathAndChemistry((item.reason || 'High-Yield Exam Topic').trim()),
+          conceptTag: formatMathAndChemistry((item.conceptTag || detectedSubject).trim()),
+          timestamp:
+            typeof item.timestamp === 'string' && item.timestamp.trim()
+              ? item.timestamp.trim()
+              : seg
+                ? seg.label
+                : undefined,
+        }));
+      allImportantQuestions.push(...items);
+      return items.length;
+    }
+
+    const md = formatMathAndChemistry((parsed.markdownContent || parsed.summary || '').trim());
+    if (md) {
+      const prefix = seg ? `## Part ${segIdx + 1} (${seg.label})\n\n` : '';
+      allMarkdownSections.push(`${prefix}${md}`);
+      return 1;
+    }
+    return 0;
+  };
+
+  // Step 2: Process every video segment (1 segment for short videos, multiple 40-min segments for multi-hour marathons!)
+  let lastSegmentError: unknown = null;
+  for (let segIdx = 0; segIdx < totalSegments; segIdx += 1) {
+    const seg = segments[segIdx];
+    if (isQuizAction && !isAllFromVideo && allQuizDrafts.length >= targetTotalQuestions) {
+      break;
+    }
+
+    const progressLabel = seg
+      ? `Analyzing Part ${segIdx + 1} of ${totalSegments} (${seg.label})...`
+      : `Analyzing lecture video with Gemini AI...`;
+    input.onProgress?.(progressLabel);
+
+    const remainingNeeded = isAllFromVideo
+      ? perSegmentQuota
+      : Math.max(5, Math.min(35, targetTotalQuestions - allQuizDrafts.length));
+
+    const promptText = buildPromptForCall(
+      seg,
+      segIdx,
+      totalSegments > 1 ? Math.min(perSegmentQuota, remainingNeeded) : Math.min(35, remainingNeeded),
+      allQuizDrafts.length,
+      allQuizDrafts.map((q) => q.question)
+    );
+
+    try {
+      const callRes = await runVideoModelCall(promptText, seg);
+      lastModelUsed = callRes.modelUsed;
+      lastModelLabel = callRes.modelLabel;
+      const added = ingestParsedSegment(callRes.rawText, seg, segIdx);
+      if (added > 0) {
+        segmentsProcessed += 1;
+      }
+      // Small breather between segments on long videos so free-tier RPM stays healthy
+      if (segIdx + 1 < totalSegments) {
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    } catch (err) {
+      lastSegmentError = err;
+      // If we already succeeded on earlier segments of a multi-hour video, keep partial progress instead of losing everything!
+      if (segmentsProcessed > 0) {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  // Step 3: For large requested quiz counts (e.g., 50, 70, 100, Max 150, Other 250+) on shorter videos,
+  // run clean follow-up non-duplicate batches until targetTotalQuestions is reached!
+  if (isQuizAction && !isAllFromVideo && allQuizDrafts.length > 0 && allQuizDrafts.length < targetTotalQuestions) {
+    let extraRound = 0;
+    const maxExtraRounds = Math.min(12, Math.ceil((targetTotalQuestions - allQuizDrafts.length) / 25) + 1);
+    while (allQuizDrafts.length < targetTotalQuestions && extraRound < maxExtraRounds) {
+      extraRound += 1;
+      const remaining = targetTotalQuestions - allQuizDrafts.length;
+      const batchAsk = Math.min(35, remaining);
+      const segForRound = segments[extraRound % totalSegments];
+      input.onProgress?.(
+        `Generating questions ${allQuizDrafts.length + 1}–${Math.min(
+          targetTotalQuestions,
+          allQuizDrafts.length + batchAsk
+        )} of ${targetTotalQuestions}...`
+      );
+      const promptText = buildPromptForCall(
+        segForRound,
+        extraRound % totalSegments,
+        batchAsk,
+        allQuizDrafts.length,
+        allQuizDrafts.map((q) => q.question)
+      );
+      try {
+        const callRes = await runVideoModelCall(promptText, segForRound);
+        lastModelUsed = callRes.modelUsed;
+        lastModelLabel = callRes.modelLabel;
+        const added = ingestParsedSegment(callRes.rawText, segForRound, extraRound % totalSegments);
+        if (added === 0) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      } catch {
+        // Keep all questions generated so far instead of discarding user's progress!
+        break;
+      }
+    }
+  }
+
+  const finalVideoTitle =
+    detectedVideoTitle ||
+    ytMeta.title ||
+    (videoId ? `YouTube Lecture (${videoId})` : parsedUrl.hostname);
+  const finalSuggestedTitle = suggestedTitle || finalVideoTitle.slice(0, 110);
+  const topicsList = [...allTopics].slice(0, 30);
+  const mergedSummary =
+    allSummaries.slice(0, 2).join(' ') ||
+    `Analyzed "${finalVideoTitle}"${totalSegments > 1 ? ` across ${segmentsProcessed}/${totalSegments} timed segments` : ''}.`;
+
+  if (isQuizAction) {
+    const trimmedQuestions = isAllFromVideo
+      ? allQuizDrafts.slice(0, MAX_TOTAL_VIDEO_QUESTIONS)
+      : allQuizDrafts.slice(0, targetTotalQuestions);
+
+    if (trimmedQuestions.length === 0) {
+      throw (
+        lastSegmentError ??
+        new Error(
+          'No quiz questions could be extracted from this link. Make sure the video is a public educational YouTube video and try again.'
+        )
+      );
+    }
+
+    if (action === 'make_quiz') {
+      enforceSelectiveFlashcardsOnDrafts(trimmedQuestions);
+    }
+
+    const quizParts = splitQuestionsIntoQuizParts(
+      trimmedQuestions,
+      finalSuggestedTitle,
+      MAX_QUESTIONS_PER_VIDEO_QUIZ
+    );
+
+    return {
+      action,
+      videoUrl: canonicalUrl,
+      videoId,
+      sourceKind,
+      videoTitle: finalVideoTitle,
+      durationSeconds,
+      segmentsProcessed: Math.max(1, segmentsProcessed),
+      totalSegments,
+      detectedSubject,
+      detectedLanguage,
+      suggestedTitle: finalSuggestedTitle,
+      summary:
+        quizParts.length > 1
+          ? `Generated ${trimmedQuestions.length} questions split cleanly into ${quizParts.length} quizzes (max ${MAX_QUESTIONS_PER_VIDEO_QUIZ} Qs each).`
+          : mergedSummary,
+      topicsCovered: topicsList,
+      questions: trimmedQuestions,
+      quizParts,
+      modelUsed: lastModelUsed,
+      modelLabel: lastModelLabel,
+    };
+  }
+
+  if (action === 'important_questions') {
+    if (allImportantQuestions.length === 0) {
+      throw (
+        lastSegmentError ??
+        new Error(
+          'Could not extract important questions from this video link. Please verify the video is public and try again.'
+        )
+      );
+    }
+    return {
+      action,
+      videoUrl: canonicalUrl,
+      videoId,
+      sourceKind,
+      videoTitle: finalVideoTitle,
+      durationSeconds,
+      segmentsProcessed: Math.max(1, segmentsProcessed),
+      totalSegments,
+      detectedSubject,
+      detectedLanguage,
+      suggestedTitle: finalSuggestedTitle,
+      summary: mergedSummary,
+      topicsCovered: topicsList,
+      importantQuestions: allImportantQuestions,
+      modelUsed: lastModelUsed,
+      modelLabel: lastModelLabel,
+    };
+  }
+
+  const combinedMarkdown = allMarkdownSections.join('\n\n---\n\n').trim();
+  if (!combinedMarkdown) {
+    throw (
+      lastSegmentError ??
+      new Error(
+        'AI could not generate lecture notes for this link. Please check that the video is public and try again.'
+      )
+    );
+  }
+
+  const partialNotice =
+    totalSegments > 1 && segmentsProcessed < totalSegments
+      ? `\n\n> **Note:** Covered ${segmentsProcessed} of ${totalSegments} segments before reaching free-tier rate limits. You can ask for any remaining timestamp range in Additional Comment!`
+      : '';
+
+  return {
+    action,
+    videoUrl: canonicalUrl,
+    videoId,
+    sourceKind,
+    videoTitle: finalVideoTitle,
+    durationSeconds,
+    segmentsProcessed: Math.max(1, segmentsProcessed),
+    totalSegments,
+    detectedSubject,
+    detectedLanguage,
+    suggestedTitle: finalSuggestedTitle,
+    summary: mergedSummary,
+    topicsCovered: topicsList,
+    markdownContent: `${combinedMarkdown}${partialNotice}`,
+    modelUsed: lastModelUsed,
+    modelLabel: lastModelLabel,
+  };
+}
+
+
 
 

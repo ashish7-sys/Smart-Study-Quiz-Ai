@@ -1939,6 +1939,75 @@ public class FloatingOverlayService extends Service {
             }
         }
 
+        private SweepGradient cachedNormalSweep;
+        private SweepGradient cachedSavedSweep;
+        private LinearGradient cachedNormalBeam;
+        private LinearGradient cachedSavedBeam;
+        private final Matrix beamMatrix = new Matrix();
+        private float cachedBeamH = 0f;
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (w <= 0 || h <= 0) return;
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float radius = Math.min(w, h) / 2f - dp(4);
+            float innerRadius = Math.max(dp(10), radius - dp(1.5f));
+            cachedBeamH = Math.max(1f, innerRadius * 0.42f);
+
+            cachedNormalSweep = new SweepGradient(
+                cx,
+                cy,
+                new int[] {
+                    Color.parseColor("#F3E8FF"),
+                    Color.parseColor("#67E8F9"),
+                    Color.parseColor("#C084FC"),
+                    Color.parseColor("#FFFFFF"),
+                    Color.parseColor("#818CF8"),
+                    Color.parseColor("#F3E8FF"),
+                },
+                null
+            );
+            cachedSavedSweep = new SweepGradient(
+                cx,
+                cy,
+                new int[] {
+                    Color.parseColor("#34D399"),
+                    Color.parseColor("#67E8F9"),
+                    Color.parseColor("#FFFFFF"),
+                    Color.parseColor("#34D399"),
+                },
+                null
+            );
+            cachedNormalBeam = new LinearGradient(
+                0f,
+                0f,
+                0f,
+                cachedBeamH,
+                new int[] {
+                    Color.TRANSPARENT,
+                    Color.argb(115, 165, 243, 252),
+                    Color.TRANSPARENT,
+                },
+                null,
+                Shader.TileMode.CLAMP
+            );
+            cachedSavedBeam = new LinearGradient(
+                0f,
+                0f,
+                0f,
+                cachedBeamH,
+                new int[] {
+                    Color.TRANSPARENT,
+                    Color.argb(125, 110, 231, 183),
+                    Color.TRANSPARENT,
+                },
+                null,
+                Shader.TileMode.CLAMP
+            );
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
@@ -1983,32 +2052,22 @@ public class FloatingOverlayService extends Service {
                 destRect.set(cx - innerRadius, cy - innerRadius, cx + innerRadius, cy + innerRadius);
                 canvas.drawBitmap(activeBitmap, null, destRect, bitmapPaint);
 
-                // Subtle translucent Byakugan chakra scan sweep gliding over Hinata while recording
-                if (scanningActive) {
-                    float beamH = innerRadius * 0.42f;
-                    float beamTop = (cy - innerRadius - beamH) + (innerRadius * 2f + beamH * 2f) * scanBeamPhase;
-                    scanBeamPaint.setShader(
-                        new LinearGradient(
-                            cx,
+                // Subtle translucent Byakugan chakra scan sweep gliding over Hinata while recording (zero per-frame allocations)
+                if (scanningActive && cachedBeamH > 0f) {
+                    float beamTop = (cy - innerRadius - cachedBeamH) + (innerRadius * 2f + cachedBeamH * 2f) * scanBeamPhase;
+                    LinearGradient beamShader = savedPulse ? cachedSavedBeam : cachedNormalBeam;
+                    if (beamShader != null) {
+                        beamMatrix.setTranslate(0f, beamTop);
+                        beamShader.setLocalMatrix(beamMatrix);
+                        scanBeamPaint.setShader(beamShader);
+                        canvas.drawRect(
+                            cx - innerRadius,
                             beamTop,
-                            cx,
-                            beamTop + beamH,
-                            new int[] {
-                                Color.TRANSPARENT,
-                                savedPulse ? Color.argb(125, 110, 231, 183) : Color.argb(115, 165, 243, 252),
-                                Color.TRANSPARENT,
-                            },
-                            null,
-                            Shader.TileMode.CLAMP
-                        )
-                    );
-                    canvas.drawRect(
-                        cx - innerRadius,
-                        beamTop,
-                        cx + innerRadius,
-                        beamTop + beamH,
-                        scanBeamPaint
-                    );
+                            cx + innerRadius,
+                            beamTop + cachedBeamH,
+                            scanBeamPaint
+                        );
+                    }
                 }
 
                 canvas.restoreToCount(saveCount);
@@ -2021,29 +2080,12 @@ public class FloatingOverlayService extends Service {
 
             // Outer ring: Luminous rotating Byakugan chakra ring when active, calm lavender rim when paused
             if (scanningActive) {
-                SweepGradient sweep = new SweepGradient(
-                    cx,
-                    cy,
-                    savedPulse
-                        ? new int[] {
-                            Color.parseColor("#34D399"),
-                            Color.parseColor("#67E8F9"),
-                            Color.parseColor("#FFFFFF"),
-                            Color.parseColor("#34D399"),
-                        }
-                        : new int[] {
-                            Color.parseColor("#F3E8FF"),
-                            Color.parseColor("#67E8F9"),
-                            Color.parseColor("#C084FC"),
-                            Color.parseColor("#FFFFFF"),
-                            Color.parseColor("#818CF8"),
-                            Color.parseColor("#F3E8FF"),
-                        },
-                    null
-                );
-                sweepMatrix.setRotate(ringAngle, cx, cy);
-                sweep.setLocalMatrix(sweepMatrix);
-                ringPaint.setShader(sweep);
+                SweepGradient sweep = savedPulse ? cachedSavedSweep : cachedNormalSweep;
+                if (sweep != null) {
+                    sweepMatrix.setRotate(ringAngle, cx, cy);
+                    sweep.setLocalMatrix(sweepMatrix);
+                    ringPaint.setShader(sweep);
+                }
                 ringPaint.setStrokeWidth(dp(savedPulse ? 3.5f : 2.8f));
             } else {
                 ringPaint.setShader(null);

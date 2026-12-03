@@ -37,6 +37,7 @@ import {
 } from '../data/curriculumCatalog';
 import { api } from '../services/api';
 import { isNativeCapacitorApp } from '../firebase';
+import { nativeHinataAssistant } from '../services/nativeHinataAssistant';
 import { compressImageFile, extractKeyFramesFromVideoFile } from '../utils/mediaCapture';
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
 import {
@@ -183,9 +184,18 @@ export function StudyCaptureWorkspace({
 
   const openCameraCapture = async () => {
     setCameraError(null);
-    // In Capacitor Android APK, open native Android camera directly inside the tap gesture
-    // so WebView never blocks async getUserMedia fallback or loses autofocus/flash.
-    if (isNativeCapacitorApp() || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    // In Capacitor Android APK, request CAMERA just-in-time if skipped on first launch,
+    // then open the native Android camera directly so autofocus/flash work reliably.
+    if (isNativeCapacitorApp()) {
+      const granted = await nativeHinataAssistant.requestCameraPermission();
+      if (!granted) {
+        setCameraError('Camera permission is required to scan study pages. Please allow Camera access and try again.');
+        return;
+      }
+      cameraFileInputRef.current?.click();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       cameraFileInputRef.current?.click();
       return;
     }
@@ -649,7 +659,7 @@ export function StudyCaptureWorkspace({
       <input
         ref={filesInputRef}
         type="file"
-        accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,image/*"
+        accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv,image/*,*/*"
         multiple
         className="hidden"
         onChange={(e) => {
@@ -659,7 +669,7 @@ export function StudyCaptureWorkspace({
       />
 
       {/* ANDROID-NATIVE TOP HEADER BAR (Matches Reference Design) */}
-      <header className="sticky top-0 z-30 border-b border-rose-500/20 bg-[#07020a]/90 px-4 py-3 backdrop-blur-xl">
+      <header className="sticky top-0 z-30 border-b border-rose-500/20 bg-[#07020a]/90 px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3 backdrop-blur-xl">
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <button

@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { AlertCircle, Bell, Check, Cloud, Loader2, Menu, X } from 'lucide-react';
 import type {
   AiChatMessage,
+  AiChatSession,
   AppSettings,
   ExtractionQueueItem,
   FriendChallenge,
@@ -15,8 +16,11 @@ import type {
   WorkspaceTab,
 } from './types';
 import { api, getActiveApiBaseUrl } from './services/api';
+import { exportFileCrossPlatform } from './services/nativeFileExporter';
 import {
   localOfflineStore,
+  normalizeQuizFile,
+  normalizeQuizQuestion,
   resetGuestSessionStorage,
   setActiveStorageUser,
   syncServerSnapshotToLocal,
@@ -26,6 +30,11 @@ import {
   nativeFloatingOverlay,
   type NativeCapturedFrame,
 } from './services/nativeFloatingOverlay';
+import {
+  isFirstLaunchPermissionsDoneLocally,
+  isNativeHinataAssistantAvailable,
+  nativeHinataAssistant,
+} from './services/nativeHinataAssistant';
 import {
   auth,
   completeGoogleAuthCallbackUrl,
@@ -61,22 +70,72 @@ import {
   FloatingScanStatusBar,
 } from './components/FloatingQuestionFinder';
 import { MyQuizzesView } from './components/MyQuizzesView';
-import { StudyCaptureWorkspace } from './components/StudyCaptureWorkspace';
-import { QuizRunner } from './components/QuizRunner';
-import { FlashcardsView } from './components/FlashcardsView';
-import { WeakBankView } from './components/WeakBankView';
-import { AnalyticsDashboard } from './components/AnalyticsDashboard';
-import { SettingsView } from './components/SettingsView';
-import { AdminVaultModal } from './components/AdminVaultModal';
+import {
+  getTrackedBackgroundJobs,
+  loadChatSessions,
+  loadPersistedChatMessages,
+  markBackgroundJobApplied,
+  onBackgroundJobCompleted,
+  saveCachedFullExplain,
+  saveCachedTutorReply,
+  saveChatSessions,
+  saveLastVideoStudyResult,
+  savePersistedChatMessages,
+  setBackgroundJobUserScope,
+  syncBackgroundJobsNow,
+  type TrackedBackgroundJob,
+} from './services/backgroundJobs';
 import { FirstRunNameModal } from './components/FirstRunNameModal';
 import { StudyQuizLogoMark } from './components/MascotAndIcons';
-import { AiStudyChatView } from './components/AiStudyChatView';
-import { QuizPerformanceModal } from './components/QuizPerformanceModal';
 import { AuthWelcomeScreen } from './components/AuthWelcomeScreen';
-import { MobileGoogleAuthBridge } from './components/MobileGoogleAuthBridge';
 import { StudyQuizLoadingScreen } from './components/StudyQuizLoadingScreen';
-import { AppUpdateModal } from './components/AppUpdateModal';
 import ProfileAvatar from './components/ProfileAvatar';
+
+// Code-split heavy secondary views & modals to reduce initial WebView cold-boot JS parse time (AUD-017)
+const StudyCaptureWorkspace = lazy(() =>
+  import('./components/StudyCaptureWorkspace').then((m) => ({ default: m.StudyCaptureWorkspace }))
+);
+const VideoLinkStudyView = lazy(() =>
+  import('./components/VideoLinkStudyView').then((m) => ({ default: m.VideoLinkStudyView }))
+);
+const QuizRunner = lazy(() =>
+  import('./components/QuizRunner').then((m) => ({ default: m.QuizRunner }))
+);
+const FlashcardsView = lazy(() =>
+  import('./components/FlashcardsView').then((m) => ({ default: m.FlashcardsView }))
+);
+const WeakBankView = lazy(() =>
+  import('./components/WeakBankView').then((m) => ({ default: m.WeakBankView }))
+);
+const AnalyticsDashboard = lazy(() =>
+  import('./components/AnalyticsDashboard').then((m) => ({ default: m.AnalyticsDashboard }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const AiStudyChatView = lazy(() =>
+  import('./components/AiStudyChatView').then((m) => ({ default: m.AiStudyChatView }))
+);
+const AdminVaultModal = lazy(() =>
+  import('./components/AdminVaultModal').then((m) => ({ default: m.AdminVaultModal }))
+);
+const QuizPerformanceModal = lazy(() =>
+  import('./components/QuizPerformanceModal').then((m) => ({ default: m.QuizPerformanceModal }))
+);
+const AppUpdateModal = lazy(() =>
+  import('./components/AppUpdateModal').then((m) => ({ default: m.AppUpdateModal }))
+);
+const MobileGoogleAuthBridge = lazy(() =>
+  import('./components/MobileGoogleAuthBridge').then((m) => ({ default: m.MobileGoogleAuthBridge }))
+);
+const HinataLiveAssistant = lazy(() =>
+  import('./components/HinataLiveAssistant').then((m) => ({ default: m.HinataLiveAssistant }))
+);
+const FirstLaunchPermissionsModal = lazy(() =>
+  import('./components/FirstLaunchPermissionsModal').then((m) => ({
+    default: m.FirstLaunchPermissionsModal,
+  }))
+);
 import { APP_VERSION_NAME } from './config/appVersion';
 import {
   checkForAppUpdate,
@@ -266,11 +325,257 @@ function StudyQuizMainApp() {
   // Background extraction queue
   const [queue, setQueue] = useState<ExtractionQueueItem[]>([]);
 
-  // Gemini-style AI Study Chat state (preserved across tab switches)
-  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
+  // Gemini-style AI Study Chat state + multi-session Old Chats History (persisted per user!)
+  const [chatSessions, setChatSessions] = useState<AiChatSession[]>(() =>
+    loadChatSessions('guest')
+  );
+  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(() => {
+    const initial = loadChatSessions('guest');
+    return initial[0]?.id ?? null;
+  });
+  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>(() => {
+    const initial = loadChatSessions('guest');
+    return initial[0]?.messages ?? loadPersistedChatMessages('guest');
+  });
+
+  // Sync persisted chat history & background job scope whenever Firebase user changes
+  useEffect(() => {
+    const scope = firebaseUser?.uid || 'guest';
+    setBackgroundJobUserScope(firebaseUser?.uid ?? null);
+    const loadedSessions = loadChatSessions(scope);
+    setChatSessions(loadedSessions);
+    if (loadedSessions.length > 0) {
+      setActiveChatSessionId(loadedSessions[0].id);
+      setChatMessages(loadedSessions[0].messages);
+    } else {
+      setActiveChatSessionId(null);
+      setChatMessages([]);
+    }
+    void syncBackgroundJobsNow();
+  }, [firebaseUser?.uid]);
+
+  // Keep active chat session synchronized into Old Chats History whenever messages change
+  useEffect(() => {
+    const scope = firebaseUser?.uid || 'guest';
+    savePersistedChatMessages(scope, chatMessages);
+    if (chatMessages.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const targetId =
+      activeChatSessionId ||
+      `chat-sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    if (!activeChatSessionId) {
+      setActiveChatSessionId(targetId);
+    }
+
+    setChatSessions((prev) => {
+      const idx = prev.findIndex((s) => s.id === targetId);
+      const existingSession = idx >= 0 ? prev[idx] : undefined;
+      // Pick the latest AI-decided topic title from assistant turns (never overwrite with raw prompt letters)
+      const latestAiTitle = [...chatMessages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && typeof m.chatTitle === 'string' && m.chatTitle.trim().length > 1)
+        ?.chatTitle?.trim();
+      const quizSuggestedTitle = [...chatMessages]
+        .reverse()
+        .find((m) => m.createdQuiz?.title)?.createdQuiz?.title;
+      const resolvedAiTitle = latestAiTitle || existingSession?.aiTitle || quizSuggestedTitle;
+      const displayTitle =
+        resolvedAiTitle ||
+        (existingSession?.title && existingSession.title !== 'New Study Chat'
+          ? existingSession.title
+          : 'New Study Chat');
+
+      const nextSession: AiChatSession = {
+        id: targetId,
+        title: displayTitle,
+        ...(resolvedAiTitle ? { aiTitle: resolvedAiTitle } : {}),
+        messages: chatMessages,
+        createdAt: existingSession ? existingSession.createdAt : chatMessages[0]?.timestamp || nowIso,
+        updatedAt: chatMessages[chatMessages.length - 1]?.timestamp || nowIso,
+      };
+      const updated =
+        idx >= 0
+          ? [nextSession, ...prev.filter((s) => s.id !== targetId)]
+          : [nextSession, ...prev];
+      const trimmed = updated.slice(0, 40);
+      saveChatSessions(scope, trimmed);
+      return trimmed;
+    });
+  }, [firebaseUser?.uid, chatMessages, activeChatSessionId]);
+
+  const handleNewChatSession = useCallback(() => {
+    setActiveChatSessionId(null);
+    setChatMessages([]);
+  }, []);
+
+  const handleSelectChatSession = useCallback(
+    (sessionId: string) => {
+      const target = chatSessions.find((s) => s.id === sessionId);
+      if (!target) return;
+      setActiveChatSessionId(target.id);
+      setChatMessages(target.messages);
+    },
+    [chatSessions]
+  );
+
+  const handleDeleteChatSession = useCallback(
+    (sessionId: string) => {
+      const scope = firebaseUser?.uid || 'guest';
+      setChatSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== sessionId);
+        saveChatSessions(scope, remaining);
+        if (activeChatSessionId === sessionId) {
+          if (remaining.length > 0) {
+            setActiveChatSessionId(remaining[0].id);
+            setChatMessages(remaining[0].messages);
+          } else {
+            setActiveChatSessionId(null);
+            setChatMessages([]);
+          }
+        }
+        return remaining;
+      });
+    },
+    [firebaseUser?.uid, activeChatSessionId]
+  );
+
+  // Global Background AI Task Reconciler: runs on boot, online reconnect, app resume, and while jobs are active
+  useEffect(() => {
+    void syncBackgroundJobsNow();
+
+    const handleResumeOrOnline = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void syncBackgroundJobsNow();
+    };
+
+    window.addEventListener('online', handleResumeOrOnline);
+    document.addEventListener('visibilitychange', handleResumeOrOnline);
+
+    const pollTimer = window.setInterval(() => {
+      const hasRunning = getTrackedBackgroundJobs().some((j) => j.status === 'running');
+      if (hasRunning && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        void syncBackgroundJobsNow();
+      }
+    }, 5000);
+
+    return () => {
+      window.removeEventListener('online', handleResumeOrOnline);
+      document.removeEventListener('visibilitychange', handleResumeOrOnline);
+      window.clearInterval(pollTimer);
+    };
+  }, []);
 
   // Floating AI Question Finder & Live Screen Capture State
   const [orbVisible, setOrbVisible] = useState(false);
+
+  // Independent Hinata Live Assistant State (100% separate from Question Finder!)
+  const [hinataAssistantOpen, setHinataAssistantOpen] = useState(false);
+  const [hinataAssistantMinimized, setHinataAssistantMinimized] = useState(false);
+  const [firstLaunchPermsOpen, setFirstLaunchPermsOpen] = useState(false);
+  const [hinataPendingScreenImage, setHinataPendingScreenImage] = useState<{
+    imageBase64: string;
+    mimeType: 'image/jpeg' | 'image/png';
+    autoOpenCropper?: boolean;
+  } | null>(null);
+
+  // Sync backend URL & trigger one-time First-Launch Permissions setup on Android APK (asks ONCE, never again)
+  useEffect(() => {
+    if (!isNativeHinataAssistantAvailable()) return;
+    let cancelled = false;
+    const baseUrl = getActiveApiBaseUrl();
+    if (baseUrl) {
+      void nativeHinataAssistant.setApiBaseUrl(baseUrl);
+    }
+    if (isFirstLaunchPermissionsDoneLocally()) return;
+
+    void (async () => {
+      const st = await nativeHinataAssistant.getStatus();
+      if (cancelled) return;
+      if (st.permissionsSetupDone) {
+        await nativeHinataAssistant.markPermissionsSetupDone();
+        return;
+      }
+      const everythingAlreadyGranted = Boolean(
+        st.hasCameraPermission &&
+          st.hasMicrophonePermission &&
+          st.hasNotificationPermission &&
+          st.hasOverlayPermission &&
+          st.isDefaultAssistant
+      );
+      if (everythingAlreadyGranted) {
+        await nativeHinataAssistant.markPermissionsSetupDone();
+      } else {
+        setFirstLaunchPermsOpen(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeHinataAssistantAvailable()) return;
+    let active = true;
+    const handles: Array<{ remove: () => Promise<void> }> = [];
+
+    const checkPendingAssist = async () => {
+      const pending = await nativeHinataAssistant.consumePendingAssistLaunch();
+      if (!active || !pending.launchedFromAssist) return;
+      setHinataAssistantMinimized(false);
+      setHinataAssistantOpen(true);
+      if (pending.hasScreenshot && pending.imageBase64) {
+        setHinataPendingScreenImage({
+          imageBase64: pending.imageBase64,
+          mimeType: pending.mimeType || 'image/jpeg',
+          autoOpenCropper: true,
+        });
+      }
+    };
+
+    void checkPendingAssist();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingAssist();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    void (async () => {
+      const h1 = await nativeHinataAssistant.onOpenSheet(() => {
+        if (!active) return;
+        setHinataAssistantMinimized(false);
+        setHinataAssistantOpen(true);
+      });
+      if (h1) handles.push(h1);
+
+      const h2 = await nativeHinataAssistant.onScreenSelected((ev) => {
+        if (!active || !ev?.imageBase64) return;
+        setHinataAssistantMinimized(false);
+        setHinataAssistantOpen(true);
+        setHinataPendingScreenImage({
+          imageBase64: ev.imageBase64,
+          mimeType: ev.mimeType || 'image/jpeg',
+          autoOpenCropper: ev.source === 'assist_screenshot',
+        });
+      });
+      if (h2) handles.push(h2);
+
+      const h3 = await nativeHinataAssistant.onStickerClosed(() => {
+        if (!active) return;
+        setHinataAssistantMinimized(false);
+        setHinataAssistantOpen(false);
+      });
+      if (h3) handles.push(h3);
+    })();
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+      handles.forEach((h) => void h.remove());
+    };
+  }, []);
   const [finderPermissionOpen, setFinderPermissionOpen] = useState(false);
   const [showFinderTooltip, setShowFinderTooltip] = useState(() => {
     if (typeof window === 'undefined') return true;
@@ -776,16 +1081,19 @@ function StudyQuizMainApp() {
     let totalAttempts = 0;
 
     for (const quiz of own) {
-      totalAttempts += quiz.attemptHistory.length;
-      for (const q of quiz.questions) {
+      totalAttempts += Array.isArray(quiz.attemptHistory) ? quiz.attemptHistory.length : 0;
+      const safeQuestions = Array.isArray(quiz.questions) ? quiz.questions : [];
+      for (const q of safeQuestions) {
+        if (!q) continue;
         totalQuestions += 1;
         if (q.bookmarked) bookmarkedCount += 1;
         const isWeak =
           q.lastAnsweredCorrect === false ||
           ((q.skippedCount ?? 0) > 0 && q.lastAnsweredCorrect !== true);
         if (isWeak) weakQuestionsCount += 1;
-        if (q.lastAnsweredCorrect === true && q.attempts > 0) masteredCount += 1;
-        if (new Date(q.spacedRepetition.nextReviewAt).getTime() <= nowMs) {
+        if (q.lastAnsweredCorrect === true && (q.attempts ?? 0) > 0) masteredCount += 1;
+        const nextReviewAt = q.spacedRepetition?.nextReviewAt;
+        if (!nextReviewAt || new Date(nextReviewAt).getTime() <= nowMs) {
           dueFlashcardsCount += 1;
         }
       }
@@ -922,11 +1230,16 @@ function StudyQuizMainApp() {
     }
   }, [loadIsolatedWorkspaceForUser]);
 
+  const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
+  const [verifyBannerBusy, setVerifyBannerBusy] = useState<'check' | 'resend' | null>(null);
+  const [verifyBannerMsg, setVerifyBannerMsg] = useState<string | null>(null);
+
   const handleCheckEmailVerified = useCallback(async (): Promise<boolean> => {
     const refreshed = await reloadCurrentUser();
     if (refreshed) {
       setFirebaseUser({ ...refreshed } as FirebaseUser);
       if (refreshed.emailVerified) {
+        setVerifyBannerMsg(null);
         pushNotification('Email Verified', 'Firebase Cloud Sync is now active!');
         return true;
       }
@@ -943,7 +1256,8 @@ function StudyQuizMainApp() {
     [mergedQuizzes, activeQuizId]
   );
 
-  const upsertQuizInState = useCallback((updated: QuizFile) => {
+  const upsertQuizInState = useCallback((rawUpdated: QuizFile) => {
+    const updated = normalizeQuizFile(rawUpdated);
     // Synchronously update quizzesRef first so sequential screen frames immediately see new questions
     const currentList = quizzesRef.current;
     const nextList = currentList.some((q) => q.id === updated.id)
@@ -961,6 +1275,264 @@ function StudyQuizMainApp() {
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     });
   }, []);
+
+  // Absorb background jobs that finished on the server while the user had closed the app or turned off internet
+  useEffect(() => {
+    return onBackgroundJobCompleted((job: TrackedBackgroundJob) => {
+      const res = job.result as Record<string, unknown> | undefined;
+      if (!res) {
+        markBackgroundJobApplied(job.id);
+        return;
+      }
+
+      if (job.kind === 'chat') {
+        const rawQuiz = res.createdQuiz as QuizFile | null | undefined;
+        const normalizedQuiz = rawQuiz ? normalizeQuizFile(rawQuiz) : null;
+        if (normalizedQuiz) {
+          syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
+          upsertQuizInState(normalizedQuiz);
+          void pushQuizToCloud(normalizedQuiz, true);
+        }
+        const replyText = typeof res.reply === 'string' ? res.reply : '';
+        if (replyText) {
+          setChatMessages((prev) => {
+            if (prev.some((m) => m.id === `bg-${job.id}`)) return prev;
+            const aiMsg: AiChatMessage = {
+              id: `bg-${job.id}`,
+              role: 'assistant',
+              text: replyText,
+              chatTitle: typeof res.chatTitle === 'string' ? res.chatTitle : undefined,
+              createdQuiz: normalizedQuiz,
+              modelUsed: typeof res.modelUsed === 'string' ? res.modelUsed : undefined,
+              modelLabel: typeof res.modelLabel === 'string' ? res.modelLabel : undefined,
+              timestamp: job.completedAt || new Date().toISOString(),
+            };
+            return [...prev, aiMsg];
+          });
+        }
+        markBackgroundJobApplied(job.id, normalizedQuiz?.id);
+        pushNotification(
+          normalizedQuiz ? `AI Chat Quiz Ready · ${normalizedQuiz.questions.length} Qs` : 'AI Chat Reply Ready',
+          normalizedQuiz
+            ? `"${normalizedQuiz.title}" finished in background and saved to My Quizzes.`
+            : 'Your StudyQuiz AI Chat reply finished in background — tap to view.',
+          {
+            quizId: normalizedQuiz?.id,
+            actionTab: normalizedQuiz ? undefined : 'chat',
+            category: 'quiz',
+            sendSystemAlert: true,
+          }
+        );
+        return;
+      }
+
+      if (job.kind === 'generate_quiz' || job.kind === 'extract_preview') {
+        const rawQuestions = Array.isArray(res.questions) ? res.questions : [];
+        if (rawQuestions.length > 0) {
+          const normalizedQuestions = rawQuestions.map((q, idx) => normalizeQuizQuestion(q, idx));
+          const title =
+            typeof res.suggestedTitle === 'string' && res.suggestedTitle.trim()
+              ? res.suggestedTitle.trim()
+              : job.label;
+          const subject =
+            typeof res.detectedSubject === 'string' && res.detectedSubject.trim()
+              ? res.detectedSubject.trim()
+              : 'General';
+          const language =
+            typeof res.detectedLanguage === 'string' && res.detectedLanguage.trim()
+              ? res.detectedLanguage.trim()
+              : 'auto';
+
+          const { quiz, stats: nextStats } = api.saveNewQuizWithQuestions({
+            title,
+            subject,
+            language,
+            sourceSummary: `Completed in background · ${job.label}`,
+            questions: normalizedQuestions,
+          });
+          upsertQuizInState(quiz);
+          setStats(nextStats);
+          void pushQuizToCloud(quiz, true);
+          markBackgroundJobApplied(job.id, quiz.id);
+          pushNotification(
+            `Background Quiz Ready · ${quiz.questions.length} Qs`,
+            `"${quiz.title}" finished in background and saved to My Quizzes.`,
+            {
+              quizId: quiz.id,
+              category: 'quiz',
+              sendSystemAlert: true,
+            }
+          );
+          return;
+        }
+        markBackgroundJobApplied(job.id);
+        return;
+      }
+
+      if (job.kind === 'video_analyze') {
+        const videoRes = res as unknown as import('./types').VideoStudyAnalysisResult;
+        const normalizedQuestions = Array.isArray(videoRes.questions)
+          ? videoRes.questions.map((q, idx) => normalizeQuizQuestion(q, idx))
+          : undefined;
+        const normalizedParts = Array.isArray(videoRes.quizParts)
+          ? videoRes.quizParts.map((part, pIdx) => ({
+              ...part,
+              partNumber: Number(part.partNumber) || pIdx + 1,
+              totalParts: Number(part.totalParts) || videoRes.quizParts!.length,
+              questions: Array.isArray(part.questions)
+                ? part.questions.map((q, qIdx) => normalizeQuizQuestion(q, qIdx))
+                : [],
+            }))
+          : undefined;
+        const normalizedVideoRes: import('./types').VideoStudyAnalysisResult = {
+          ...videoRes,
+          questions: normalizedQuestions,
+          quizParts: normalizedParts,
+        };
+        saveLastVideoStudyResult(normalizedVideoRes);
+
+        let savedQuizId: string | undefined;
+        let savedPartsCount = 0;
+        let totalSavedQuestions = 0;
+
+        if (normalizedParts && normalizedParts.length > 1) {
+          for (const part of normalizedParts) {
+            if (part.questions.length === 0) continue;
+            const { quiz, stats: nextStats } = api.saveNewQuizWithQuestions({
+              title:
+                part.title ||
+                `${videoRes.suggestedTitle || videoRes.videoTitle || 'Video Lecture Quiz'} · Part ${part.partNumber}`,
+              subject: videoRes.detectedSubject || 'General',
+              language: videoRes.detectedLanguage || 'auto',
+              sourceSummary: `Video Link (Part ${part.partNumber}/${normalizedParts.length}, Background): ${videoRes.videoUrl}`,
+              questions: part.questions,
+            });
+            if (!savedQuizId) savedQuizId = quiz.id;
+            savedPartsCount += 1;
+            totalSavedQuestions += part.questions.length;
+            upsertQuizInState(quiz);
+            setStats(nextStats);
+            void pushQuizToCloud(quiz, true);
+          }
+        } else if (normalizedQuestions && normalizedQuestions.length > 0) {
+          const { quiz, stats: nextStats } = api.saveNewQuizWithQuestions({
+            title: videoRes.suggestedTitle || videoRes.videoTitle || 'Video Lecture Quiz',
+            subject: videoRes.detectedSubject || 'General',
+            language: videoRes.detectedLanguage || 'auto',
+            sourceSummary: `Video Link (Background): ${videoRes.videoUrl}`,
+            questions: normalizedQuestions,
+          });
+          savedQuizId = quiz.id;
+          savedPartsCount = 1;
+          totalSavedQuestions = normalizedQuestions.length;
+          upsertQuizInState(quiz);
+          setStats(nextStats);
+          void pushQuizToCloud(quiz, true);
+        }
+        markBackgroundJobApplied(job.id, savedQuizId);
+        pushNotification(
+          savedPartsCount > 1
+            ? `${savedPartsCount} Video Quizzes Ready · ${totalSavedQuestions} Qs`
+            : savedQuizId
+              ? `Video Quiz Ready · ${totalSavedQuestions} Qs`
+              : 'Video Study Analysis Ready',
+          savedPartsCount > 1
+            ? `"${videoRes.suggestedTitle || videoRes.videoTitle}" auto-split into ${savedPartsCount} quizzes in My Quizzes.`
+            : savedQuizId
+              ? `"${videoRes.suggestedTitle || videoRes.videoTitle}" finished in background and saved to My Quizzes.`
+              : `"${videoRes.videoTitle || 'Lecture Video'}" finished analyzing in background.`,
+          {
+            quizId: savedQuizId,
+            actionTab: savedQuizId ? undefined : 'video',
+            category: 'quiz',
+            sendSystemAlert: true,
+          }
+        );
+        return;
+      }
+
+      if (job.kind === 'explain_question') {
+        const qId = typeof job.meta?.questionId === 'string' ? job.meta.questionId : '';
+        if (qId && typeof res.explanation === 'string') {
+          saveCachedFullExplain(qId, {
+            explanation: res.explanation,
+            modelUsed: String(res.modelUsed || ''),
+            modelLabel: String(res.modelLabel || ''),
+            poolUsed: String(res.poolUsed || ''),
+          });
+        }
+        markBackgroundJobApplied(job.id);
+        pushNotification(
+          'Full Explanation Ready',
+          `"${job.label}" finished in background — open the question to read it.`,
+          {
+            actionTab: 'quizzes',
+            category: 'revision',
+            sendSystemAlert: true,
+          }
+        );
+        return;
+      }
+
+      if (job.kind === 'ask_tutor') {
+        const qId = typeof job.meta?.questionId === 'string' ? job.meta.questionId : '';
+        if (qId && typeof res.answer === 'string') {
+          saveCachedTutorReply(qId, {
+            answer: res.answer,
+            modelUsed: typeof res.modelUsed === 'string' ? res.modelUsed : undefined,
+            modelLabel: typeof res.modelLabel === 'string' ? res.modelLabel : undefined,
+          });
+        }
+        markBackgroundJobApplied(job.id);
+        pushNotification(
+          'AI Doubt Answer Ready',
+          `"${job.label}" finished in background — open the question to view the reply.`,
+          {
+            actionTab: 'quizzes',
+            category: 'revision',
+            sendSystemAlert: true,
+          }
+        );
+        return;
+      }
+
+      if (job.kind === 'curate_flashcards') {
+        const quizId = typeof job.meta?.quizId === 'string' ? job.meta.quizId : '';
+        const importantIds = Array.isArray(res.importantIds)
+          ? res.importantIds.map(String)
+          : [];
+        const reasonsById =
+          res.reasonsById && typeof res.reasonsById === 'object'
+            ? (res.reasonsById as Record<string, string>)
+            : undefined;
+        if (quizId && importantIds.length > 0) {
+          const { quiz, stats: nextStats } = api.saveFlashcardImportanceFlags(
+            quizId,
+            importantIds,
+            reasonsById
+          );
+          if (quiz) {
+            upsertQuizInState(quiz);
+            setStats(nextStats);
+            void pushQuizToCloud(quiz, true);
+          }
+        }
+        markBackgroundJobApplied(job.id);
+        pushNotification(
+          `Important Flashcards Ready · ${importantIds.length} Cards`,
+          `"${job.label}" finished in background — tap to revise in Flashcards.`,
+          {
+            actionTab: 'flashcards',
+            category: 'revision',
+            sendSystemAlert: true,
+          }
+        );
+        return;
+      }
+
+      markBackgroundJobApplied(job.id);
+    });
+  }, [pushNotification, pushQuizToCloud, upsertQuizInState]);
 
   const handleSaveProfile = async (name: string, studentClass: string) => {
     const normalizedName = name.trim();
@@ -2677,37 +3249,70 @@ function StudyQuizMainApp() {
     const data = await api.downloadBackup();
     const jsonText = JSON.stringify(data, null, 2);
     const fileName = `studyquiz-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    const file = new File([jsonText], fileName, { type: 'application/json' });
-
-    // In Capacitor Android APK, <a download="blob:..."> can fail silently; prefer native Share sheet when supported
-    if (
-      isNativeCapacitorApp() &&
-      typeof navigator !== 'undefined' &&
-      typeof navigator.share === 'function' &&
-      (!navigator.canShare || navigator.canShare({ files: [file] }))
-    ) {
-      try {
-        await navigator.share({
-          title: 'StudyQuiz AI Backup',
-          text: 'StudyQuiz AI study backup JSON',
-          files: [file],
-        });
-        return;
-      } catch {
-        // User cancelled share or share unavailable — fall through to anchor download
-      }
-    }
-
-    const blob = new Blob([jsonText], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    await exportFileCrossPlatform({
+      filename: fileName,
+      mimeType: 'application/json;charset=utf-8',
+      data: jsonText,
+      shareTitle: 'StudyQuiz AI Backup',
+      shareText: 'StudyQuiz AI study backup JSON',
+      saveToDownloads: true,
+    });
   };
+
+  // Register Android hardware/gesture Back button bridge (called from MainActivity.java OnBackPressedCallback)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handler = (): 'handled' | 'exit' => {
+      if (updateModalOpen) {
+        setUpdateModalOpen(false);
+        return 'handled';
+      }
+      if (adminModalOpen) {
+        setAdminModalOpen(false);
+        return 'handled';
+      }
+      if (performanceQuizId) {
+        setPerformanceQuizId(null);
+        return 'handled';
+      }
+      if (notificationsOpen) {
+        setNotificationsOpen(false);
+        return 'handled';
+      }
+      if (mobileSidebarOpen) {
+        setMobileSidebarOpen(false);
+        return 'handled';
+      }
+      if (activeTab !== 'home') {
+        if (activeTab === 'quiz') {
+          setActiveChallenge(null);
+          setEphemeralWeakQuiz(null);
+          setActiveTab('quizzes');
+          return 'handled';
+        }
+        setActiveTab('home');
+        return 'handled';
+      }
+      if (hinataAssistantOpen) {
+        setHinataAssistantOpen(false);
+        setHinataAssistantMinimized(true);
+        return 'handled';
+      }
+      return 'exit';
+    };
+    (window as unknown as { __studyquizHandleAndroidBack?: () => 'handled' | 'exit' }).__studyquizHandleAndroidBack = handler;
+    return () => {
+      delete (window as unknown as { __studyquizHandleAndroidBack?: () => 'handled' | 'exit' }).__studyquizHandleAndroidBack;
+    };
+  }, [
+    hinataAssistantOpen,
+    updateModalOpen,
+    adminModalOpen,
+    performanceQuizId,
+    notificationsOpen,
+    mobileSidebarOpen,
+    activeTab,
+  ]);
 
   const handleRestoreBackupFile = async (file: File) => {
     const text = await file.text();
@@ -2760,7 +3365,7 @@ function StudyQuizMainApp() {
           />
         </>
       ) : (
-        <div className="cosmic-canvas flex h-screen w-screen overflow-hidden text-slate-900 dark:text-slate-100">
+        <div className="cosmic-canvas flex h-[100dvh] w-screen overflow-hidden text-slate-900 dark:text-slate-100">
       {/* Left ChatGPT / Gemini-style Slide-Out History Sidebar */}
       <Sidebar
         quizzes={mergedQuizzes}
@@ -2791,7 +3396,7 @@ function StudyQuizMainApp() {
       <div className="relative flex min-w-0 flex-1 flex-col">
         {/* TOP HEADER (Hidden on redesigned Start Studying screen which renders its own native crimson header) */}
         {activeTab !== 'capture' && (
-        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/85 px-3.5 backdrop-blur-xl sm:px-6 dark:border-purple-500/20 dark:bg-[#09071d]/85">
+        <header className="sticky top-0 z-30 flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/85 px-3.5 pt-[env(safe-area-inset-top)] backdrop-blur-xl sm:px-6 dark:border-purple-500/20 dark:bg-[#09071d]/85">
           {/* Left: Hamburger + StudyQuiz AI Branding */}
           <div className="flex min-w-0 items-center gap-2.5">
             <button
@@ -3014,6 +3619,73 @@ function StudyQuizMainApp() {
             activeTab === 'chat' ? 'overflow-hidden' : 'overflow-y-auto'
           }`}
         >
+          {firebaseUser && !firebaseUser.emailVerified && !verifyBannerDismissed && activeTab !== 'quiz' && (
+            <div className="mx-auto max-w-5xl px-4 pt-3 sm:px-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-100">
+                <div className="flex min-w-0 items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+                  <p className="leading-snug">
+                    <span className="font-semibold">Cloud Sync paused:</span> Verify{' '}
+                    <span className="font-mono text-[11px]">{firebaseUser.email || 'your email'}</span>{' '}
+                    to sync quizzes &amp; flashcards across devices.
+                    {verifyBannerMsg ? ` ${verifyBannerMsg}` : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={verifyBannerBusy !== null}
+                    onClick={async () => {
+                      setVerifyBannerBusy('check');
+                      try {
+                        const ok = await handleCheckEmailVerified();
+                        if (!ok) setVerifyBannerMsg('Not verified yet — check inbox/spam.');
+                      } finally {
+                        setVerifyBannerBusy(null);
+                      }
+                    }}
+                    className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                  >
+                    {verifyBannerBusy === 'check' ? 'Checking...' : 'I Verified'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={verifyBannerBusy !== null}
+                    onClick={async () => {
+                      setVerifyBannerBusy('resend');
+                      try {
+                        await handleResendVerificationEmail();
+                        setVerifyBannerMsg('Verification link resent!');
+                      } catch {
+                        setVerifyBannerMsg('Wait a moment before resending.');
+                      } finally {
+                        setVerifyBannerBusy(null);
+                      }
+                    }}
+                    className="rounded-lg border border-amber-500/40 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-500/15 disabled:opacity-60"
+                  >
+                    {verifyBannerBusy === 'resend' ? 'Sending...' : 'Resend'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss verification notice"
+                    onClick={() => setVerifyBannerDismissed(true)}
+                    className="rounded-lg p-1 opacity-70 hover:opacity-100"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          <Suspense
+            fallback={
+              <StudyQuizLoadingScreen
+                fullscreen={false}
+                message="Opening workspace..."
+              />
+            }
+          >
           {loading ? (
             <StudyQuizLoadingScreen
               fullscreen={false}
@@ -3047,17 +3719,54 @@ function StudyQuizMainApp() {
                 setActiveTab('capture');
               }}
               onOpenFlashcards={() => setActiveTab('flashcards')}
+              onOpenVideoStudy={() => setActiveTab('video')}
               onOpenAnalytics={() => setActiveTab('analytics')}
               onOpenAllQuizzes={() => setActiveTab('quizzes')}
               onSelectQuiz={handleSelectQuiz}
               onViewPerformance={(id) => setPerformanceQuizId(id)}
               onOpenAiChat={() => setActiveTab('chat')}
             />
+          ) : activeTab === 'video' ? (
+            <VideoLinkStudyView
+              onBackHome={() => setActiveTab('home')}
+              onOpenSettings={() => setActiveTab('settings')}
+              onSolveVideoQuiz={(transientQuiz) => {
+                setActiveChallenge(null);
+                setEphemeralWeakQuiz(transientQuiz);
+                setActiveTab('quiz');
+              }}
+              onOpenSavedQuiz={handleSelectQuiz}
+              onQuizCreatedAndSaved={(createdQuiz, nextStats, options) => {
+                upsertQuizInState(createdQuiz);
+                setStats(nextStats);
+                void pushQuizToCloud(createdQuiz, true);
+                pushNotification(
+                  `Video Quiz Saved · ${createdQuiz.questions.length} Qs`,
+                  `"${createdQuiz.title}" saved as a separate quiz file in My Quizzes.`,
+                  {
+                    quizId: createdQuiz.id,
+                    category: 'quiz',
+                    sendSystemAlert: true,
+                  }
+                );
+                if (options?.openImmediately) {
+                  setActiveChallenge(null);
+                  setEphemeralWeakQuiz(null);
+                  setActiveQuizId(createdQuiz.id);
+                  setActiveTab('quiz');
+                }
+              }}
+            />
           ) : activeTab === 'chat' ? (
             <AiStudyChatView
               userName={effectiveStats?.userName ?? null}
               messages={chatMessages}
               onSetMessages={setChatMessages}
+              chatSessions={chatSessions}
+              activeSessionId={activeChatSessionId}
+              onSelectSession={handleSelectChatSession}
+              onDeleteSession={handleDeleteChatSession}
+              onNewChatSession={handleNewChatSession}
               onQuizCreated={(createdQuiz, nextStats) => {
                 upsertQuizInState(createdQuiz);
                 if (nextStats) setStats(nextStats);
@@ -3126,6 +3835,7 @@ function StudyQuizMainApp() {
               onDownloadBackup={handleDownloadBackup}
               onRestoreBackupFile={handleRestoreBackupFile}
               onOpenAdminVault={() => setAdminModalOpen(true)}
+              adminToken={adminToken}
               onTestFloatingOrb={() => {
                 setOrbVisible(true);
               }}
@@ -3203,6 +3913,7 @@ function StudyQuizMainApp() {
               }}
             />
           )}
+          </Suspense>
         </main>
 
         {/* FIXED BOTTOM NAVIGATION BAR (Hidden during active CBT exam or full-screen AI Chat) */}
@@ -3278,35 +3989,72 @@ function StudyQuizMainApp() {
       />
 
       {/* Past Performance Viewer Modal (Triggered by clicking attempted quiz tick mark) */}
-      <QuizPerformanceModal
-        quiz={mergedQuizzes.find((q) => q.id === performanceQuizId) ?? null}
-        onClose={() => setPerformanceQuizId(null)}
-        onRetakeQuiz={(id) => {
-          setPerformanceQuizId(null);
-          handleSelectQuiz(id);
-        }}
-      />
+      <Suspense fallback={null}>
+        {performanceQuizId && (
+          <QuizPerformanceModal
+            quiz={mergedQuizzes.find((q) => q.id === performanceQuizId) ?? null}
+            onClose={() => setPerformanceQuizId(null)}
+            onRetakeQuiz={(id) => {
+              setPerformanceQuizId(null);
+              handleSelectQuiz(id);
+            }}
+          />
+        )}
 
-      {/* Backend Vault & Admin Modal */}
-      <AdminVaultModal
-        open={adminModalOpen}
-        adminToken={adminToken}
-        onClose={() => setAdminModalOpen(false)}
-        onSetAdminToken={setAdminToken}
-        onDatabaseChanged={(nextQuizzes, nextStats) => {
-          setQuizzes(nextQuizzes);
-          setStats(nextStats);
-          setActiveQuizId(nextQuizzes[0]?.id ?? null);
-        }}
-      />
+        {/* Backend Vault & Admin Modal */}
+        {adminModalOpen && (
+          <AdminVaultModal
+            open={adminModalOpen}
+            adminToken={adminToken}
+            onClose={() => setAdminModalOpen(false)}
+            onSetAdminToken={setAdminToken}
+            onDatabaseChanged={(nextQuizzes, nextStats) => {
+              setQuizzes(nextQuizzes);
+              setStats(nextStats);
+              setActiveQuizId(nextQuizzes[0]?.id ?? null);
+            }}
+          />
+        )}
 
-      {/* Real In-App Auto-Updater Modal (Downloads APK + launches Android Package Installer) */}
-      <AppUpdateModal
-        open={updateModalOpen}
-        currentVersionName={installedVersionName}
-        release={availableUpdate}
-        onClose={() => setUpdateModalOpen(false)}
-      />
+        {/* Real In-App Auto-Updater Modal (Downloads APK + launches Android Package Installer) */}
+        {updateModalOpen && (
+          <AppUpdateModal
+            open={updateModalOpen}
+            currentVersionName={installedVersionName}
+            release={availableUpdate}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        )}
+        {/* Independent Hinata Live Assistant (Gemini-Style Overlay + Unframed Chubby Hinata Sticker) */}
+        {(hinataAssistantOpen || hinataAssistantMinimized) && (
+          <HinataLiveAssistant
+            open={hinataAssistantOpen}
+            minimized={hinataAssistantMinimized}
+            userName={effectiveStats?.userName ?? firebaseUser?.displayName ?? null}
+            studentClass={effectiveStats?.studentClass ?? null}
+            pendingScreenImage={hinataPendingScreenImage}
+            onClearPendingScreenImage={() => setHinataPendingScreenImage(null)}
+            onOpenSheet={() => {
+              setHinataAssistantMinimized(false);
+              setHinataAssistantOpen(true);
+            }}
+            onMinimize={() => {
+              setHinataAssistantOpen(false);
+              setHinataAssistantMinimized(true);
+            }}
+            onCloseCompletely={() => {
+              setHinataAssistantOpen(false);
+              setHinataAssistantMinimized(false);
+            }}
+          />
+        )}
+        {firstLaunchPermsOpen && (
+          <FirstLaunchPermissionsModal
+            open={firstLaunchPermsOpen}
+            onComplete={() => setFirstLaunchPermsOpen(false)}
+          />
+        )}
+      </Suspense>
         </div>
       )}
     </>
@@ -3325,7 +4073,13 @@ export default function App() {
       Date.now() - bridgeTs < 10 * 60 * 1000;
 
     if (isBridgeQuery || isBridgePath || hasFreshBridgeSession) {
-      return <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />;
+      return (
+        <Suspense
+          fallback={<StudyQuizLoadingScreen fullscreen message="Opening Google Sign-In..." />}
+        >
+          <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />
+        </Suspense>
+      );
     }
   }
   return <StudyQuizMainApp />;

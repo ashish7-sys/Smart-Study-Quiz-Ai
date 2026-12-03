@@ -1,0 +1,300 @@
+import type http from 'node:http';
+import { Modality, type LiveServerMessage } from '@google/genai';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { getGeminiClient } from './gemini.ts';
+
+const LIVE_ASSISTANT_MODEL = 'gemini-3.8-live';
+const MAX_CONCURRENT_LIVE_SESSIONS = 16;
+
+interface ClientLivePacket {
+  type?: 'config' | 'audio' | 'image' | 'text' | 'end_turn';
+  audio?: string; // base64 16kHz 16-bit PCM mono
+  image?: string; // base64 JPEG frame / cropped screen selection
+  mimeType?: string;
+  text?: string;
+  userName?: string;
+  studentClass?: string;
+  voiceName?: string;
+}
+
+const ALLOWED_VOICES = new Set(['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir']);
+
+function buildLiveSystemInstruction(userName?: string, studentClass?: string): string {
+  const student = userName?.trim() || 'Student';
+  const cls = studentClass?.trim() ? ` (${studentClass.trim()})` : '';
+  return [
+    `You are Hinata Study Assistant inside StudyQuiz AI, helping ${student}${cls} in real time via Gemini Live.`,
+    'Speak warmly, clearly, and concisely in the exact language the student speaks (Hindi, Hinglish, or English).',
+    'When the student shares a selected region from their screen (a textbook question, MCQ, math problem, diagram, or video frame), immediately read it carefully and explain the exact answer step-by-step in simple student-friendly language.',
+    'Keep spoken answers crisp, accurate, and easy to follow without rambling.',
+  ].join('\n');
+}
+
+function safeSend(ws: WebSocket, payload: Record<string, unknown>): void {
+  if (ws.readyState === ws.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Ignore closed socket send races
+    }
+  }
+}
+
+export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServer {
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 6 * 1024 * 1024, // up to 6MB for high-res cropped screen frames
+  });
+
+  let activeSessions = 0;
+
+  server.on('upgrade', (req, socket, head) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname !== '/ws/live-assistant') {
+      return;
+    }
+    if (activeSessions >= MAX_CONCURRENT_LIVE_SESSIONS) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (clientWs) => {
+    activeSessions += 1;
+    let liveSession: Awaited<ReturnType<ReturnType<typeof getGeminiClient>['live']['connect']>> | null =
+      null;
+    let sessionPromise: Promise<
+      Awaited<ReturnType<ReturnType<typeof getGeminiClient>['live']['connect']>>
+    > | null = null;
+    let closed = false;
+    let lastImageSentMs = 0;
+
+    const closeAll = () => {
+      if (closed) return;
+      closed = true;
+      activeSessions = Math.max(0, activeSessions - 1);
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // ignore
+        }
+        liveSession = null;
+      }
+      if (clientWs.readyState === clientWs.OPEN) {
+        try {
+          clientWs.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const ensureSession = (opts?: {
+      userName?: string;
+      studentClass?: string;
+      voiceName?: string;
+    }) => {
+      if (sessionPromise) return sessionPromise;
+      const ai = getGeminiClient();
+      const chosenVoice =
+        opts?.voiceName && ALLOWED_VOICES.has(opts.voiceName) ? opts.voiceName : 'Zephyr';
+
+      sessionPromise = ai.live
+        .connect({
+          model: LIVE_ASSISTANT_MODEL,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: chosenVoice },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction: buildLiveSystemInstruction(opts?.userName, opts?.studentClass),
+          },
+          callbacks: {
+            onopen: () => {
+              if (!closed) {
+                safeSend(clientWs, { type: 'ready', model: LIVE_ASSISTANT_MODEL });
+              }
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (closed) return;
+              const content = message.serverContent;
+              if (content?.inputTranscription?.text) {
+                safeSend(clientWs, {
+                  type: 'input_transcript',
+                  text: content.inputTranscription.text,
+                });
+              }
+              if (content?.outputTranscription?.text) {
+                safeSend(clientWs, {
+                  type: 'output_transcript',
+                  text: content.outputTranscription.text,
+                });
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  safeSend(clientWs, {
+                    type: 'audio',
+                    audio: part.inlineData.data,
+                    mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
+                  });
+                }
+                if (part.text) {
+                  safeSend(clientWs, { type: 'text', text: part.text });
+                }
+              }
+              if (content?.interrupted) {
+                safeSend(clientWs, { type: 'interrupted' });
+              }
+              if (content?.turnComplete) {
+                safeSend(clientWs, { type: 'turn_complete' });
+              }
+            },
+            onerror: (err: unknown) => {
+              const msg =
+                err instanceof Error ? err.message : 'Gemini Live connection interrupted.';
+              safeSend(clientWs, { type: 'error', message: msg });
+            },
+            onclose: () => {
+              if (!closed) {
+                safeSend(clientWs, { type: 'closed' });
+                closeAll();
+              }
+            },
+          },
+        })
+        .then((session) => {
+          if (closed) {
+            try {
+              session.close();
+            } catch {
+              // ignore
+            }
+            return session;
+          }
+          liveSession = session;
+          return session;
+        })
+        .catch((err) => {
+          const msg =
+            err instanceof Error ? err.message : 'Could not connect to Gemini Live API.';
+          safeSend(clientWs, { type: 'error', message: msg });
+          closeAll();
+          throw err;
+        });
+
+      return sessionPromise;
+    };
+
+    // Idle keepalive ping so mobile networks/Render proxies keep WebSocket alive
+    const pingTimer = setInterval(() => {
+      if (clientWs.readyState === clientWs.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }, 25_000);
+
+    clientWs.on('message', async (raw) => {
+      if (closed) return;
+      let packet: ClientLivePacket;
+      try {
+        packet = JSON.parse(raw.toString()) as ClientLivePacket;
+      } catch {
+        return;
+      }
+
+      try {
+        if (packet.type === 'config') {
+          await ensureSession({
+            userName: packet.userName,
+            studentClass: packet.studentClass,
+            voiceName: packet.voiceName,
+          });
+          return;
+        }
+
+        const session = await ensureSession();
+        if (closed) return;
+
+        if (packet.type === 'audio' && typeof packet.audio === 'string' && packet.audio.length > 0) {
+          session.sendRealtimeInput({
+            audio: {
+              data: packet.audio,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+          return;
+        }
+
+        if (packet.type === 'image' && typeof packet.image === 'string' && packet.image.length > 20) {
+          // Respect Live API 1 FPS video/frame rate guidance
+          const now = Date.now();
+          if (now - lastImageSentMs < 900) {
+            return;
+          }
+          lastImageSentMs = now;
+          const cleanBase64 = packet.image.replace(/^data:[^;]+;base64,/, '');
+          session.sendRealtimeInput({
+            video: {
+              data: cleanBase64,
+              mimeType:
+                packet.mimeType === 'image/png' || packet.mimeType === 'image/webp'
+                  ? packet.mimeType
+                  : 'image/jpeg',
+            },
+          });
+          if (typeof packet.text === 'string' && packet.text.trim()) {
+            session.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: [{ text: packet.text.trim().slice(0, 1000) }],
+                },
+              ],
+              turnComplete: true,
+            });
+          }
+          return;
+        }
+
+        if (packet.type === 'text' && typeof packet.text === 'string' && packet.text.trim()) {
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [{ text: packet.text.trim().slice(0, 2000) }],
+              },
+            ],
+            turnComplete: true,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Live session error.';
+        safeSend(clientWs, { type: 'error', message: msg });
+      }
+    });
+
+    clientWs.on('close', () => {
+      clearInterval(pingTimer);
+      closeAll();
+    });
+
+    clientWs.on('error', () => {
+      clearInterval(pingTimer);
+      closeAll();
+    });
+  });
+
+  return wss;
+}

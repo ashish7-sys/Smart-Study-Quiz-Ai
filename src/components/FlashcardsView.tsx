@@ -139,6 +139,7 @@ export function FlashcardsView({
     setCurationError(null);
     try {
       const res = await api.curateImportantFlashcards({
+        quizId: quiz.id,
         quizTitle: quiz.title,
         subject: quiz.subject,
         questions: quiz.questions.map((q) => ({
@@ -297,7 +298,8 @@ export function FlashcardsView({
   const card = current.question;
   const cardCategory = classifyCardType(card);
   const isKnown =
-    card.spacedRepetition.repetitions >= 1 && card.spacedRepetition.intervalDays >= 2;
+    (card.spacedRepetition?.repetitions ?? 0) >= 1 &&
+    (card.spacedRepetition?.intervalDays ?? 1) >= 2;
 
   const handleRate = async (rating: ReviewRating) => {
     setSavingRating(true);
@@ -389,7 +391,7 @@ export function FlashcardsView({
           <span className="font-semibold text-rose-600 dark:text-rose-300">{cardCategory}</span>
         </div>
         <span className="font-mono tabular-nums">
-          {isKnown ? 'Marked Known' : 'Needs Revision'} · {card.spacedRepetition.intervalDays}d
+          {isKnown ? 'Marked Known' : 'Needs Revision'} · {card.spacedRepetition?.intervalDays ?? 1}d
         </span>
       </div>
 
@@ -399,45 +401,49 @@ export function FlashcardsView({
           type="button"
           onClick={() => setFlipped((f) => !f)}
           aria-label={flipped ? 'Flip flashcard to question side' : 'Flip flashcard to reveal answer'}
-          className="relative block min-h-[290px] w-full text-center focus-visible:outline-2 focus-visible:outline-purple-500"
+          className="relative block h-[min(430px,62dvh)] min-h-[300px] w-full text-center focus-visible:outline-2 focus-visible:outline-purple-500"
         >
           <div
-            className={`preserve-3d relative min-h-[290px] w-full transition-transform duration-500 ${
+            className={`preserve-3d relative h-full w-full transition-transform duration-500 ${
               flipped ? 'rotate-y-180' : ''
             }`}
           >
             {/* FRONT FACE */}
-            <div className="backface-hidden glass-card absolute inset-0 flex flex-col items-center justify-center rounded-3xl p-6 sm:p-8">
-              <p className="text-xs font-semibold text-rose-600 dark:text-rose-300">
-                {cardCategory} · Tap card to flip
-              </p>
-              <p className="font-devanagari mt-4 max-w-xl text-xl font-bold leading-snug text-slate-900 dark:text-white sm:text-2xl">
-                {formatMathAndChemistry(card.flashcardFront || card.question)}
-              </p>
-              <p className="mt-4 text-xs text-slate-500 dark:text-purple-200/70">
-                From: {current.quizTitle}
-              </p>
-              <span className="mt-6 inline-flex items-center gap-1.5 text-xs font-semibold text-purple-600 dark:text-purple-300">
-                <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Tap to reveal answer</span>
-              </span>
+            <div className="backface-hidden glass-card absolute inset-0 flex flex-col overflow-y-auto rounded-3xl p-5 sm:p-8">
+              <div className="my-auto flex flex-col items-center">
+                <p className="text-xs font-semibold text-rose-600 dark:text-rose-300">
+                  {cardCategory} · Tap card to flip
+                </p>
+                <p className="font-devanagari mt-4 max-w-xl break-words text-lg font-bold leading-snug text-slate-900 dark:text-white sm:text-2xl">
+                  {formatMathAndChemistry(card.flashcardFront || card.question)}
+                </p>
+                <p className="mt-4 text-xs text-slate-500 dark:text-purple-200/70">
+                  From: {current.quizTitle}
+                </p>
+                <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-purple-600 dark:text-purple-300">
+                  <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Tap to reveal answer</span>
+                </span>
+              </div>
             </div>
 
             {/* BACK FACE */}
-            <div className="backface-hidden rotate-y-180 glass-card dark:performance-card-dark absolute inset-0 flex flex-col items-center justify-center rounded-3xl p-6 sm:p-8">
-              <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-300">
-                Answer &amp; Explanation
-              </p>
-              <p className="font-devanagari mt-3 max-w-xl text-lg font-bold leading-snug text-slate-900 dark:text-white sm:text-xl">
-                {formatMathAndChemistry(card.flashcardBack || card.options[card.correctIndex] || '')}
-              </p>
-              <p className="font-devanagari mt-3 max-w-lg text-xs leading-relaxed text-slate-600 dark:text-purple-100/85 sm:text-sm">
-                {formatMathAndChemistry(card.explanation)}
-              </p>
-              <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-300">
-                <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Tap to flip back</span>
-              </span>
+            <div className="backface-hidden rotate-y-180 glass-card dark:performance-card-dark absolute inset-0 flex flex-col overflow-y-auto rounded-3xl p-5 sm:p-8">
+              <div className="my-auto flex flex-col items-center">
+                <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-300">
+                  Answer &amp; Explanation
+                </p>
+                <p className="font-devanagari mt-3 max-w-xl break-words text-base font-bold leading-snug text-slate-900 dark:text-white sm:text-xl">
+                  {formatMathAndChemistry(card.flashcardBack || card.options[card.correctIndex] || '')}
+                </p>
+                <p className="font-devanagari mt-3 max-w-lg break-words text-xs leading-relaxed text-slate-600 dark:text-purple-100/85 sm:text-sm">
+                  {formatMathAndChemistry(card.explanation)}
+                </p>
+                <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-600 dark:text-cyan-300">
+                  <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Tap to flip back</span>
+                </span>
+              </div>
             </div>
           </div>
         </button>
