@@ -4,6 +4,8 @@ workflows:
     max_build_duration: 45
     instance_type: mac_mini_m2
     environment:
+      groups:
+        - studyquiz-release
       android_signing:
         - studyquiz
       node: 22
@@ -11,7 +13,7 @@ workflows:
       vars:
         PACKAGE_NAME: "com.studyquiz.ai"
         VITE_API_BASE_URL: "https://studyquiz-ai-api.onrender.com"
-        GITHUB_REPO: "ashish7-sys/Study-Quiz-Ai"
+        GITHUB_REPO: "ashish7-sys/Smart-Study-Quiz-Ai"
     cache:
       cache_paths:
         - ~/.npm
@@ -203,15 +205,27 @@ workflows:
             exit 1
           fi
 
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Signed APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          export APK_PATH
           node -e '
             const fs = require("fs");
             const path = require("path");
             (async () => {
-              const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GH_PAT;
-              const repo = process.env.GITHUB_REPO || "ashish7-sys/Study-Quiz-Ai";
-              const apkPath = path.resolve("android/app/build/outputs/apk/release/StudyQuiz-AI-signed.apk");
+              const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GH_PAT || "").trim();
+              if (!token) {
+                throw new Error("GitHub token is empty after trimming.");
+              }
+              const repo = (process.env.GITHUB_REPO || "ashish7-sys/Smart-Study-Quiz-Ai").trim();
+              const apkPath = path.resolve(process.env.APK_PATH || "android/app/build/outputs/apk/release/StudyQuiz-AI-signed.apk");
+              if (!fs.existsSync(apkPath)) {
+                throw new Error(`Signed APK file not found at ${apkPath}`);
+              }
               const manifest = JSON.parse(fs.readFileSync(path.resolve("public/version.json"), "utf8"));
-              const tag = "v" + String(manifest.versionName || "1.2.0").replace(/^v/i, "");
+              const tag = "v" + String(manifest.versionName || "1.2.0").replace(/^v/i, "").trim();
               const notesLines = Array.isArray(manifest.releaseNotes) ? manifest.releaseNotes : [];
               const body = notesLines.map((l) => "- " + l).join("\n") + `\n\nversionCode: ${manifest.versionCode || 3}`;
               const headers = {
@@ -221,11 +235,14 @@ workflows:
                 "X-GitHub-Api-Version": "2022-11-28"
               };
 
+              console.log(`Publishing signed APK to GitHub repository "${repo}" (tag: ${tag})...`);
+
               let release = null;
               const existingRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers });
               if (existingRes.ok) {
                 release = await existingRes.json();
-              } else {
+                console.log(`Found existing release for ${tag}; updating release asset.`);
+              } else if (existingRes.status === 404) {
                 const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
                   method: "POST",
                   headers: { ...headers, "Content-Type": "application/json" },
@@ -241,23 +258,34 @@ workflows:
                 });
                 if (!createRes.ok) {
                   const errTxt = await createRes.text();
-                  throw new Error(`GitHub Release create failed (${createRes.status}): ${errTxt}`);
+                  throw new Error(`GitHub Release create failed for ${repo} (${createRes.status}): ${errTxt}`);
                 }
                 release = await createRes.json();
+                console.log(`Created new GitHub Release for ${tag} on branch "main".`);
+              } else {
+                const errTxt = await existingRes.text();
+                throw new Error(`GitHub Release lookup failed for ${repo} tag ${tag} (${existingRes.status}): ${errTxt}`);
               }
 
               const assetName = "StudyQuiz-AI-signed.apk";
               const existingAssets = Array.isArray(release.assets) ? release.assets : [];
               for (const asset of existingAssets) {
                 if (asset.name === assetName && asset.id) {
-                  await fetch(`https://api.github.com/repos/${repo}/releases/assets/${asset.id}`, {
+                  const delRes = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${asset.id}`, {
                     method: "DELETE",
                     headers
                   });
+                  if (!delRes.ok && delRes.status !== 404) {
+                    const errTxt = await delRes.text();
+                    throw new Error(`Failed to remove previous ${assetName} asset (${delRes.status}): ${errTxt}`);
+                  }
                 }
               }
 
               const uploadBase = String(release.upload_url || "").replace(/\{.*\}/, "");
+              if (!uploadBase) {
+                throw new Error(`GitHub Release response for ${tag} did not include an upload_url.`);
+              }
               const apkBuffer = fs.readFileSync(apkPath);
               const uploadRes = await fetch(`${uploadBase}?name=${encodeURIComponent(assetName)}`, {
                 method: "POST",
@@ -276,7 +304,7 @@ workflows:
               console.log("Published GitHub Release:", release.html_url);
               console.log("Direct APK Download URL:", uploaded.browser_download_url);
             })().catch((err) => {
-              console.error(err);
+              console.error("GitHub Release publishing failed:", err && err.message ? err.message : err);
               process.exit(1);
             });
           '

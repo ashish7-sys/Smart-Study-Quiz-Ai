@@ -303,7 +303,7 @@ async function startServer() {
       return;
     }
 
-    const repo = 'ashish7-sys/Study-Quiz-Ai';
+    const repo = (process.env.GITHUB_REPO || 'ashish7-sys/Smart-Study-Quiz-Ai').trim();
     const fallbackManifestPath = path.resolve(process.cwd(), 'public', 'version.json');
     let fallbackManifest: Record<string, unknown> | null = null;
     try {

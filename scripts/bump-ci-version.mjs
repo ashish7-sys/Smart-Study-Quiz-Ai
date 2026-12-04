@@ -42,12 +42,14 @@ const nextNotes =
     ? [commitMsg, ...baseNotes].slice(0, 5)
     : baseNotes.slice(0, 5);
 
+const githubRepo = (process.env.GITHUB_REPO || 'ashish7-sys/Smart-Study-Quiz-Ai').trim();
+
 const updatedManifest = {
   ...manifest,
   versionName: nextVersionName,
   versionCode: nextVersionCode,
-  apkUrl: `https://github.com/ashish7-sys/Study-Quiz-Ai/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`,
-  releasePageUrl: `https://github.com/ashish7-sys/Study-Quiz-Ai/releases/tag/v${nextVersionName}`,
+  apkUrl: `https://github.com/${githubRepo}/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`,
+  releasePageUrl: `https://github.com/${githubRepo}/releases/tag/v${nextVersionName}`,
   publishedAt: todayIso,
   releaseNotes:
     nextNotes.length > 0
