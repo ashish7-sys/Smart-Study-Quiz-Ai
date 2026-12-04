@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  Cloud,
   Copy,
   Eye,
   EyeOff,
@@ -15,18 +16,21 @@ import {
   Layers,
   Link2,
   Loader2,
+  MessageCircle,
   MessageSquarePlus,
   Play,
+  RefreshCw,
   Save,
+  Send,
   Sparkles,
   Star,
   Trash2,
   Video,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   QuizFile,
-  QuizQuestion,
   StudyProfileStats,
   VideoQuestionCountMode,
   VideoQuizPart,
@@ -38,8 +42,25 @@ import { RichAiText, stripRichAiMarkup } from './RichAiText';
 import {
   getTrackedBackgroundJobs,
   loadLastVideoStudyResult,
+  saveLastVideoStudyResult,
   subscribeBackgroundJobs,
 } from '../services/backgroundJobs';
+import {
+  extractVideoUrlFromText,
+  extractYouTubeVideoId,
+  isValidVideoHttpUrl,
+  normalizeCanonicalVideoUrl,
+} from '../utils/videoUrl';
+import {
+  isNativeHinataAssistantAvailable,
+  nativeHinataAssistant,
+} from '../services/nativeHinataAssistant';
+import {
+  buildInstantResultFromCloudVideoCache,
+  fetchCloudVideoStudyCache,
+  saveCloudVideoStudyCache,
+  type CloudVideoStudyRecord,
+} from '../services/firestoreSync';
 
 interface VideoLinkStudyViewProps {
   onBackHome: () => void;
@@ -51,48 +72,6 @@ interface VideoLinkStudyViewProps {
     nextStats: StudyProfileStats,
     options?: { openImmediately?: boolean }
   ) => void;
-}
-
-function extractClientYouTubeId(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'youtu.be') {
-      const id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
-      return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
-    }
-    if (
-      host === 'youtube.com' ||
-      host === 'm.youtube.com' ||
-      host === 'music.youtube.com' ||
-      host === 'youtube-nocookie.com'
-    ) {
-      const v = parsed.searchParams.get('v')?.trim() ?? '';
-      if (/^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
-      const segs = parsed.pathname.split('/').filter(Boolean);
-      if (
-        segs.length >= 2 &&
-        ['shorts', 'live', 'embed', 'v'].includes(segs[0].toLowerCase()) &&
-        /^[a-zA-Z0-9_-]{11}$/.test(segs[1])
-      ) {
-        return segs[1];
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function isValidHttpUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw.trim());
-    return u.protocol === 'http:' || u.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 const ACTION_CARDS: Array<{
@@ -206,6 +185,7 @@ export function VideoLinkStudyView({
 }: VideoLinkStudyViewProps) {
   const initialSaved = loadLastVideoStudyResult();
   const [videoUrl, setVideoUrl] = useState(() => initialSaved?.videoUrl ?? '');
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   const [additionalComment, setAdditionalComment] = useState('');
   const [questionMode, setQuestionMode] = useState<VideoQuestionCountMode>('20');
   const [customCountInput, setCustomCountInput] = useState<string>('200');
@@ -214,6 +194,10 @@ export function VideoLinkStudyView({
   const [liveProgressMsg, setLiveProgressMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<VideoStudyAnalysisResult | null>(() => initialSaved);
+
+  // Cloud Firestore video-link -> extracted material memory state
+  const [cloudRecord, setCloudRecord] = useState<CloudVideoStudyRecord | null>(null);
+  const [cloudLookupBusy, setCloudLookupBusy] = useState(false);
 
   // Editable multi-part quiz state when Make Quiz / Quiz of Important Questions completes
   const [quizPartsDraft, setQuizPartsDraft] = useState<VideoQuizPart[]>(() =>
@@ -225,7 +209,7 @@ export function VideoLinkStudyView({
   );
   const [savedQuizzesByPart, setSavedQuizzesByPart] = useState<Record<number, QuizFile>>({});
 
-  React.useEffect(() => {
+  useEffect(() => {
     const syncFromJobs = () => {
       const runningVideoJob = getTrackedBackgroundJobs().find(
         (j) => j.kind === 'video_analyze' && j.status === 'running'
@@ -251,7 +235,8 @@ export function VideoLinkStudyView({
           if (parts.length > 0) {
             setQuizTitleDraft(latest.suggestedTitle || latest.videoTitle || 'Video Lecture Quiz');
           }
-          if (latest.videoUrl) setVideoUrl(latest.videoUrl);
+          // Only pre-fill empty input; NEVER overwrite a link the user just pasted!
+          setVideoUrl((curr) => (curr.trim() ? curr : latest.videoUrl || ''));
           return latest;
         });
       }
@@ -265,8 +250,57 @@ export function VideoLinkStudyView({
   const [showAllAnswers, setShowAllAnswers] = useState(true);
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
 
-  const detectedYouTubeId = useMemo(() => extractClientYouTubeId(videoUrl), [videoUrl]);
-  const urlValid = useMemo(() => isValidHttpUrl(videoUrl), [videoUrl]);
+  // Follow-up "Ask" AI panel state (appears below every video response)
+  const [askPanelOpen, setAskPanelOpen] = useState(false);
+  const [askInput, setAskInput] = useState('');
+  const [askBusy, setAskBusy] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [askMessages, setAskMessages] = useState<
+    Array<{ id: string; role: 'user' | 'assistant'; text: string }>
+  >([]);
+  const askSectionRef = useRef<HTMLDivElement | null>(null);
+  const askInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastAskVideoUrlRef = useRef<string>(initialSaved?.videoUrl ?? '');
+
+  useEffect(() => {
+    const nextUrl = result?.videoUrl ?? '';
+    if (nextUrl !== lastAskVideoUrlRef.current) {
+      lastAskVideoUrlRef.current = nextUrl;
+      setAskMessages([]);
+      setAskInput('');
+      setAskError(null);
+      setAskPanelOpen(false);
+    }
+  }, [result?.videoUrl]);
+
+  const detectedYouTubeId = useMemo(() => extractYouTubeVideoId(videoUrl), [videoUrl]);
+  const urlValid = useMemo(() => isValidVideoHttpUrl(videoUrl), [videoUrl]);
+  const normalizedVideoUrl = useMemo(() => normalizeCanonicalVideoUrl(videoUrl), [videoUrl]);
+
+  // Automatic Cloud Memory lookup whenever a valid video link is pasted/entered
+  useEffect(() => {
+    if (!normalizedVideoUrl) {
+      setCloudRecord(null);
+      setCloudLookupBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setCloudLookupBusy(true);
+    void fetchCloudVideoStudyCache(normalizedVideoUrl)
+      .then((rec) => {
+        if (!cancelled) {
+          setCloudRecord(rec);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCloudLookupBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [normalizedVideoUrl]);
 
   const parsedCustomCount = useMemo(() => {
     const n = Number.parseInt(customCountInput, 10);
@@ -281,27 +315,53 @@ export function VideoLinkStudyView({
     return Number(questionMode) || 20;
   }, [questionMode, parsedCustomCount]);
 
-  const activePart = quizPartsDraft[activePartIndex] ?? quizPartsDraft[0] ?? null;
-  const totalGeneratedQuestions = useMemo(
-    () => quizPartsDraft.reduce((acc, part) => acc + part.questions.length, 0),
-    [quizPartsDraft]
+  const effectiveQuizParts = useMemo(
+    () => (quizPartsDraft.length > 0 ? quizPartsDraft : deriveQuizPartsFromResult(result)),
+    [quizPartsDraft, result]
   );
+  const activePart = effectiveQuizParts[activePartIndex] ?? effectiveQuizParts[0] ?? null;
+  const totalGeneratedQuestions = useMemo(
+    () => effectiveQuizParts.reduce((acc, part) => acc + part.questions.length, 0),
+    [effectiveQuizParts]
+  );
+
+  const applyPastedOrTypedUrl = (rawText: string) => {
+    const extracted = extractVideoUrlFromText(rawText);
+    const nextValue = extracted || rawText.trim();
+    setVideoUrl(nextValue);
+    setErrorMsg(null);
+    setPasteNotice(null);
+  };
 
   const handlePasteLink = async () => {
     setPasteNotice(null);
+    setErrorMsg(null);
+
+    // 1. Native Android ClipboardManager bridge (100% reliable on Android APK!)
+    if (isNativeHinataAssistantAvailable()) {
+      const nativeText = await nativeHinataAssistant.readClipboard();
+      if (nativeText) {
+        applyPastedOrTypedUrl(nativeText);
+        return;
+      }
+    }
+
+    // 2. Standard browser Clipboard API
     try {
       if (navigator.clipboard?.readText) {
         const text = (await navigator.clipboard.readText()).trim();
         if (text) {
-          setVideoUrl(text);
-          setErrorMsg(null);
+          applyPastedOrTypedUrl(text);
           return;
         }
       }
-      setPasteNotice('Tap the link box and paste your YouTube URL.');
     } catch {
-      setPasteNotice('Tap the link box and press Paste.');
+      // Fall through to input focus guidance below
     }
+
+    // 3. Focus input so mobile keyboard clipboard bar pops right up
+    urlInputRef.current?.focus();
+    setPasteNotice('Long-press inside the link box and tap Paste (or tap the link on your keyboard bar).');
   };
 
   const handleCopyText = async (key: string, text: string) => {
@@ -333,16 +393,41 @@ export function VideoLinkStudyView({
     }
   };
 
-  const runVideoAction = async (action: VideoStudyAction) => {
-    const trimmedUrl = videoUrl.trim();
-    if (!trimmedUrl) {
+  const applyResultToUi = (response: VideoStudyAnalysisResult) => {
+    setResult(response);
+    saveLastVideoStudyResult(response);
+    const parts = deriveQuizPartsFromResult(response);
+    setQuizPartsDraft(parts);
+    setActivePartIndex(0);
+    setSavedQuizzesByPart({});
+    if (parts.length > 0) {
+      setQuizTitleDraft(response.suggestedTitle || response.videoTitle || 'Video Lecture Quiz');
+    } else {
+      setQuizTitleDraft('');
+    }
+  };
+
+  const runVideoAction = async (
+    action: VideoStudyAction,
+    options?: { forceRefresh?: boolean }
+  ) => {
+    const rawCandidate = (videoUrl || urlInputRef.current?.value || '').trim();
+    const extractedUrl = extractVideoUrlFromText(rawCandidate);
+    if (!extractedUrl) {
       setErrorMsg('Please paste a YouTube or public lecture video link first.');
+      urlInputRef.current?.focus();
       return;
     }
-    if (!isValidHttpUrl(trimmedUrl)) {
-      setErrorMsg('Please enter a valid link starting with https:// (for example a YouTube share link).');
+    if (!isValidVideoHttpUrl(extractedUrl)) {
+      setErrorMsg(
+        'Please enter a valid video link (for example a YouTube share link like youtu.be/... or youtube.com/watch?v=...).'
+      );
       return;
     }
+    if (extractedUrl !== videoUrl) {
+      setVideoUrl(extractedUrl);
+    }
+
     if (questionMode === 'other') {
       const n = Number.parseInt(customCountInput, 10);
       if (!Number.isFinite(n) || n < 5 || n > 500) {
@@ -351,28 +436,78 @@ export function VideoLinkStudyView({
       }
     }
 
+    const canonicalUrl = normalizeCanonicalVideoUrl(extractedUrl) || extractedUrl;
+    const cleanComment = additionalComment.trim();
+    const forceRefresh = Boolean(options?.forceRefresh);
+
     setErrorMsg(null);
-    setLoadingAction(action);
-    setLiveProgressMsg('Checking video duration & starting server analyzer...');
     setSavedQuizzesByPart({});
+
+    // Step 1: Check Cloud Video Material Memory (video link -> extracted material)
+    let savedCloud = forceRefresh ? null : cloudRecord;
+    if (!forceRefresh && !savedCloud) {
+      setLoadingAction(action);
+      setLiveProgressMsg('Checking Cloud Video Memory...');
+      savedCloud = await fetchCloudVideoStudyCache(canonicalUrl);
+      if (savedCloud) {
+        setCloudRecord(savedCloud);
+      }
+    }
+
+    // Step 2: Instant 0-second Cloud Hit if same action is already saved and no custom comment overrides it
+    if (!forceRefresh && savedCloud && !cleanComment) {
+      const instantHit = buildInstantResultFromCloudVideoCache(
+        savedCloud,
+        action,
+        effectiveRequestedCount
+      );
+      if (instantHit) {
+        applyResultToUi(instantHit);
+        setLoadingAction(null);
+        setLiveProgressMsg(null);
+        return;
+      }
+    }
+
+    setLoadingAction(action);
+    setLiveProgressMsg(
+      savedCloud && !forceRefresh
+        ? 'Using saved Cloud Video Material for fast AI answer...'
+        : 'Checking video duration & starting server analyzer...'
+    );
 
     try {
       const response = await api.analyzeVideoLink({
-        videoUrl: trimmedUrl,
+        videoUrl: canonicalUrl,
         action,
-        additionalComment: additionalComment.trim() || undefined,
+        additionalComment: cleanComment || undefined,
         questionMode,
         questionCount: effectiveRequestedCount,
+        cachedMaterial:
+          !forceRefresh && savedCloud && savedCloud.extractedMaterial.trim().length >= 160
+            ? {
+                videoTitle: savedCloud.videoTitle,
+                detectedSubject: savedCloud.detectedSubject,
+                detectedLanguage: savedCloud.detectedLanguage,
+                durationSeconds: savedCloud.durationSeconds,
+                summary: savedCloud.summary,
+                topicsCovered: savedCloud.topicsCovered,
+                extractedMaterial: savedCloud.extractedMaterial,
+              }
+            : null,
       });
 
-      setResult(response);
-      const parts = deriveQuizPartsFromResult(response);
-      setQuizPartsDraft(parts);
-      setActivePartIndex(0);
-      if (parts.length > 0) {
-        setQuizTitleDraft(response.suggestedTitle || response.videoTitle || 'Video Lecture Quiz');
-      } else {
-        setQuizTitleDraft('');
+      applyResultToUi(response);
+
+      // Step 3: Save / enrich Cloud Video Material Memory (video link -> extracted material)
+      if (!cleanComment) {
+        void saveCloudVideoStudyCache(response).then((saved) => {
+          if (saved) setCloudRecord(saved);
+        });
+      } else if (!savedCloud && response.extractedMaterial) {
+        void saveCloudVideoStudyCache(response).then((saved) => {
+          if (saved) setCloudRecord(saved);
+        });
       }
     } catch (err) {
       const msg =
@@ -387,18 +522,19 @@ export function VideoLinkStudyView({
   };
 
   const handleRemoveDraftQuestion = (partIdx: number, questionId: string) => {
-    setQuizPartsDraft((prev) =>
-      prev.map((part, idx) =>
+    setQuizPartsDraft((prev) => {
+      const base = prev.length > 0 ? prev : deriveQuizPartsFromResult(result);
+      return base.map((part, idx) =>
         idx === partIdx
           ? { ...part, questions: part.questions.filter((q) => q.id !== questionId) }
           : part
-      )
-    );
+      );
+    });
   };
 
   const getPartTitle = (part: VideoQuizPart): string => {
     const base = quizTitleDraft.trim() || result?.suggestedTitle || 'Video Lecture Quiz';
-    if (quizPartsDraft.length <= 1) return base;
+    if (effectiveQuizParts.length <= 1) return base;
     return `${base} · Part ${part.partNumber}`;
   };
 
@@ -424,7 +560,7 @@ export function VideoLinkStudyView({
   };
 
   const handleSavePartToMyQuizzes = (partIdx: number, openImmediately = false) => {
-    const part = quizPartsDraft[partIdx];
+    const part = effectiveQuizParts[partIdx];
     if (!result || !part || part.questions.length === 0) return;
     const { quiz, stats } = api.saveNewQuizWithQuestions({
       title: getPartTitle(part),
@@ -438,15 +574,15 @@ export function VideoLinkStudyView({
   };
 
   const handleSaveAllPartsToMyQuizzes = () => {
-    if (!result || quizPartsDraft.length === 0) return;
+    if (!result || effectiveQuizParts.length === 0) return;
     const nextSaved: Record<number, QuizFile> = { ...savedQuizzesByPart };
-    quizPartsDraft.forEach((part, idx) => {
+    effectiveQuizParts.forEach((part, idx) => {
       if (nextSaved[idx] || part.questions.length === 0) return;
       const { quiz, stats } = api.saveNewQuizWithQuestions({
         title: getPartTitle(part),
         subject: result.detectedSubject || 'General',
         language: result.detectedLanguage || 'auto',
-        sourceSummary: `Video Link (Part ${part.partNumber}/${quizPartsDraft.length}): ${result.videoUrl}`,
+        sourceSummary: `Video Link (Part ${part.partNumber}/${effectiveQuizParts.length}): ${result.videoUrl}`,
         questions: part.questions,
       });
       nextSaved[idx] = quiz;
@@ -455,10 +591,97 @@ export function VideoLinkStudyView({
     setSavedQuizzesByPart(nextSaved);
   };
 
+  const buildResponseContextForAsk = (res: VideoStudyAnalysisResult): string => {
+    if (res.markdownContent && res.markdownContent.trim()) {
+      return res.markdownContent.trim().slice(0, 18_000);
+    }
+    if (Array.isArray(res.importantQuestions) && res.importantQuestions.length > 0) {
+      return res.importantQuestions
+        .slice(0, 35)
+        .map((q, i) => `Q${i + 1}. ${q.question}\nAnswer: ${q.answer}`)
+        .join('\n\n')
+        .slice(0, 18_000);
+    }
+    if (Array.isArray(res.questions) && res.questions.length > 0) {
+      return res.questions
+        .slice(0, 40)
+        .map(
+          (q, i) =>
+            `Q${i + 1}. ${q.question} (Ans: ${q.options[q.correctIndex] ?? ''})${
+              q.explanation ? ` — ${q.explanation}` : ''
+            }`
+        )
+        .join('\n')
+        .slice(0, 18_000);
+    }
+    return res.summary || '';
+  };
+
+  const handleOpenAskPanel = () => {
+    setAskPanelOpen(true);
+    setAskError(null);
+    window.setTimeout(() => {
+      askSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      askInputRef.current?.focus();
+    }, 80);
+  };
+
+  const handleSendAskPrompt = async (customPrompt?: string) => {
+    if (!result || askBusy) return;
+    const text = (customPrompt ?? askInput).trim();
+    if (!text) {
+      askInputRef.current?.focus();
+      return;
+    }
+
+    const userMsg = {
+      id: `ask-u-${Date.now().toString(36)}`,
+      role: 'user' as const,
+      text,
+    };
+    const priorHistory = askMessages.map((m) => ({ role: m.role, text: m.text }));
+    setAskMessages((prev) => [...prev, userMsg]);
+    if (!customPrompt) setAskInput('');
+    setAskBusy(true);
+    setAskError(null);
+
+    try {
+      const res = await api.askVideoTopic({
+        prompt: text,
+        videoTitle: result.videoTitle,
+        videoUrl: result.videoUrl,
+        detectedSubject: result.detectedSubject,
+        detectedLanguage: result.detectedLanguage,
+        summary: result.summary,
+        topicsCovered: result.topicsCovered,
+        responseContext: buildResponseContextForAsk(result),
+        extractedMaterial: result.extractedMaterial || cloudRecord?.extractedMaterial || undefined,
+        history: priorHistory,
+      });
+
+      setAskMessages((prev) => [
+        ...prev,
+        {
+          id: `ask-a-${Date.now().toString(36)}`,
+          role: 'assistant',
+          text: res.reply,
+        },
+      ]);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not get an answer right now. Please try again.';
+      setAskError(msg);
+    } finally {
+      setAskBusy(false);
+    }
+  };
+
   const activeLoadingCard = ACTION_CARDS.find((c) => c.id === loadingAction);
   const allPartsSaved =
-    quizPartsDraft.length > 0 &&
-    quizPartsDraft.every((p, idx) => p.questions.length === 0 || Boolean(savedQuizzesByPart[idx]));
+    effectiveQuizParts.length > 0 &&
+    effectiveQuizParts.every((p, idx) => p.questions.length === 0 || Boolean(savedQuizzesByPart[idx]));
   const durationBadge = formatDurationBadge(result?.durationSeconds);
 
   return (
@@ -519,19 +742,40 @@ export function VideoLinkStudyView({
 
         <div className="mt-2 flex flex-col gap-2 sm:flex-row">
           <input
+            ref={urlInputRef}
             id="video-link-input"
-            type="url"
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={videoUrl}
             onChange={(e) => {
               setVideoUrl(e.target.value);
               setErrorMsg(null);
+              setPasteNotice(null);
+            }}
+            onInput={(e) => {
+              const val = (e.target as HTMLInputElement).value;
+              if (val !== videoUrl) {
+                setVideoUrl(val);
+                setErrorMsg(null);
+                setPasteNotice(null);
+              }
+            }}
+            onPaste={(e) => {
+              const pasted = e.clipboardData?.getData('text');
+              if (pasted && pasted.trim()) {
+                e.preventDefault();
+                applyPastedOrTypedUrl(pasted);
+              }
             }}
             placeholder="https://youtu.be/... or https://www.youtube.com/watch?v=..."
             className="w-full min-w-0 flex-1 rounded-2xl border border-slate-300/90 bg-white px-4 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:outline-none dark:border-purple-400/30 dark:bg-[#1b1445] dark:text-white dark:placeholder:text-purple-300/50 dark:focus:border-fuchsia-400 dark:focus:bg-[#221a56] dark:focus:text-white"
           />
           <button
             type="button"
-            onClick={handlePasteLink}
+            onClick={() => void handlePasteLink()}
             className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-purple-400/35 bg-purple-600/15 px-4 py-3 text-xs font-semibold text-purple-700 transition hover:bg-purple-600/25 dark:bg-purple-500/20 dark:text-purple-100 dark:hover:bg-purple-500/30"
           >
             <ClipboardPaste className="h-4 w-4" />
@@ -543,7 +787,7 @@ export function VideoLinkStudyView({
           <p className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-300">{pasteNotice}</p>
         )}
 
-        {/* LIVE YOUTUBE THUMBNAIL PREVIEW */}
+        {/* LIVE YOUTUBE THUMBNAIL PREVIEW + CLOUD MEMORY INDICATOR */}
         {detectedYouTubeId && (
           <div className="mt-3 flex items-center gap-3 overflow-hidden rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-2.5">
             <img
@@ -552,12 +796,28 @@ export function VideoLinkStudyView({
               className="h-16 w-28 shrink-0 rounded-xl object-cover shadow"
             />
             <div className="min-w-0 flex-1">
-              <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                YouTube Lecture Ready
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  YouTube Lecture Ready
+                </span>
+                {cloudRecord && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-200">
+                    <Cloud className="h-3 w-3" />
+                    Saved in Cloud · Instant Ready
+                  </span>
+                )}
+                {!cloudRecord && cloudLookupBusy && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-purple-300/75">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Checking Cloud...
+                  </span>
+                )}
               </div>
               <p className="mt-1 truncate text-xs text-slate-700 dark:text-purple-100/90">
-                AI will analyze both spoken audio &amp; board/screen questions.
+                {cloudRecord
+                  ? `${cloudRecord.videoTitle} · Saved material ready for instant Quiz, Notes & Q&A.`
+                  : 'AI will analyze both spoken audio & board/screen questions and remember material in Cloud.'}
               </p>
             </div>
           </div>
@@ -567,7 +827,9 @@ export function VideoLinkStudyView({
           <div className="mt-3 flex items-center gap-2 rounded-2xl border border-cyan-400/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-800 dark:text-cyan-200">
             <Link2 className="h-4 w-4 shrink-0" />
             <span>
-              Public web/lecture URL detected. Note: Public YouTube links give the deepest frame-by-frame &amp; audio analysis.
+              {cloudRecord
+                ? `Cloud Memory Found: "${cloudRecord.videoTitle}" — tap any action for instant results.`
+                : 'Public web/lecture URL detected. Note: Public YouTube links give the deepest frame-by-frame & audio analysis.'}
             </span>
           </div>
         )}
@@ -769,10 +1031,30 @@ export function VideoLinkStudyView({
                         : ''}
                     </span>
                   )}
+                  {result.fromCloudCache && (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-fuchsia-500/20 px-2.5 py-0.5 text-fuchsia-700 dark:text-fuchsia-200">
+                      <Zap className="h-3 w-3" />
+                      {result.fromCloudCache === 'instant'
+                        ? 'Instant from Cloud Memory'
+                        : 'Fast Cloud Material AI'}
+                    </span>
+                  )}
                 </div>
-                <h2 className="mt-2 font-display text-lg font-bold text-slate-900 dark:text-white sm:text-xl">
-                  {result.videoTitle}
-                </h2>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white sm:text-xl">
+                    {result.videoTitle}
+                  </h2>
+                  {result.fromCloudCache && (
+                    <button
+                      type="button"
+                      onClick={() => void runVideoAction(result.action, { forceRefresh: true })}
+                      className="inline-flex items-center gap-1 rounded-lg border border-purple-400/30 bg-purple-500/10 px-2.5 py-1 text-[11px] font-semibold text-purple-700 transition hover:bg-purple-500/20 dark:text-purple-200"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Re-analyze Video Fresh
+                    </button>
+                  )}
+                </div>
                 {result.summary && (
                   <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-purple-200/85 sm:text-sm">
                     {result.summary}
@@ -804,13 +1086,13 @@ export function VideoLinkStudyView({
           {(result.action === 'make_quiz' || result.action === 'important_quiz') && activePart && (
             <div className="glass-card rounded-3xl border border-purple-400/30 p-4 dark:bg-[#130d33]/95 sm:p-5">
               {/* Multi-Part Switcher when > 150 Questions shifted into Part 2, Part 3... */}
-              {quizPartsDraft.length > 1 && (
+              {effectiveQuizParts.length > 1 && (
                 <div className="mb-4 rounded-2xl border border-fuchsia-400/35 bg-fuchsia-500/10 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-bold text-fuchsia-700 dark:text-fuchsia-200">
                       <Layers className="h-4 w-4 shrink-0" />
                       <span>
-                        Auto-Split into {quizPartsDraft.length} Quizzes ({totalGeneratedQuestions} Total Qs · Max {MAX_PER_SINGLE_QUIZ}/Quiz)
+                        Auto-Split into {effectiveQuizParts.length} Quizzes ({totalGeneratedQuestions} Total Qs · Max {MAX_PER_SINGLE_QUIZ}/Quiz)
                       </span>
                     </div>
                     {!allPartsSaved ? (
@@ -820,17 +1102,17 @@ export function VideoLinkStudyView({
                         className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow hover:bg-emerald-500"
                       >
                         <Save className="h-3.5 w-3.5" />
-                        Save All {quizPartsDraft.length} Quizzes
+                        Save All {effectiveQuizParts.length} Quizzes
                       </button>
                     ) : (
                       <span className="inline-flex items-center gap-1 rounded-xl bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-300">
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        All {quizPartsDraft.length} Saved!
+                        All {effectiveQuizParts.length} Saved!
                       </span>
                     )}
                   </div>
                   <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    {quizPartsDraft.map((part, idx) => {
+                    {effectiveQuizParts.map((part, idx) => {
                       const isCurrent = idx === activePartIndex;
                       const isPartSaved = Boolean(savedQuizzesByPart[idx]);
                       return (
@@ -860,7 +1142,7 @@ export function VideoLinkStudyView({
                     htmlFor="video-quiz-title"
                     className="text-xs font-semibold text-slate-600 dark:text-purple-200"
                   >
-                    {quizPartsDraft.length > 1
+                    {effectiveQuizParts.length > 1
                       ? `Base Quiz Name (Viewing Part ${activePart.partNumber} · ${activePart.questions.length} Qs)`
                       : `Quiz Name (${activePart.questions.length} Questions)`}
                   </label>
@@ -880,7 +1162,7 @@ export function VideoLinkStudyView({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-600 to-purple-600 px-4 py-2.5 text-xs font-bold text-white shadow-md transition hover:brightness-110 disabled:opacity-50"
                   >
                     <Play className="h-4 w-4 fill-white" />
-                    {quizPartsDraft.length > 1 ? `Solve Part ${activePart.partNumber}` : 'Solve Now'}
+                    {effectiveQuizParts.length > 1 ? `Solve Part ${activePart.partNumber}` : 'Solve Now'}
                   </button>
                   {!savedQuizzesByPart[activePartIndex] ? (
                     <button
@@ -890,7 +1172,7 @@ export function VideoLinkStudyView({
                       className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-600/20 px-4 py-2.5 text-xs font-bold text-emerald-700 transition hover:bg-emerald-600/30 dark:text-emerald-200 disabled:opacity-50"
                     >
                       <Save className="h-4 w-4" />
-                      {quizPartsDraft.length > 1
+                      {effectiveQuizParts.length > 1
                         ? `Save Part ${activePart.partNumber}`
                         : 'Save to My Quizzes'}
                     </button>
@@ -1097,6 +1379,187 @@ export function VideoLinkStudyView({
               />
             </div>
           )}
+
+          {/* FOLLOW-UP "ASK" BUTTON & AI TOPIC ASSISTANT (Shown below every video response) */}
+          <div ref={askSectionRef}>
+            {!askPanelOpen ? (
+              <div className="glass-card flex flex-col items-start justify-between gap-3 rounded-3xl border border-cyan-400/35 bg-gradient-to-r from-cyan-500/10 via-purple-500/10 to-fuchsia-500/10 p-4 shadow-md dark:border-cyan-400/30 dark:bg-[#130d33]/95 sm:flex-row sm:items-center sm:px-5">
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                    Have a doubt or want AI to work on this topic?
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-purple-200/80">
+                    Ask any question, request simpler Hindi explanation, memory tricks, exam answers, or extra practice from this video.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenAskPanel}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-cyan-500 via-purple-600 to-fuchsia-600 px-5 py-2.5 text-sm font-bold text-white shadow-[0_6px_20px_rgba(168,85,247,0.4)] transition hover:brightness-110 active:scale-95"
+                >
+                  <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                  Ask
+                </button>
+              </div>
+            ) : (
+              <div className="glass-card rounded-3xl border border-cyan-400/40 p-4 shadow-lg dark:bg-[#130d33]/95 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 pb-3 dark:border-purple-400/20">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-purple-600 text-white shadow">
+                      <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white sm:text-base">
+                        Ask AI about this Video
+                      </h3>
+                      <p className="truncate text-[11px] text-slate-500 dark:text-purple-200/75">
+                        {result.videoTitle}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {askMessages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAskMessages([]);
+                          setAskError(null);
+                        }}
+                        className="rounded-xl border border-slate-200/80 px-2.5 py-1 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-100 dark:border-purple-400/25 dark:text-purple-200 dark:hover:bg-purple-500/20"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setAskPanelOpen(false)}
+                      aria-label="Close Ask panel"
+                      className="rounded-xl p-1.5 text-slate-500 transition hover:bg-slate-200/70 dark:text-purple-200 dark:hover:bg-purple-500/20"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick 1-Tap Task Suggestions */}
+                {askMessages.length === 0 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {[
+                      'Isko aur simple Hindi me samjhao',
+                      'Short tricks aur key formulas list banao',
+                      'Exam ke liye long answer likh kar do',
+                      'Is topic par 5 extra practice questions aur answers do',
+                    ].map((quickTask) => (
+                      <button
+                        key={quickTask}
+                        type="button"
+                        disabled={askBusy}
+                        onClick={() => void handleSendAskPrompt(quickTask)}
+                        className="rounded-xl border border-purple-400/30 bg-purple-500/10 px-3 py-1.5 text-left text-xs font-medium text-purple-800 transition hover:bg-purple-500/20 disabled:opacity-50 dark:text-purple-100"
+                      >
+                        {quickTask}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Conversation Thread */}
+                {askMessages.length > 0 && (
+                  <div className="mt-3 max-h-[420px] space-y-3 overflow-y-auto pr-1">
+                    {askMessages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`rounded-2xl p-3.5 text-sm ${
+                          msg.role === 'user'
+                            ? 'ml-6 border border-purple-400/35 bg-purple-600/15 text-slate-900 dark:bg-purple-600/25 dark:text-white sm:ml-12'
+                            : 'mr-2 border border-slate-200/80 bg-white/90 text-slate-800 dark:border-cyan-400/25 dark:bg-[#1a1342]/95 dark:text-purple-100 sm:mr-6'
+                        }`}
+                      >
+                        <div className="mb-1 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wide text-purple-600 dark:text-cyan-300">
+                            {msg.role === 'user' ? 'You' : 'StudyQuiz AI'}
+                          </span>
+                          {msg.role === 'assistant' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(msg.id, msg.text)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold text-slate-500 transition hover:bg-purple-500/15 hover:text-purple-700 dark:text-purple-300 dark:hover:text-white"
+                            >
+                              {copiedKey === msg.id ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedKey === msg.id ? 'Copied' : 'Copy'}
+                            </button>
+                          )}
+                        </div>
+                        {msg.role === 'assistant' ? (
+                          <RichAiText
+                            content={msg.text}
+                            compact
+                            className="font-devanagari text-sm text-slate-800 dark:text-purple-100/95"
+                          />
+                        ) : (
+                          <p className="whitespace-pre-wrap text-sm">{msg.text}</p>
+                        )}
+                      </div>
+                    ))}
+                    {askBusy && (
+                      <div className="mr-6 flex items-center gap-2 rounded-2xl border border-cyan-400/25 bg-cyan-500/10 px-4 py-3 text-xs font-semibold text-cyan-700 dark:text-cyan-200">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        StudyQuiz AI is thinking on this video topic...
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {askError && (
+                  <div
+                    role="alert"
+                    className="mt-3 flex items-start gap-2 rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{askError}</span>
+                  </div>
+                )}
+
+                {/* Input Row */}
+                <div className="mt-3 flex items-end gap-2">
+                  <textarea
+                    ref={askInputRef}
+                    rows={2}
+                    value={askInput}
+                    onChange={(e) => {
+                      setAskInput(e.target.value);
+                      if (askError) setAskError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSendAskPrompt();
+                      }
+                    }}
+                    placeholder="Is video topic par kuch bhi puchho ya kaam do (e.g. doubt solve karo, Hindi notes banao, formulas samjhao)..."
+                    className="min-w-0 flex-1 resize-none rounded-2xl border border-slate-300/90 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-purple-400/30 dark:bg-[#1b1445] dark:text-white dark:placeholder:text-purple-300/55 dark:focus:border-cyan-400"
+                  />
+                  <button
+                    type="button"
+                    disabled={askBusy || !askInput.trim()}
+                    onClick={() => void handleSendAskPrompt()}
+                    className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-2xl bg-gradient-to-r from-cyan-500 via-purple-600 to-fuchsia-600 px-4 text-xs font-bold text-white shadow-md transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {askBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Send className="h-4 w-4" />
+                    )}
+                    Ask
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </section>
       )}
     </div>

@@ -21,12 +21,22 @@ const javaFiles = [
   'HinataAssistantPlugin.java',
   'HinataAssistantService.java',
   'HinataAssistActivity.java',
-  'StudyAssistInteractionService.java',
-  'StudyAssistSessionService.java',
+  'MyVoiceInteractionService.java',
+  'MyVoiceInteractionSessionService.java',
+  'MyRecognitionService.java',
   'AppUpdaterPlugin.java',
   'GoogleAuthPlugin.java',
   'FileExporterPlugin.java',
 ];
+
+// Clean up any obsolete/conflicting assist service files from older syncs
+for (const obsoleteJava of ['StudyAssistInteractionService.java', 'StudyAssistSessionService.java']) {
+  const obsoletePath = path.join(javaPackageDir, obsoleteJava);
+  if (fs.existsSync(obsoletePath)) {
+    fs.unlinkSync(obsoletePath);
+    console.log(`Removed obsolete native file: ${path.relative(rootDir, obsoletePath)}`);
+  }
+}
 
 for (const fileName of javaFiles) {
   const src = path.join(nativeSourceDir, fileName);
@@ -55,16 +65,33 @@ const networkSecurityXml = `<?xml version="1.0" encoding="utf-8"?>
 fs.writeFileSync(networkSecurityConfigPath, networkSecurityXml, 'utf8');
 console.log('Generated res/xml/network_security_config.xml (HTTPS-only release transport).');
 
-// Generate res/xml/assist_interaction_service.xml for Android Default Digital Assistant (Home button long-press)
-const assistInteractionConfigPath = path.join(xmlResDir, 'assist_interaction_service.xml');
-const assistInteractionXml = `<?xml version="1.0" encoding="utf-8"?>
+// Remove obsolete incomplete assist XML if present from older builds
+const obsoleteAssistXmlPath = path.join(xmlResDir, 'assist_interaction_service.xml');
+if (fs.existsSync(obsoleteAssistXmlPath)) {
+  fs.unlinkSync(obsoleteAssistXmlPath);
+  console.log('Removed obsolete res/xml/assist_interaction_service.xml.');
+}
+
+// Generate res/xml/assist_service.xml for Android / Samsung One UI Default Digital Assistant
+const assistServiceConfigPath = path.join(xmlResDir, 'assist_service.xml');
+const assistServiceXml = `<?xml version="1.0" encoding="utf-8"?>
 <voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:sessionService="com.studyquiz.ai.StudyAssistSessionService"
+    android:sessionService="com.studyquiz.ai.MyVoiceInteractionSessionService"
+    android:recognitionService="com.studyquiz.ai.MyRecognitionService"
+    android:settingsActivity="com.studyquiz.ai.MainActivity"
     android:supportsAssist="true"
     android:supportsLaunchVoiceAssistFromKeyguard="false" />
 `;
-fs.writeFileSync(assistInteractionConfigPath, assistInteractionXml, 'utf8');
-console.log('Generated res/xml/assist_interaction_service.xml (Android Default Digital Assistant).');
+fs.writeFileSync(assistServiceConfigPath, assistServiceXml, 'utf8');
+console.log('Generated res/xml/assist_service.xml (complete Android / Samsung One UI Digital Assistant metadata).');
+
+// Generate res/xml/recognition_service.xml paired with MyRecognitionService
+const recognitionServiceConfigPath = path.join(xmlResDir, 'recognition_service.xml');
+const recognitionServiceXml = `<?xml version="1.0" encoding="utf-8"?>
+<recognition-service xmlns:android="http://schemas.android.com/apk/res/android" />
+`;
+fs.writeFileSync(recognitionServiceConfigPath, recognitionServiceXml, 'utf8');
+console.log('Generated res/xml/recognition_service.xml (paired RecognitionService metadata).');
 
 // Generate transparent translucent theme for HinataAssistActivity so it floats cleanly over any app
 const valuesResDir = path.join(androidAppMain, 'res', 'values');
@@ -121,10 +148,18 @@ const queriesBlock = `    <queries>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="*/*" />
         </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
     </queries>`;
 
 if (!xml.includes('android.media.action.IMAGE_CAPTURE')) {
   xml = xml.replace('<application', `${queriesBlock}\n\n    <application`);
+} else if (!xml.includes('android.speech.RecognitionService')) {
+  xml = xml.replace(
+    '</queries>',
+    `        <intent>\n            <action android:name="android.speech.RecognitionService" />\n        </intent>\n    </queries>`
+  );
 }
 
 // Security hardening on <application>: disable allowBackup & attach HTTPS-only networkSecurityConfig (AUD-016)
@@ -168,23 +203,41 @@ if (!xml.includes('HinataAssistantService')) {
   xml = xml.replace('</application>', `${hinataServiceDeclaration}\n    </application>`);
 }
 
+// Strip any stale/incomplete StudyAssist* service declarations from previous builds
+xml = xml.replace(/\s*<service[^>]*android:name="[^"]*StudyAssistInteractionService"[\s\S]*?<\/service>/g, '');
+xml = xml.replace(/\s*<service[^>]*android:name="[^"]*StudyAssistSessionService"[^>]*\/>/g, '');
+xml = xml.replace(/\s*<service[^>]*android:name="[^"]*StudyAssistSessionService"[\s\S]*?<\/service>/g, '');
+
 const assistServicesDeclaration = `        <service
-            android:name=".StudyAssistInteractionService"
-            android:label="StudyQuiz AI — Hinata Live"
+            android:name=".MyVoiceInteractionService"
+            android:label="StudyQuiz AI"
             android:permission="android.permission.BIND_VOICE_INTERACTION"
             android:exported="true">
             <meta-data
                 android:name="android.voice_interaction"
-                android:resource="@xml/assist_interaction_service" />
+                android:resource="@xml/assist_service" />
             <intent-filter>
                 <action android:name="android.service.voice.VoiceInteractionService" />
             </intent-filter>
         </service>
 
         <service
-            android:name=".StudyAssistSessionService"
+            android:name=".MyVoiceInteractionSessionService"
             android:permission="android.permission.BIND_VOICE_INTERACTION"
-            android:exported="true" />`;
+            android:exported="true" />
+
+        <service
+            android:name=".MyRecognitionService"
+            android:label="StudyQuiz AI Voice Recognition"
+            android:permission="android.permission.BIND_SPEECH_RECOGNITION"
+            android:exported="true">
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/recognition_service" />
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+        </service>`;
 
 const hinataAssistActivityDeclaration = `        <activity
             android:name=".HinataAssistActivity"
@@ -204,7 +257,7 @@ if (!xml.includes('HinataAssistActivity')) {
   xml = xml.replace('</application>', `${hinataAssistActivityDeclaration}\n    </application>`);
 }
 
-if (!xml.includes('StudyAssistInteractionService')) {
+if (!xml.includes('MyVoiceInteractionService')) {
   xml = xml.replace('</application>', `${assistServicesDeclaration}\n    </application>`);
 }
 

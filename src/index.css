@@ -648,6 +648,120 @@
   }
 }
 
+/* ==========================================================================
+   Quantum Prism Teleport Transition System (2.0s)
+   ========================================================================== */
+.quantum-stage {
+  position: relative;
+  overflow: hidden;
+  perspective: 1000px;
+}
+
+@keyframes quantumImplode {
+  0% {
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px) brightness(1);
+    opacity: 1;
+  }
+  45% {
+    transform: scale(0.84) rotate(-2deg);
+    filter: blur(4px) brightness(1.5) contrast(1.25);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(0.55) rotate(-5deg);
+    filter: blur(14px) brightness(2.2);
+    opacity: 0;
+  }
+}
+
+@keyframes quantumMaterialize {
+  0% {
+    transform: scale(1.18) rotate(3deg);
+    filter: blur(14px) brightness(2);
+    opacity: 0;
+  }
+  55% {
+    transform: scale(0.985) rotate(-0.5deg);
+    filter: blur(1px) brightness(1.18);
+    opacity: 0.96;
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px) brightness(1);
+    opacity: 1;
+  }
+}
+
+.quantum-implode {
+  animation: quantumImplode calc(var(--q-dur, 2000ms) * 0.48) cubic-bezier(0.7, 0, 0.84, 0) forwards;
+  will-change: transform, opacity, filter;
+}
+
+.quantum-materialize {
+  animation: quantumMaterialize calc(var(--q-dur, 2000ms) * 0.54) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity, filter;
+}
+
+/* 45-Tile (5x9) 3D Holographic Prism Matrix */
+.quantum-prism-grid {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  pointer-events: none;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  grid-template-rows: repeat(9, 1fr);
+  gap: 3px;
+  padding: 3px;
+  perspective: 900px;
+}
+
+.quantum-prism-tile {
+  border-radius: 6px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(2, 6, 23, 0.98));
+  border: 1px solid var(--q-accent-1, #22d3ee);
+  box-shadow: inset 0 0 12px var(--q-glow, rgba(34, 211, 238, 0.7)),
+              0 0 10px var(--q-glow, rgba(34, 211, 238, 0.7));
+  opacity: 0;
+  transform: scale(0.1) rotateX(75deg) rotateY(-45deg) translateZ(-60px);
+  will-change: transform, opacity;
+  animation: quantumTileWave calc(var(--q-dur, 2000ms) * 0.72) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation-delay: var(--q-delay, 0ms);
+}
+
+@keyframes quantumTileWave {
+  0% {
+    opacity: 0;
+    transform: scale(0.15) rotateX(75deg) rotateY(-45deg) translateZ(-70px);
+  }
+  26% {
+    opacity: 0.95;
+    transform: scale(1.03) rotateX(0deg) rotateY(0deg) translateZ(18px);
+  }
+  52% {
+    opacity: 0.98;
+    transform: scale(0.82) rotateX(-18deg) rotateY(22deg) translateZ(35px);
+  }
+  76% {
+    opacity: 0.85;
+    transform: scale(1.02) rotateX(0deg) rotateY(0deg) translateZ(10px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.1) rotateX(-70deg) rotateY(55deg) translateZ(-80px);
+  }
+}
+
+.quantum-vortex-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 9995;
+  pointer-events: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

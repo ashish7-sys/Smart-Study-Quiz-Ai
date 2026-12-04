@@ -291,6 +291,133 @@
         "updatedAt"
       ]
     },
+    "VideoStudyCache": {
+      "title": "VideoStudyCache",
+      "description": "Shared cloud mapping from canonical video link to extracted study material and reusable AI outputs (zero PII, zero video files stored).",
+      "type": "object",
+      "properties": {
+        "videoKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic canonical key (yt_<videoId> or url_<hash>)."
+        },
+        "videoUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1000,
+          "description": "Canonical public video link."
+        },
+        "videoTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Detected title of the lecture video."
+        },
+        "sourceKind": {
+          "type": "string",
+          "enum": ["youtube_native", "web_url_context"],
+          "description": "Type of public video source."
+        },
+        "detectedSubject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Detected academic subject."
+        },
+        "detectedLanguage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Primary teaching language of the lecture."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Video duration in seconds, or -1 if unknown."
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 3000,
+          "description": "Short overview summary of the video."
+        },
+        "topicsCovered": {
+          "type": "array",
+          "description": "Up to 40 topic strings covered in the lecture."
+        },
+        "extractedMaterial": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160000,
+          "description": "Extracted lecture study material digest stored in cloud so repeated queries answer instantly without saving the video."
+        },
+        "explainMarkdown": {
+          "type": "string",
+          "maxLength": 160000,
+          "description": "Cached full explanation notes markdown."
+        },
+        "summaryMarkdown": {
+          "type": "string",
+          "maxLength": 120000,
+          "description": "Cached revision summary notes markdown."
+        },
+        "importantQuestions": {
+          "type": "array",
+          "description": "Up to 80 cached important exam Q&A maps."
+        },
+        "quizQuestions": {
+          "type": "array",
+          "description": "Up to 160 cached sanitized MCQ maps for Make Quiz."
+        },
+        "importantQuizQuestions": {
+          "type": "array",
+          "description": "Up to 120 cached sanitized high-yield MCQ maps for Quiz of Important Questions."
+        },
+        "contributorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Original creator Firebase Auth UID (immutable)."
+        },
+        "modelLabel": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "AI model label that produced the latest cached material."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when first cached."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "videoKey",
+        "videoUrl",
+        "videoTitle",
+        "sourceKind",
+        "detectedSubject",
+        "detectedLanguage",
+        "durationSeconds",
+        "summary",
+        "topicsCovered",
+        "extractedMaterial",
+        "explainMarkdown",
+        "summaryMarkdown",
+        "importantQuestions",
+        "quizQuestions",
+        "importantQuizQuestions",
+        "contributorId",
+        "modelLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AdminRecord": {
       "title": "AdminRecord",
       "description": "Server-managed admin registry document (read-only to owner/admin, never client-writable).",
@@ -318,6 +445,10 @@
     "/sharedQuizzes/{fingerprintId}": {
       "schema": { "$ref": "#/entities/SharedQuiz" },
       "description": "Public multi-user Others' Quizzes hub deduplicated by content fingerprint ID."
+    },
+    "/videoStudyCache/{videoKey}": {
+      "schema": { "$ref": "#/entities/VideoStudyCache" },
+      "description": "Shared cloud cache mapping video link keys to extracted study material for instant multi-user recall."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },

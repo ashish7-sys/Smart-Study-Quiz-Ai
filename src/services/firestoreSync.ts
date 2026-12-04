@@ -14,9 +14,21 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import type { QuizAttemptSummary, QuizFile, QuizQuestion } from '../types';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import type {
+  QuizAttemptSummary,
+  QuizFile,
+  QuizQuestion,
+  VideoImportantQuestionItem,
+  VideoStudyAction,
+  VideoStudyAnalysisResult,
+} from '../types';
 import { normalizeQuizQuestion } from './localOfflineStore';
+import {
+  computeVideoCacheKey,
+  extractYouTubeVideoId,
+  normalizeCanonicalVideoUrl,
+} from '../utils/videoUrl';
 
 // Blueprint constants synchronized verbatim with firebase-blueprint.json & firestore.rules
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -689,3 +701,527 @@ export function subscribeCloudSharedQuizzes(
     }
   );
 }
+
+// ============================================================================
+// Shared Cloud Video Material Cache (/videoStudyCache/{videoKey})
+// Stores canonical video link -> extracted study material (ZERO video files!)
+// so same or any other student gets instant answers from saved knowledge.
+// ============================================================================
+
+const LOCAL_VIDEO_CACHE_KEY = 'sq_video_material_cache_v1';
+const MAX_LOCAL_VIDEO_CACHE_ENTRIES = 12;
+
+export interface CloudVideoStudyRecord {
+  videoKey: string;
+  videoUrl: string;
+  videoTitle: string;
+  sourceKind: 'youtube_native' | 'web_url_context';
+  detectedSubject: string;
+  detectedLanguage: string;
+  durationSeconds: number | null;
+  summary: string;
+  topicsCovered: string[];
+  extractedMaterial: string;
+  explainMarkdown: string;
+  summaryMarkdown: string;
+  importantQuestions: VideoImportantQuestionItem[];
+  quizQuestions: QuizQuestion[];
+  importantQuizQuestions: QuizQuestion[];
+  contributorId: string;
+  modelLabel: string;
+  updatedAt: string;
+}
+
+function readLocalVideoCacheMap(): Record<string, CloudVideoStudyRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_VIDEO_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, CloudVideoStudyRecord>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalVideoCacheRecord(record: CloudVideoStudyRecord): void {
+  if (typeof window === 'undefined' || !record.videoKey) return;
+  try {
+    const map = readLocalVideoCacheMap();
+    map[record.videoKey] = record;
+    const sortedEntries = Object.entries(map)
+      .sort(
+        ([, a], [, b]) =>
+          new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+      )
+      .slice(0, MAX_LOCAL_VIDEO_CACHE_ENTRIES);
+    window.localStorage.setItem(
+      LOCAL_VIDEO_CACHE_KEY,
+      JSON.stringify(Object.fromEntries(sortedEntries))
+    );
+  } catch {
+    // Ignore localStorage quota limits gracefully
+  }
+}
+
+function sanitizeImportantQuestionForCloud(
+  item: VideoImportantQuestionItem,
+  idx: number
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: sanitizeId(item.id || `imp-${idx + 1}`, 'imp'),
+    question: clampString(item.question, 1000, 'Important Question'),
+    answer: clampString(item.answer, 2500, 'Refer to lecture notes.'),
+    reason: clampString(item.reason, 300, 'High-Yield Exam Topic'),
+    conceptTag: clampString(item.conceptTag, 80, 'General'),
+  };
+  if (typeof item.timestamp === 'string' && item.timestamp.trim()) {
+    out.timestamp = item.timestamp.trim().slice(0, 40);
+  }
+  return out;
+}
+
+function mergeUniqueTopics(existingTopics: string[], newTopics: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...existingTopics, ...newTopics]) {
+    const clean = typeof raw === 'string' ? raw.trim().slice(0, 100) : '';
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+function mergeExtractedMaterialStrings(existingMat: string, nextMat: string): string {
+  const a = existingMat.trim();
+  const b = nextMat.trim();
+  if (!a) return b.slice(0, 155_000);
+  if (!b) return a.slice(0, 155_000);
+  if (a.includes(b.slice(0, Math.min(200, b.length)))) {
+    return (b.length > a.length ? b : a).slice(0, 155_000);
+  }
+  if (b.includes(a.slice(0, Math.min(200, a.length)))) {
+    return b.slice(0, 155_000);
+  }
+  return `${a}\n\n---\n\n${b}`.slice(0, 155_000);
+}
+
+function hydrateCloudVideoRecord(
+  videoKey: string,
+  data: Record<string, unknown>
+): CloudVideoStudyRecord {
+  const rawDuration = typeof data.durationSeconds === 'number' ? data.durationSeconds : -1;
+  return {
+    videoKey,
+    videoUrl: String(data.videoUrl || ''),
+    videoTitle: String(data.videoTitle || 'Lecture Video'),
+    sourceKind: data.sourceKind === 'web_url_context' ? 'web_url_context' : 'youtube_native',
+    detectedSubject: String(data.detectedSubject || 'General'),
+    detectedLanguage: String(data.detectedLanguage || 'auto'),
+    durationSeconds: rawDuration >= 0 ? rawDuration : null,
+    summary: String(data.summary || ''),
+    topicsCovered: Array.isArray(data.topicsCovered)
+      ? data.topicsCovered.filter((t): t is string => typeof t === 'string').slice(0, 40)
+      : [],
+    extractedMaterial: String(data.extractedMaterial || ''),
+    explainMarkdown: String(data.explainMarkdown || ''),
+    summaryMarkdown: String(data.summaryMarkdown || ''),
+    importantQuestions: Array.isArray(data.importantQuestions)
+      ? (data.importantQuestions as VideoImportantQuestionItem[])
+      : [],
+    quizQuestions: Array.isArray(data.quizQuestions)
+      ? (data.quizQuestions as Partial<QuizQuestion>[]).map((q, i) => normalizeQuizQuestion(q, i))
+      : [],
+    importantQuizQuestions: Array.isArray(data.importantQuizQuestions)
+      ? (data.importantQuizQuestions as Partial<QuizQuestion>[]).map((q, i) =>
+          normalizeQuizQuestion(q, i)
+        )
+      : [],
+    contributorId: String(data.contributorId || ''),
+    modelLabel: String(data.modelLabel || 'StudyQuiz Cloud AI'),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+/**
+ * Looks up saved extracted video material by canonical link key in Firestore
+ * (/videoStudyCache/{videoKey}), with automatic local cache fallback.
+ */
+export async function fetchCloudVideoStudyCache(
+  rawUrl: string
+): Promise<CloudVideoStudyRecord | null> {
+  const videoKey = computeVideoCacheKey(rawUrl);
+  if (!videoKey || !VALID_ID_REGEX.test(videoKey)) return null;
+
+  const localHit = readLocalVideoCacheMap()[videoKey] ?? null;
+
+  if (!auth.currentUser) {
+    return localHit;
+  }
+
+  const path = `videoStudyCache/${videoKey}`;
+  try {
+    const snap = await getDoc(doc(db, 'videoStudyCache', videoKey));
+    if (!snap.exists()) {
+      return localHit;
+    }
+    const record = hydrateCloudVideoRecord(videoKey, snap.data() as Record<string, unknown>);
+    writeLocalVideoCacheRecord(record);
+    return record;
+  } catch (err) {
+    // Log structured Firestore error per SDK spec, while falling back cleanly to local cache
+    try {
+      handleFirestoreError(err, OperationType.GET, path);
+    } catch {
+      // Do not break Video Study UX if offline or rules temporarily deny
+    }
+    return localHit;
+  }
+}
+
+/**
+ * Saves or enriches the Cloud Firestore mapping (video link -> extracted study material)
+ * so the same or any other student pasting this link gets instant answers.
+ */
+export async function saveCloudVideoStudyCache(
+  result: VideoStudyAnalysisResult
+): Promise<CloudVideoStudyRecord | null> {
+  const videoKey = computeVideoCacheKey(result.videoUrl);
+  const canonicalUrl = normalizeCanonicalVideoUrl(result.videoUrl) || result.videoUrl;
+  if (!videoKey || !VALID_ID_REGEX.test(videoKey) || !canonicalUrl) return null;
+
+  const prevLocal = readLocalVideoCacheMap()[videoKey] ?? null;
+
+  const buildMaterialFromResult = (): string => {
+    if (result.extractedMaterial && result.extractedMaterial.trim().length > 40) {
+      return result.extractedMaterial.trim();
+    }
+    const lines: string[] = [
+      `Video Title: ${result.videoTitle}`,
+      `Subject: ${result.detectedSubject} | Language: ${result.detectedLanguage}`,
+      result.summary ? `Summary: ${result.summary}` : '',
+      result.topicsCovered?.length ? `Topics: ${result.topicsCovered.join(', ')}` : '',
+      result.markdownContent ? result.markdownContent : '',
+      result.importantQuestions?.length
+        ? result.importantQuestions
+            .slice(0, 50)
+            .map((iq, idx) => `${idx + 1}. Q: ${iq.question} | A: ${iq.answer}`)
+            .join('\n')
+        : '',
+      result.questions?.length
+        ? result.questions
+            .slice(0, 100)
+            .map(
+              (q, idx) =>
+                `${idx + 1}. ${q.question} -> ${q.options[q.correctIndex] ?? ''} (${q.explanation})`
+            )
+            .join('\n')
+        : '',
+    ].filter(Boolean);
+    return lines.join('\n\n');
+  };
+
+  const freshMaterial = buildMaterialFromResult();
+  const nextExplain =
+    result.action === 'explain' && result.markdownContent?.trim()
+      ? result.markdownContent.trim().slice(0, 155_000)
+      : prevLocal?.explainMarkdown || '';
+  const nextSummaryMd =
+    result.action === 'summarize' && result.markdownContent?.trim()
+      ? result.markdownContent.trim().slice(0, 115_000)
+      : prevLocal?.summaryMarkdown || '';
+  const nextImpQs =
+    result.action === 'important_questions' &&
+    Array.isArray(result.importantQuestions) &&
+    result.importantQuestions.length > 0
+      ? result.importantQuestions.slice(0, 80)
+      : prevLocal?.importantQuestions || [];
+  const nextQuizQs =
+    result.action === 'make_quiz' &&
+    Array.isArray(result.questions) &&
+    result.questions.length > 0 &&
+    result.questions.length >= (prevLocal?.quizQuestions?.length ?? 0)
+      ? result.questions.slice(0, 160)
+      : prevLocal?.quizQuestions || [];
+  const nextImpQuizQs =
+    result.action === 'important_quiz' &&
+    Array.isArray(result.questions) &&
+    result.questions.length > 0 &&
+    result.questions.length >= (prevLocal?.importantQuizQuestions?.length ?? 0)
+      ? result.questions.slice(0, 120)
+      : prevLocal?.importantQuizQuestions || [];
+
+  const mergedLocalRecord: CloudVideoStudyRecord = {
+    videoKey,
+    videoUrl: canonicalUrl.slice(0, 1000),
+    videoTitle: clampString(result.videoTitle, 200, 'Lecture Video'),
+    sourceKind: result.sourceKind === 'web_url_context' ? 'web_url_context' : 'youtube_native',
+    detectedSubject: clampString(result.detectedSubject, 80, 'General'),
+    detectedLanguage: clampString(result.detectedLanguage, 40, 'auto'),
+    durationSeconds:
+      typeof result.durationSeconds === 'number' && Number.isFinite(result.durationSeconds)
+        ? Math.min(86400, Math.max(0, Math.round(result.durationSeconds)))
+        : prevLocal?.durationSeconds ?? null,
+    summary: clampOptionalString(result.summary || prevLocal?.summary || '', 3000),
+    topicsCovered: mergeUniqueTopics(prevLocal?.topicsCovered || [], result.topicsCovered || []),
+    extractedMaterial: clampString(
+      mergeExtractedMaterialStrings(prevLocal?.extractedMaterial || '', freshMaterial),
+      155_000,
+      result.videoTitle || 'Lecture Material'
+    ),
+    explainMarkdown: nextExplain,
+    summaryMarkdown: nextSummaryMd,
+    importantQuestions: nextImpQs,
+    quizQuestions: nextQuizQs,
+    importantQuizQuestions: nextImpQuizQs,
+    contributorId: auth.currentUser?.uid || prevLocal?.contributorId || 'local',
+    modelLabel: clampOptionalString(result.modelLabel || 'StudyQuiz AI', 100),
+    updatedAt: new Date().toISOString(),
+  };
+
+  writeLocalVideoCacheRecord(mergedLocalRecord);
+
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    return mergedLocalRecord;
+  }
+
+  const uid = sanitizeId(user.uid, 'user');
+  const path = `videoStudyCache/${videoKey}`;
+  const ref = doc(db, 'videoStudyCache', videoKey);
+
+  try {
+    // Ensure /users/{uid} exists to satisfy Firestore exists(/users/$(request.auth.uid)) check
+    await ensureCloudUserProfile(user, {});
+
+    const existingSnap = await getDoc(ref);
+
+    if (!existingSnap.exists()) {
+      const createPayload = {
+        videoKey,
+        videoUrl: mergedLocalRecord.videoUrl,
+        videoTitle: mergedLocalRecord.videoTitle,
+        sourceKind: mergedLocalRecord.sourceKind,
+        detectedSubject: mergedLocalRecord.detectedSubject,
+        detectedLanguage: mergedLocalRecord.detectedLanguage,
+        durationSeconds: mergedLocalRecord.durationSeconds ?? -1,
+        summary: mergedLocalRecord.summary,
+        topicsCovered: mergedLocalRecord.topicsCovered,
+        extractedMaterial: mergedLocalRecord.extractedMaterial,
+        explainMarkdown: mergedLocalRecord.explainMarkdown,
+        summaryMarkdown: mergedLocalRecord.summaryMarkdown,
+        importantQuestions: mergedLocalRecord.importantQuestions
+          .slice(0, 80)
+          .map((item, idx) => sanitizeImportantQuestionForCloud(item, idx)),
+        quizQuestions: mergedLocalRecord.quizQuestions
+          .slice(0, 160)
+          .map((q) => sanitizeQuestionForCloud(q, true)),
+        importantQuizQuestions: mergedLocalRecord.importantQuizQuestions
+          .slice(0, 120)
+          .map((q) => sanitizeQuestionForCloud(q, true)),
+        contributorId: uid,
+        modelLabel: mergedLocalRecord.modelLabel,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(ref, createPayload);
+      return mergedLocalRecord;
+    }
+
+    const existingData = hydrateCloudVideoRecord(
+      videoKey,
+      existingSnap.data() as Record<string, unknown>
+    );
+
+    const combinedTopics = mergeUniqueTopics(
+      existingData.topicsCovered,
+      mergedLocalRecord.topicsCovered
+    );
+    const combinedMaterial = clampString(
+      mergeExtractedMaterialStrings(
+        existingData.extractedMaterial,
+        mergedLocalRecord.extractedMaterial
+      ),
+      155_000,
+      existingData.videoTitle || 'Lecture Material'
+    );
+    const combinedExplain = (
+      result.action === 'explain' && result.markdownContent?.trim()
+        ? result.markdownContent.trim()
+        : existingData.explainMarkdown || mergedLocalRecord.explainMarkdown
+    ).slice(0, 155_000);
+    const combinedSummaryMd = (
+      result.action === 'summarize' && result.markdownContent?.trim()
+        ? result.markdownContent.trim()
+        : existingData.summaryMarkdown || mergedLocalRecord.summaryMarkdown
+    ).slice(0, 115_000);
+    const combinedImpQs =
+      result.action === 'important_questions' &&
+      Array.isArray(result.importantQuestions) &&
+      result.importantQuestions.length > 0
+        ? result.importantQuestions.slice(0, 80)
+        : existingData.importantQuestions.length > 0
+          ? existingData.importantQuestions.slice(0, 80)
+          : mergedLocalRecord.importantQuestions.slice(0, 80);
+    const combinedQuizQs =
+      result.action === 'make_quiz' &&
+      Array.isArray(result.questions) &&
+      result.questions.length >= existingData.quizQuestions.length
+        ? result.questions.slice(0, 160)
+        : existingData.quizQuestions.length > 0
+          ? existingData.quizQuestions.slice(0, 160)
+          : mergedLocalRecord.quizQuestions.slice(0, 160);
+    const combinedImpQuizQs =
+      result.action === 'important_quiz' &&
+      Array.isArray(result.questions) &&
+      result.questions.length >= existingData.importantQuizQuestions.length
+        ? result.questions.slice(0, 120)
+        : existingData.importantQuizQuestions.length > 0
+          ? existingData.importantQuizQuestions.slice(0, 120)
+          : mergedLocalRecord.importantQuizQuestions.slice(0, 120);
+
+    const isOriginalContributor = existingData.contributorId === uid;
+    const baseEnrichment: Record<string, unknown> = {
+      topicsCovered: combinedTopics,
+      extractedMaterial: combinedMaterial,
+      explainMarkdown: combinedExplain,
+      summaryMarkdown: combinedSummaryMd,
+      importantQuestions: combinedImpQs.map((item, idx) =>
+        sanitizeImportantQuestionForCloud(item, idx)
+      ),
+      quizQuestions: combinedQuizQs.map((q) => sanitizeQuestionForCloud(q, true)),
+      importantQuizQuestions: combinedImpQuizQs.map((q) => sanitizeQuestionForCloud(q, true)),
+      modelLabel: mergedLocalRecord.modelLabel,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isOriginalContributor) {
+      baseEnrichment.videoTitle = mergedLocalRecord.videoTitle;
+      baseEnrichment.detectedSubject = mergedLocalRecord.detectedSubject;
+      baseEnrichment.detectedLanguage = mergedLocalRecord.detectedLanguage;
+      baseEnrichment.durationSeconds =
+        mergedLocalRecord.durationSeconds ?? existingData.durationSeconds ?? -1;
+      baseEnrichment.summary = mergedLocalRecord.summary || existingData.summary;
+    }
+
+    await updateDoc(ref, baseEnrichment);
+
+    const updatedRecord: CloudVideoStudyRecord = {
+      ...existingData,
+      ...(isOriginalContributor
+        ? {
+            videoTitle: mergedLocalRecord.videoTitle,
+            detectedSubject: mergedLocalRecord.detectedSubject,
+            detectedLanguage: mergedLocalRecord.detectedLanguage,
+            durationSeconds: mergedLocalRecord.durationSeconds ?? existingData.durationSeconds,
+            summary: mergedLocalRecord.summary || existingData.summary,
+          }
+        : {}),
+      topicsCovered: combinedTopics,
+      extractedMaterial: combinedMaterial,
+      explainMarkdown: combinedExplain,
+      summaryMarkdown: combinedSummaryMd,
+      importantQuestions: combinedImpQs,
+      quizQuestions: combinedQuizQs,
+      importantQuizQuestions: combinedImpQuizQs,
+      modelLabel: mergedLocalRecord.modelLabel,
+      updatedAt: new Date().toISOString(),
+    };
+    writeLocalVideoCacheRecord(updatedRecord);
+    return updatedRecord;
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    } catch {
+      // Non-fatal: local cache already saved; do not disrupt the student's completed result
+    }
+    return mergedLocalRecord;
+  }
+}
+
+/**
+ * Checks if a CloudVideoStudyRecord already contains a direct instant answer
+ * for the requested action (when no custom additionalComment overrides it).
+ */
+export function buildInstantResultFromCloudVideoCache(
+  record: CloudVideoStudyRecord,
+  action: VideoStudyAction,
+  requestedQuestionCount: number
+): VideoStudyAnalysisResult | null {
+  const videoId = extractYouTubeVideoId(record.videoUrl);
+  const base = {
+    action,
+    videoUrl: record.videoUrl,
+    videoId,
+    sourceKind: record.sourceKind,
+    videoTitle: record.videoTitle,
+    durationSeconds: record.durationSeconds,
+    segmentsProcessed: 1,
+    totalSegments: 1,
+    detectedSubject: record.detectedSubject,
+    detectedLanguage: record.detectedLanguage,
+    summary: record.summary,
+    topicsCovered: record.topicsCovered,
+    extractedMaterial: record.extractedMaterial,
+    fromCloudCache: 'instant' as const,
+    modelUsed: 'cloud-memory-cache',
+    modelLabel: `Cloud Memory · ${record.modelLabel || 'Saved Material'}`,
+  };
+
+  if (action === 'explain' && record.explainMarkdown.trim().length >= 80) {
+    return {
+      ...base,
+      suggestedTitle: `Full Explanation · ${record.videoTitle}`.slice(0, 110),
+      markdownContent: record.explainMarkdown,
+    };
+  }
+
+  if (action === 'summarize' && record.summaryMarkdown.trim().length >= 80) {
+    return {
+      ...base,
+      suggestedTitle: `Summary · ${record.videoTitle}`.slice(0, 110),
+      markdownContent: record.summaryMarkdown,
+    };
+  }
+
+  if (action === 'important_questions' && record.importantQuestions.length > 0) {
+    return {
+      ...base,
+      suggestedTitle: `Important Questions · ${record.videoTitle}`.slice(0, 110),
+      importantQuestions: record.importantQuestions,
+    };
+  }
+
+  if (action === 'make_quiz' && record.quizQuestions.length > 0) {
+    // Serve instantly if cached quiz satisfies the requested count (or all_from_video when we already have >= 15 Qs)
+    if (requestedQuestionCount <= record.quizQuestions.length) {
+      const sliced = record.quizQuestions.slice(0, requestedQuestionCount);
+      return {
+        ...base,
+        suggestedTitle: record.videoTitle.slice(0, 110),
+        questions: sliced,
+      };
+    }
+  }
+
+  if (action === 'important_quiz' && record.importantQuizQuestions.length > 0) {
+    if (requestedQuestionCount <= record.importantQuizQuestions.length) {
+      const sliced = record.importantQuizQuestions.slice(0, requestedQuestionCount);
+      return {
+        ...base,
+        suggestedTitle: `Important Qs: ${record.videoTitle}`.slice(0, 110),
+        questions: sliced,
+      };
+    }
+  }
+
+  return null;
+}
+

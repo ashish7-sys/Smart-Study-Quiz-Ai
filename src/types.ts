@@ -299,6 +299,16 @@ export interface VideoQuizPart {
   questions: QuizQuestion[];
 }
 
+export interface VideoCachedMaterialPayload {
+  videoTitle?: string;
+  detectedSubject?: string;
+  detectedLanguage?: string;
+  durationSeconds?: number | null;
+  summary?: string;
+  topicsCovered?: string[];
+  extractedMaterial: string;
+}
+
 export interface VideoStudyAnalysisResult {
   action: VideoStudyAction;
   videoUrl: string;
@@ -313,6 +323,8 @@ export interface VideoStudyAnalysisResult {
   suggestedTitle: string;
   summary: string;
   topicsCovered: string[];
+  extractedMaterial?: string;
+  fromCloudCache?: 'instant' | 'material_ai';
   markdownContent?: string;
   importantQuestions?: VideoImportantQuestionItem[];
   questions?: QuizQuestion[];

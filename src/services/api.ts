@@ -960,6 +960,7 @@ export const api = {
     additionalComment?: string;
     questionCount?: number;
     questionMode?: import('../types').VideoQuestionCountMode;
+    cachedMaterial?: import('../types').VideoCachedMaterialPayload | null;
   }): Promise<import('../types').VideoStudyAnalysisResult> {
     const currentProfile = localOfflineStore.listQuizzes().stats;
     const actionNames: Record<import('../types').VideoStudyAction, string> = {
@@ -1015,6 +1016,96 @@ export const api = {
     };
     saveLastVideoStudyResult(normalized);
     return normalized;
+  },
+
+  async askVideoTopic(payload: {
+    prompt: string;
+    videoTitle?: string;
+    videoUrl?: string;
+    detectedSubject?: string;
+    detectedLanguage?: string;
+    summary?: string;
+    topicsCovered?: string[];
+    responseContext?: string;
+    extractedMaterial?: string;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  }): Promise<{
+    reply: string;
+    modelUsed: string;
+    modelLabel: string;
+  }> {
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const requestBody = {
+      ...payload,
+      studentClass: currentProfile.studentClass ?? undefined,
+    };
+
+    try {
+      return await requestAiJson<{
+        reply: string;
+        modelUsed: string;
+        modelLabel: string;
+      }>(
+        '/api/video/ask',
+        {
+          method: 'POST',
+          body: JSON.stringify(requestBody),
+        },
+        90_000
+      );
+    } catch (err) {
+      const is404 = err instanceof ApiHttpError && err.status === 404;
+      if (!is404) throw err;
+
+      // Graceful fallback to /api/chat if remote server has not yet deployed /api/video/ask
+      const contextHeader = [
+        payload.videoTitle ? `Video Topic: ${payload.videoTitle}` : '',
+        payload.detectedSubject ? `Subject: ${payload.detectedSubject}` : '',
+        payload.summary ? `Summary: ${payload.summary.slice(0, 1200)}` : '',
+        payload.extractedMaterial
+          ? `Extracted Notes: ${payload.extractedMaterial.slice(0, 2200)}`
+          : payload.responseContext
+            ? `Current Response: ${payload.responseContext.slice(0, 2200)}`
+            : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const messages: Array<{ role: 'user' | 'assistant'; text: string }> = [
+        ...(payload.history ?? []).slice(-6),
+        {
+          role: 'user',
+          text: `${contextHeader}\n\nStudent Question / Task on this video topic:\n${payload.prompt}`.slice(
+            0,
+            3950
+          ),
+        },
+      ];
+
+      const chatRes = await requestAiJson<{
+        reply: string;
+        modelUsed: string;
+        modelLabel: string;
+      }>(
+        '/api/chat',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            messages,
+            forceQuiz: false,
+            userName: currentProfile.userName ?? undefined,
+            studentClass: currentProfile.studentClass ?? undefined,
+          }),
+        },
+        90_000
+      );
+
+      return {
+        reply: chatRes.reply,
+        modelUsed: chatRes.modelUsed,
+        modelLabel: chatRes.modelLabel,
+      };
+    }
   },
 
   saveNewQuizWithQuestions(payload: {

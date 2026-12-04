@@ -45,6 +45,7 @@ interface HinataAssistantPluginInterface {
   stopSticker(): Promise<{ stopped: boolean }>;
   startScreenSelection(): Promise<{ started: boolean; needsProjection?: boolean }>;
   consumePendingAssistLaunch(): Promise<HinataAssistLaunchEvent>;
+  readClipboard(): Promise<{ text: string }>;
   addListener(
     eventName: 'hinataOpenSheet',
     listenerFunc: (data: { source?: string }) => void
@@ -221,6 +222,16 @@ export const nativeHinataAssistant = {
       return await HinataAssistantNative.consumePendingAssistLaunch();
     } catch {
       return { launchedFromAssist: false, hasScreenshot: false };
+    }
+  },
+
+  async readClipboard(): Promise<string> {
+    if (!isNativeHinataAssistantAvailable()) return '';
+    try {
+      const res = await HinataAssistantNative.readClipboard();
+      return typeof res?.text === 'string' ? res.text.trim() : '';
+    } catch {
+      return '';
     }
   },
 

@@ -89,7 +89,26 @@ import { FirstRunNameModal } from './components/FirstRunNameModal';
 import { StudyQuizLogoMark } from './components/MascotAndIcons';
 import { AuthWelcomeScreen } from './components/AuthWelcomeScreen';
 import { StudyQuizLoadingScreen } from './components/StudyQuizLoadingScreen';
+import {
+  QuantumTransitionOverlay,
+  type QuantumThemeKey,
+} from './components/QuantumTransitionOverlay';
 import ProfileAvatar from './components/ProfileAvatar';
+
+const QUANTUM_DURATION_MS = 2000;
+const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
+  // Group 1 (First 1/3): Quantum Cyan (#22d3ee + #818cf8)
+  capture: 'cyan',
+  video: 'cyan',
+  chat: 'cyan',
+  // Group 2 (Second 1/3): Solar Gold (#fbbf24 + #fb7185)
+  analytics: 'gold',
+  weak: 'gold',
+  settings: 'gold',
+  // Group 3 (Final 1/3): Plasma Magenta (#e879f9 + #38bdf8)
+  quiz: 'magenta',
+  flashcards: 'magenta',
+};
 
 // Code-split heavy secondary views & modals to reduce initial WebView cold-boot JS parse time (AUD-017)
 const StudyCaptureWorkspace = lazy(() =>
@@ -258,6 +277,75 @@ function StudyQuizMainApp() {
   // Launch onto the futuristic mobile-first Home Page
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  // Quantum Prism Teleport controller for existing in-app screen transitions (never touches app launch splash)
+  const [quantumActive, setQuantumActive] = useState(false);
+  const [quantumTheme, setQuantumTheme] = useState<QuantumThemeKey>('cyan');
+  const [quantumPhase, setQuantumPhase] = useState<'idle' | 'implode' | 'materialize'>('idle');
+  const [quantumRunId, setQuantumRunId] = useState(0);
+  const quantumSwapTimerRef = useRef<number | null>(null);
+  const quantumEndTimerRef = useRef<number | null>(null);
+  const bootSplashGoneRef = useRef(bootSplashGone);
+  bootSplashGoneRef.current = bootSplashGone;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  useEffect(() => {
+    return () => {
+      if (quantumSwapTimerRef.current !== null) window.clearTimeout(quantumSwapTimerRef.current);
+      if (quantumEndTimerRef.current !== null) window.clearTimeout(quantumEndTimerRef.current);
+    };
+  }, []);
+
+  const triggerQuantumTransition = useCallback((theme: QuantumThemeKey, onSwap: () => void) => {
+    if (quantumSwapTimerRef.current !== null) {
+      window.clearTimeout(quantumSwapTimerRef.current);
+      quantumSwapTimerRef.current = null;
+    }
+    if (quantumEndTimerRef.current !== null) {
+      window.clearTimeout(quantumEndTimerRef.current);
+      quantumEndTimerRef.current = null;
+    }
+
+    if (!bootSplashGoneRef.current) {
+      onSwap();
+      return;
+    }
+
+    setQuantumTheme(theme);
+    setQuantumPhase('implode');
+    setQuantumActive(true);
+    setQuantumRunId((id) => id + 1);
+
+    const swapDelay = Math.round(QUANTUM_DURATION_MS * 0.46);
+    quantumSwapTimerRef.current = window.setTimeout(() => {
+      quantumSwapTimerRef.current = null;
+      onSwap();
+      setQuantumPhase('materialize');
+    }, swapDelay);
+
+    quantumEndTimerRef.current = window.setTimeout(() => {
+      quantumEndTimerRef.current = null;
+      setQuantumPhase('idle');
+      setQuantumActive(false);
+    }, QUANTUM_DURATION_MS + 60);
+  }, []);
+
+  const switchTab = useCallback(
+    (targetTab: WorkspaceTab, beforeSwap?: () => void) => {
+      const theme = QUANTUM_TAB_THEMES[targetTab];
+      if (!theme || targetTab === activeTabRef.current) {
+        beforeSwap?.();
+        setActiveTab(targetTab);
+        return;
+      }
+      triggerQuantumTransition(theme, () => {
+        beforeSwap?.();
+        setActiveTab(targetTab);
+      });
+    },
+    [triggerQuantumTransition]
+  );
 
   // Auto-open shared Friend Challenge links (?challenge=SQ-XXXXXX) on boot
   useEffect(() => {
@@ -479,15 +567,22 @@ function StudyQuizMainApp() {
     autoOpenCropper?: boolean;
   } | null>(null);
 
-  // Sync backend URL & trigger one-time First-Launch Permissions setup on Android APK (asks ONCE, never again)
+  // Sync backend URL on Android APK mount
   useEffect(() => {
     if (!isNativeHinataAssistantAvailable()) return;
-    let cancelled = false;
     const baseUrl = getActiveApiBaseUrl();
     if (baseUrl) {
       void nativeHinataAssistant.setApiBaseUrl(baseUrl);
     }
+  }, []);
+
+  // Trigger one-time First-Launch Permissions setup IMMEDIATELY after the intro splash finishes
+  // (before Login / AuthWelcomeScreen and before Student Details modal so onboarding never crashes)
+  useEffect(() => {
+    if (!bootSplashGone) return;
+    if (!isNativeHinataAssistantAvailable()) return;
     if (isFirstLaunchPermissionsDoneLocally()) return;
+    let cancelled = false;
 
     void (async () => {
       const st = await nativeHinataAssistant.getStatus();
@@ -513,7 +608,7 @@ function StudyQuizMainApp() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [bootSplashGone]);
 
   useEffect(() => {
     if (!isNativeHinataAssistantAvailable()) return;
@@ -2631,30 +2726,30 @@ function StudyQuizMainApp() {
   }, []);
 
   const handleNewSession = () => {
-    setActiveChallenge(null);
-    setEphemeralWeakQuiz(null);
-    setActiveQuizId(null);
-    setActiveTab('capture');
-    setCaptureError(null);
+    switchTab('capture', () => {
+      setActiveChallenge(null);
+      setEphemeralWeakQuiz(null);
+      setActiveQuizId(null);
+      setCaptureError(null);
+    });
   };
 
   // Direct Quiz Launch: clicking any saved quiz file opens CBT / Exam Quiz directly
   const handleSelectQuiz = (quizId: string) => {
-    setActiveChallenge(null);
-    setEphemeralWeakQuiz(null);
-    setActiveQuizId(quizId);
     const chosen = mergedQuizzes.find((q) => q.id === quizId);
-    if (chosen && chosen.questions.length > 0) {
-      setActiveTab('quiz');
-    } else {
-      setActiveTab('capture');
-    }
+    const nextTab: WorkspaceTab = chosen && chosen.questions.length > 0 ? 'quiz' : 'capture';
+    switchTab(nextTab, () => {
+      setActiveChallenge(null);
+      setEphemeralWeakQuiz(null);
+      setActiveQuizId(quizId);
+    });
   };
 
   const handleOpenFriendChallenge = (challenge: FriendChallenge) => {
-    setActiveChallenge(challenge);
-    setEphemeralWeakQuiz(challenge.quiz);
-    setActiveTab('quiz');
+    switchTab('quiz', () => {
+      setActiveChallenge(challenge);
+      setEphemeralWeakQuiz(challenge.quiz);
+    });
   };
 
   const handleCreateOrUpdateSession = async (input: {
@@ -2886,8 +2981,9 @@ function StudyQuizMainApp() {
     };
 
     // Keep Weak Practice transient so it NEVER pollutes My Quizzes or duplicates Weak Bank questions
-    setEphemeralWeakQuiz(transientQuiz);
-    setActiveTab('quiz');
+    switchTab('quiz', () => {
+      setEphemeralWeakQuiz(transientQuiz);
+    });
     pushNotification(
       'Weak Bank Practice Ready',
       `Practicing ${transientQuiz.questions.length} weak questions — solved ones will clear automatically.`
@@ -3349,6 +3445,20 @@ function StudyQuizMainApp() {
   return (
     <>
       {bootSplashOverlay}
+      <QuantumTransitionOverlay
+        key={quantumRunId}
+        active={quantumActive}
+        theme={quantumTheme}
+        durationMs={QUANTUM_DURATION_MS}
+      />
+      {firstLaunchPermsOpen && (
+        <Suspense fallback={null}>
+          <FirstLaunchPermissionsModal
+            open={firstLaunchPermsOpen}
+            onComplete={() => setFirstLaunchPermsOpen(false)}
+          />
+        </Suspense>
+      )}
       {!authReady ? (
         <div className="h-screen w-screen bg-[#02020b]" aria-hidden="true" />
       ) : showAuthScreen ? (
@@ -3381,10 +3491,10 @@ function StudyQuizMainApp() {
         onSelectQuiz={handleSelectQuiz}
         onViewPerformance={(id) => setPerformanceQuizId(id)}
         onOpenMyQuizzes={() => setActiveTab('quizzes')}
-        onOpenAnalytics={() => setActiveTab('analytics')}
-        onOpenWeakBank={() => setActiveTab('weak')}
-        onOpenFlashcards={() => setActiveTab('flashcards')}
-        onOpenSettings={() => setActiveTab('settings')}
+        onOpenAnalytics={() => switchTab('analytics')}
+        onOpenWeakBank={() => switchTab('weak')}
+        onOpenFlashcards={() => switchTab('flashcards')}
+        onOpenSettings={() => switchTab('settings')}
         onRenameQuiz={handleRenameQuiz}
         onTogglePinQuiz={handleTogglePinQuiz}
         onDeleteQuiz={handleDeleteQuiz}
@@ -3433,7 +3543,7 @@ function StudyQuizMainApp() {
             {isCloudAuthenticated && firebaseUser && (
               <button
                 type="button"
-                onClick={() => setActiveTab('settings')}
+                onClick={() => switchTab('settings')}
                 title={`Cloud Synced · ${firebaseUser.email || firebaseUser.displayName}`}
                 className="inline-flex h-9 items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-400/35 dark:bg-emerald-500/15 dark:text-emerald-200"
               >
@@ -3459,7 +3569,7 @@ function StudyQuizMainApp() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('settings')}
+              onClick={() => switchTab('settings')}
               aria-label={`Profile settings for ${profileDisplayName}`}
               title={
                 effectiveStats?.userName ? `${effectiveStats.userName} · Settings` : 'Profile & Settings'
@@ -3556,7 +3666,7 @@ function StudyQuizMainApp() {
                             } else if (n.quizId) {
                               handleSelectQuiz(n.quizId);
                             } else if (n.actionTab) {
-                              setActiveTab(n.actionTab);
+                              switchTab(n.actionTab);
                             }
                           }}
                           className="w-full text-left"
@@ -3610,14 +3720,23 @@ function StudyQuizMainApp() {
               handleSelectQuiz(activeQuizId);
             }
           }}
-          onOpenServerSettings={() => setActiveTab('settings')}
+          onOpenServerSettings={() => switchTab('settings')}
         />
 
         {/* Scrollable Workspace Viewport */}
         <main
           className={`flex-1 overflow-x-hidden ${
-            activeTab === 'chat' ? 'overflow-hidden' : 'overflow-y-auto'
+            quantumPhase !== 'idle'
+              ? `quantum-stage ${quantumPhase === 'implode' ? 'quantum-implode' : 'quantum-materialize'}`
+              : activeTab === 'chat'
+                ? 'overflow-hidden'
+                : 'overflow-y-auto'
           }`}
+          style={
+            quantumPhase !== 'idle'
+              ? ({ '--q-dur': `${QUANTUM_DURATION_MS}ms` } as React.CSSProperties)
+              : undefined
+          }
         >
           {firebaseUser && !firebaseUser.emailVerified && !verifyBannerDismissed && activeTab !== 'quiz' && (
             <div className="mx-auto max-w-5xl px-4 pt-3 sm:px-6">
@@ -3680,17 +3799,33 @@ function StudyQuizMainApp() {
           )}
           <Suspense
             fallback={
-              <StudyQuizLoadingScreen
-                fullscreen={false}
-                message="Opening workspace..."
-              />
+              <div
+                className="relative min-h-[72vh] w-full bg-[#020617]/80"
+                role="status"
+                aria-live="polite"
+                aria-label="Opening workspace..."
+              >
+                <QuantumTransitionOverlay
+                  active={bootSplashGone && !quantumActive}
+                  theme={QUANTUM_TAB_THEMES[activeTab] ?? 'cyan'}
+                  durationMs={QUANTUM_DURATION_MS}
+                />
+              </div>
             }
           >
           {loading ? (
-            <StudyQuizLoadingScreen
-              fullscreen={false}
-              message="Loading your study workspace..."
-            />
+            <div
+              className="relative min-h-[72vh] w-full bg-[#020617]/80"
+              role="status"
+              aria-live="polite"
+              aria-label="Loading your study workspace..."
+            >
+              <QuantumTransitionOverlay
+                active={bootSplashGone}
+                theme="cyan"
+                durationMs={QUANTUM_DURATION_MS}
+              />
+            </div>
           ) : loadError ? (
             <div className="mx-auto max-w-lg px-6 py-16 text-center">
               <AlertCircle className="mx-auto h-8 w-8 text-rose-500" />
@@ -3715,25 +3850,25 @@ function StudyQuizMainApp() {
               quizzes={mergedQuizzes}
               stats={effectiveStats}
               onStartStudying={() => {
-                setCaptureInitialFocus(null);
-                setActiveTab('capture');
+                switchTab('capture', () => setCaptureInitialFocus(null));
               }}
-              onOpenFlashcards={() => setActiveTab('flashcards')}
-              onOpenVideoStudy={() => setActiveTab('video')}
-              onOpenAnalytics={() => setActiveTab('analytics')}
+              onOpenFlashcards={() => switchTab('flashcards')}
+              onOpenVideoStudy={() => switchTab('video')}
+              onOpenAnalytics={() => switchTab('analytics')}
               onOpenAllQuizzes={() => setActiveTab('quizzes')}
               onSelectQuiz={handleSelectQuiz}
               onViewPerformance={(id) => setPerformanceQuizId(id)}
-              onOpenAiChat={() => setActiveTab('chat')}
+              onOpenAiChat={() => switchTab('chat')}
             />
           ) : activeTab === 'video' ? (
             <VideoLinkStudyView
               onBackHome={() => setActiveTab('home')}
-              onOpenSettings={() => setActiveTab('settings')}
+              onOpenSettings={() => switchTab('settings')}
               onSolveVideoQuiz={(transientQuiz) => {
-                setActiveChallenge(null);
-                setEphemeralWeakQuiz(transientQuiz);
-                setActiveTab('quiz');
+                switchTab('quiz', () => {
+                  setActiveChallenge(null);
+                  setEphemeralWeakQuiz(transientQuiz);
+                });
               }}
               onOpenSavedQuiz={handleSelectQuiz}
               onQuizCreatedAndSaved={(createdQuiz, nextStats, options) => {
@@ -3750,10 +3885,11 @@ function StudyQuizMainApp() {
                   }
                 );
                 if (options?.openImmediately) {
-                  setActiveChallenge(null);
-                  setEphemeralWeakQuiz(null);
-                  setActiveQuizId(createdQuiz.id);
-                  setActiveTab('quiz');
+                  switchTab('quiz', () => {
+                    setActiveChallenge(null);
+                    setEphemeralWeakQuiz(null);
+                    setActiveQuizId(createdQuiz.id);
+                  });
                 }
               }}
             />
@@ -3787,7 +3923,7 @@ function StudyQuizMainApp() {
               }}
               onOpenQuiz={handleSelectQuiz}
               onBackHome={() => setActiveTab('home')}
-              onOpenServerSettings={() => setActiveTab('settings')}
+              onOpenServerSettings={() => switchTab('settings')}
             />
           ) : activeTab === 'quizzes' ? (
             <MyQuizzesView
@@ -3808,7 +3944,7 @@ function StudyQuizMainApp() {
             <AnalyticsDashboard
               quizzes={mergedQuizzes}
               stats={effectiveStats}
-              onPracticeWeakTopics={() => setActiveTab('weak')}
+              onPracticeWeakTopics={() => switchTab('weak')}
               onOpenQuiz={handleSelectQuiz}
             />
           ) : activeTab === 'weak' ? (
@@ -3852,19 +3988,26 @@ function StudyQuizMainApp() {
               onToggleBookmark={handleToggleBookmark}
               onRecordAttempt={handleRecordAttempt}
               onBackToCapture={() => {
-                setActiveChallenge(null);
-                setEphemeralWeakQuiz(null);
-                setActiveTab('capture');
+                switchTab('capture', () => {
+                  setActiveChallenge(null);
+                  setEphemeralWeakQuiz(null);
+                });
               }}
               onBackToQuizzes={() => {
                 const wasChallenge = Boolean(activeChallenge);
                 const wasTransient = Boolean(ephemeralWeakQuiz?.isTransientSolve);
                 const wasWeak = Boolean(ephemeralWeakQuiz) && !wasTransient && !wasChallenge;
-                setActiveChallenge(null);
-                setEphemeralWeakQuiz(null);
-                setActiveTab(
-                  wasChallenge ? 'quizzes' : wasTransient ? 'capture' : wasWeak ? 'weak' : 'quizzes'
-                );
+                const nextTab: WorkspaceTab = wasChallenge
+                  ? 'quizzes'
+                  : wasTransient
+                    ? 'capture'
+                    : wasWeak
+                      ? 'weak'
+                      : 'quizzes';
+                switchTab(nextTab, () => {
+                  setActiveChallenge(null);
+                  setEphemeralWeakQuiz(null);
+                });
               }}
               onGoHome={() => {
                 setActiveChallenge(null);
@@ -3878,18 +4021,19 @@ function StudyQuizMainApp() {
               activeQuizId={activeQuizId}
               onRateFlashcard={handleRateFlashcard}
               onPersistImportantFlags={handlePersistImportantFlags}
-              onBackToCapture={() => setActiveTab('capture')}
+              onBackToCapture={() => switchTab('capture')}
             />
           ) : (
             <StudyCaptureWorkspace
               initialFocusMode={captureInitialFocus}
               onConsumeInitialFocusMode={() => setCaptureInitialFocus(null)}
               onBackHome={() => setActiveTab('home')}
-              onOpenSettings={() => setActiveTab('settings')}
+              onOpenSettings={() => switchTab('settings')}
               onSolveExtractedQuiz={(transientQuiz) => {
-                setActiveChallenge(null);
-                setEphemeralWeakQuiz(transientQuiz);
-                setActiveTab('quiz');
+                switchTab('quiz', () => {
+                  setActiveChallenge(null);
+                  setEphemeralWeakQuiz(transientQuiz);
+                });
               }}
               onQuizCreatedAndSaved={(createdQuiz, nextStats, options) => {
                 upsertQuizInState(createdQuiz);
@@ -3905,10 +4049,11 @@ function StudyQuizMainApp() {
                   }
                 );
                 if (options?.openImmediately) {
-                  setActiveChallenge(null);
-                  setEphemeralWeakQuiz(null);
-                  setActiveQuizId(createdQuiz.id);
-                  setActiveTab('quiz');
+                  switchTab('quiz', () => {
+                    setActiveChallenge(null);
+                    setEphemeralWeakQuiz(null);
+                    setActiveQuizId(createdQuiz.id);
+                  });
                 }
               }}
             />
@@ -3930,8 +4075,8 @@ function StudyQuizMainApp() {
             onSelectHome={() => setActiveTab('home')}
             onSelectQuizzes={() => setActiveTab('quizzes')}
             onTriggerQuestionFinder={handleCentralPlusButton}
-            onSelectWeakBank={() => setActiveTab('weak')}
-            onSelectSettings={() => setActiveTab('settings')}
+            onSelectWeakBank={() => switchTab('weak')}
+            onSelectSettings={() => switchTab('settings')}
           />
         )}
       </div>
@@ -3960,13 +4105,11 @@ function StudyQuizMainApp() {
         onClearPendingSlides={handleClearPendingSlides}
         onSwitchToCameraAutoScan={() => {
           window.localStorage.setItem(FINDER_PERMISSION_GRANTED_KEY, '1');
-          setCaptureInitialFocus('camera');
-          setActiveTab('capture');
+          switchTab('capture', () => setCaptureInitialFocus('camera'));
         }}
         onSwitchToPhotoUpload={() => {
           window.localStorage.setItem(FINDER_PERMISSION_GRANTED_KEY, '1');
-          setCaptureInitialFocus('photos');
-          setActiveTab('capture');
+          switchTab('capture', () => setCaptureInitialFocus('photos'));
         }}
         onToggleOrbActive={handleToggleOrbActive}
         onStartNextQuiz={handleStartNextQuizFromUi}
@@ -3982,7 +4125,7 @@ function StudyQuizMainApp() {
 
       {/* One-Time Post-Login Name & Optional Class Onboarding Modal */}
       <FirstRunNameModal
-        open={showNameModal}
+        open={showNameModal && !firstLaunchPermsOpen}
         initialName={stats?.userName || firebaseUser?.displayName || ''}
         initialClass={stats?.studentClass === 'All Classes' ? '' : (stats?.studentClass ?? '')}
         onSubmitProfile={handleSaveProfile}
@@ -4048,12 +4191,6 @@ function StudyQuizMainApp() {
             }}
           />
         )}
-        {firstLaunchPermsOpen && (
-          <FirstLaunchPermissionsModal
-            open={firstLaunchPermsOpen}
-            onComplete={() => setFirstLaunchPermsOpen(false)}
-          />
-        )}
       </Suspense>
         </div>
       )}
@@ -4075,7 +4212,16 @@ export default function App() {
     if (isBridgeQuery || isBridgePath || hasFreshBridgeSession) {
       return (
         <Suspense
-          fallback={<StudyQuizLoadingScreen fullscreen message="Opening Google Sign-In..." />}
+          fallback={
+            <div
+              className="fixed inset-0 bg-[#020617]"
+              role="status"
+              aria-live="polite"
+              aria-label="Opening Google Sign-In..."
+            >
+              <QuantumTransitionOverlay active theme="magenta" durationMs={QUANTUM_DURATION_MS} />
+            </div>
+          }
         >
           <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />
         </Suspense>

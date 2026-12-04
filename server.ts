@@ -17,6 +17,7 @@ import {
 } from './server/auth.ts';
 import {
   analyzeVideoLinkWithGemini,
+  askVideoTopicWithGemini,
   chatWithStudyAiRouter,
   clearAllModelCooldowns,
   curateImportantFlashcardsWithGemini,
@@ -1224,6 +1225,45 @@ async function startServer() {
           ? body.studentClass.trim().slice(0, 60)
           : getStudyProfileStats().studentClass;
 
+      const rawCached =
+        body.cachedMaterial && typeof body.cachedMaterial === 'object'
+          ? (body.cachedMaterial as Record<string, unknown>)
+          : null;
+      const cachedMaterial =
+        rawCached &&
+        typeof rawCached.extractedMaterial === 'string' &&
+        rawCached.extractedMaterial.trim().length >= 160
+          ? {
+              videoTitle:
+                typeof rawCached.videoTitle === 'string'
+                  ? rawCached.videoTitle.trim().slice(0, 200)
+                  : undefined,
+              detectedSubject:
+                typeof rawCached.detectedSubject === 'string'
+                  ? rawCached.detectedSubject.trim().slice(0, 80)
+                  : undefined,
+              detectedLanguage:
+                typeof rawCached.detectedLanguage === 'string'
+                  ? rawCached.detectedLanguage.trim().slice(0, 40)
+                  : undefined,
+              durationSeconds:
+                typeof rawCached.durationSeconds === 'number' &&
+                Number.isFinite(rawCached.durationSeconds)
+                  ? rawCached.durationSeconds
+                  : null,
+              summary:
+                typeof rawCached.summary === 'string'
+                  ? rawCached.summary.trim().slice(0, 3000)
+                  : undefined,
+              topicsCovered: Array.isArray(rawCached.topicsCovered)
+                ? rawCached.topicsCovered
+                    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+                    .slice(0, 40)
+                : undefined,
+              extractedMaterial: rawCached.extractedMaterial.trim().slice(0, 120_000),
+            }
+          : null;
+
       const analyzed = await analyzeVideoLinkWithGemini({
         videoUrl,
         action: rawAction as VideoStudyActionType,
@@ -1231,6 +1271,7 @@ async function startServer() {
         questionMode,
         questionCount,
         studentClass,
+        cachedMaterial,
       });
 
       const nowIso = new Date().toISOString();
@@ -1295,6 +1336,8 @@ async function startServer() {
         suggestedTitle: analyzed.suggestedTitle,
         summary: analyzed.summary,
         topicsCovered: analyzed.topicsCovered,
+        extractedMaterial: analyzed.extractedMaterial,
+        fromCloudCache: analyzed.fromCloudCache,
         markdownContent: analyzed.markdownContent,
         importantQuestions: analyzed.importantQuestions,
         questions: normalizedQuestions,
@@ -1302,6 +1345,81 @@ async function startServer() {
         modelUsed: analyzed.modelUsed,
         modelLabel: analyzed.modelLabel,
       });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // --- Video Link Follow-Up "Ask" Route (Q&A & Custom Tasks on Analyzed Video Topic) ---
+  app.post('/api/video/ask', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : '';
+      if (!prompt) {
+        res.status(400).json({ error: 'Please type a question or task about this video topic.' });
+        return;
+      }
+
+      const history = Array.isArray(body.history)
+        ? body.history
+            .slice(-10)
+            .filter(
+              (m: unknown): m is { role: 'user' | 'assistant'; text: string } =>
+                Boolean(m) &&
+                ((m as { role?: unknown }).role === 'user' ||
+                  (m as { role?: unknown }).role === 'assistant') &&
+                typeof (m as { text?: unknown }).text === 'string' &&
+                (m as { text: string }).text.trim().length > 0
+            )
+            .map((m: { role: 'user' | 'assistant'; text: string }) => ({
+              role: m.role,
+              text: m.text.trim().slice(0, 3000),
+            }))
+        : [];
+
+      const topicsCovered = Array.isArray(body.topicsCovered)
+        ? body.topicsCovered
+            .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+            .slice(0, 30)
+            .map((t: string) => t.trim().slice(0, 140))
+        : undefined;
+
+      const studentClass =
+        typeof body.studentClass === 'string' && body.studentClass.trim()
+          ? body.studentClass.trim().slice(0, 60)
+          : getStudyProfileStats().studentClass;
+
+      const asked = await askVideoTopicWithGemini({
+        prompt,
+        videoTitle:
+          typeof body.videoTitle === 'string' ? body.videoTitle.trim().slice(0, 240) : undefined,
+        videoUrl:
+          typeof body.videoUrl === 'string' ? body.videoUrl.trim().slice(0, 1000) : undefined,
+        detectedSubject:
+          typeof body.detectedSubject === 'string'
+            ? body.detectedSubject.trim().slice(0, 80)
+            : undefined,
+        detectedLanguage:
+          typeof body.detectedLanguage === 'string'
+            ? body.detectedLanguage.trim().slice(0, 40)
+            : undefined,
+        summary:
+          typeof body.summary === 'string' ? body.summary.trim().slice(0, 3500) : undefined,
+        topicsCovered,
+        responseContext:
+          typeof body.responseContext === 'string'
+            ? body.responseContext.trim().slice(0, 20_000)
+            : undefined,
+        extractedMaterial:
+          typeof body.extractedMaterial === 'string'
+            ? body.extractedMaterial.trim().slice(0, 45_000)
+            : undefined,
+        history,
+        studentClass,
+      });
+
+      res.json(asked);
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -1553,6 +1671,45 @@ async function startServer() {
                 ? payload.studentClass.trim().slice(0, 60)
                 : getStudyProfileStats().studentClass;
 
+            const rawCached =
+              payload.cachedMaterial && typeof payload.cachedMaterial === 'object'
+                ? (payload.cachedMaterial as Record<string, unknown>)
+                : null;
+            const cachedMaterial =
+              rawCached &&
+              typeof rawCached.extractedMaterial === 'string' &&
+              rawCached.extractedMaterial.trim().length >= 160
+                ? {
+                    videoTitle:
+                      typeof rawCached.videoTitle === 'string'
+                        ? rawCached.videoTitle.trim().slice(0, 200)
+                        : undefined,
+                    detectedSubject:
+                      typeof rawCached.detectedSubject === 'string'
+                        ? rawCached.detectedSubject.trim().slice(0, 80)
+                        : undefined,
+                    detectedLanguage:
+                      typeof rawCached.detectedLanguage === 'string'
+                        ? rawCached.detectedLanguage.trim().slice(0, 40)
+                        : undefined,
+                    durationSeconds:
+                      typeof rawCached.durationSeconds === 'number' &&
+                      Number.isFinite(rawCached.durationSeconds)
+                        ? rawCached.durationSeconds
+                        : null,
+                    summary:
+                      typeof rawCached.summary === 'string'
+                        ? rawCached.summary.trim().slice(0, 3000)
+                        : undefined,
+                    topicsCovered: Array.isArray(rawCached.topicsCovered)
+                      ? rawCached.topicsCovered
+                          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+                          .slice(0, 40)
+                      : undefined,
+                    extractedMaterial: rawCached.extractedMaterial.trim().slice(0, 120_000),
+                  }
+                : null;
+
             return async (updateProgress) => {
               const analyzed = await analyzeVideoLinkWithGemini({
                 videoUrl,
@@ -1561,6 +1718,7 @@ async function startServer() {
                 questionMode,
                 questionCount,
                 studentClass,
+                cachedMaterial,
                 onProgress: updateProgress,
               });
               const nowIso = new Date().toISOString();
@@ -1625,6 +1783,8 @@ async function startServer() {
                 suggestedTitle: analyzed.suggestedTitle,
                 summary: analyzed.summary,
                 topicsCovered: analyzed.topicsCovered,
+                extractedMaterial: analyzed.extractedMaterial,
+                fromCloudCache: analyzed.fromCloudCache,
                 markdownContent: analyzed.markdownContent,
                 importantQuestions: analyzed.importantQuestions,
                 questions: normalizedQuestions,

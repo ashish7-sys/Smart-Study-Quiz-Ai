@@ -2719,6 +2719,16 @@ export interface VideoQuizPartDraft {
   questions: IncomingQuestionDraft[];
 }
 
+export interface VideoCachedMaterialInput {
+  videoTitle?: string;
+  detectedSubject?: string;
+  detectedLanguage?: string;
+  durationSeconds?: number | null;
+  summary?: string;
+  topicsCovered?: string[];
+  extractedMaterial: string;
+}
+
 export interface VideoStudyAnalysisOutput {
   action: VideoStudyActionType;
   videoUrl: string;
@@ -2733,6 +2743,8 @@ export interface VideoStudyAnalysisOutput {
   suggestedTitle: string;
   summary: string;
   topicsCovered: string[];
+  extractedMaterial?: string;
+  fromCloudCache?: 'instant' | 'material_ai';
   markdownContent?: string;
   importantQuestions?: VideoImportantQuestionDraft[];
   questions?: IncomingQuestionDraft[];
@@ -2741,42 +2753,66 @@ export interface VideoStudyAnalysisOutput {
   modelLabel: string;
 }
 
+function extractUrlFromRawInput(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const httpMatch = cleaned.match(/https?:\/\/[^\s<>"'`]+/i);
+  if (httpMatch && httpMatch[0]) {
+    return httpMatch[0].replace(/[),.;\]}'"]+$/, '');
+  }
+
+  const bareMatch = cleaned.match(
+    /(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\/[^\s<>"'`]+|www\.[^\s<>"'`]+\.[a-z]{2,}[^\s<>"'`]*/i
+  );
+  if (bareMatch && bareMatch[0]) {
+    return `https://${bareMatch[0].replace(/[),.;\]}'"]+$/, '')}`;
+  }
+
+  return cleaned;
+}
+
 export function extractYouTubeVideoId(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
+  const trimmed = extractUrlFromRawInput(rawUrl);
   if (!trimmed) return null;
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
 
-  if (host === 'youtu.be') {
-    const id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
-    return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
-  }
-
-  if (
-    host === 'youtube.com' ||
-    host === 'm.youtube.com' ||
-    host === 'music.youtube.com' ||
-    host === 'youtube-nocookie.com'
-  ) {
-    const vParam = parsed.searchParams.get('v')?.trim() ?? '';
-    if (/^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
-
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (
-      segments.length >= 2 &&
-      ['shorts', 'live', 'embed', 'v'].includes(segments[0].toLowerCase()) &&
-      /^[a-zA-Z0-9_-]{11}$/.test(segments[1])
-    ) {
-      return segments[1];
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0] ?? '';
+      if (/^[a-zA-Z0-9_-]{11}$/.test(id)) return id;
     }
+
+    if (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com'
+    ) {
+      const vParam = parsed.searchParams.get('v')?.trim() ?? '';
+      if (/^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (
+        segments.length >= 2 &&
+        ['shorts', 'live', 'embed', 'v', 'e'].includes(segments[0].toLowerCase()) &&
+        /^[a-zA-Z0-9_-]{11}$/.test(segments[1])
+      ) {
+        return segments[1];
+      }
+    }
+  } catch {
+    // Fallback regex below
   }
 
-  return null;
+  const fallback = trimmed.match(
+    /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/|v\/))([a-zA-Z0-9_-]{11})/i
+  );
+  return fallback && fallback[1] ? fallback[1] : null;
 }
 
 function formatSecondsHhMmSs(totalSec: number): string {
@@ -2864,6 +2900,231 @@ function splitQuestionsIntoQuizParts(
   return parts;
 }
 
+function repairJsonText(raw: string): string {
+  // Fix trailing commas before } or ] and invalid backslash escapes (like LaTeX \frac, \theta, \sqrt)
+  return raw
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/\\(?!["\\/bfnrtu])/g, '\\\\');
+}
+
+function salvageCompleteObjectsFromArrayField(
+  raw: string,
+  fieldNames: string[]
+): Record<string, unknown>[] {
+  for (const field of fieldNames) {
+    const match = raw.match(new RegExp(`"${field}"\\s*:\\s*\\[`, 'i'));
+    if (!match || match.index === undefined) continue;
+    const startIdx = match.index + match[0].length;
+    const items: Record<string, unknown>[] = [];
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let objStart = -1;
+
+    for (let i = startIdx; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        continue;
+      }
+      if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0 && objStart >= 0) {
+          const slice = raw.slice(objStart, i + 1);
+          try {
+            const parsed = JSON.parse(slice) as Record<string, unknown>;
+            if (parsed && typeof parsed === 'object') items.push(parsed);
+          } catch {
+            try {
+              const repaired = JSON.parse(repairJsonText(slice)) as Record<string, unknown>;
+              if (repaired && typeof repaired === 'object') items.push(repaired);
+            } catch {
+              // skip malformed single item
+            }
+          }
+          objStart = -1;
+        }
+      } else if (ch === ']' && depth === 0) {
+        break;
+      }
+    }
+    if (items.length > 0) return items;
+  }
+  return [];
+}
+
+function parseVideoResponseJson(rawText: string): {
+  ok: boolean;
+  data: Record<string, unknown>;
+} {
+  const extracted = extractJsonObject(rawText);
+  const candidates = [extracted, repairJsonText(extracted)];
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (Array.isArray(parsed)) {
+        return { ok: true, data: { questions: parsed } };
+      }
+      if (parsed && typeof parsed === 'object') {
+        return { ok: true, data: parsed as Record<string, unknown> };
+      }
+    } catch {
+      // Try next strategy
+    }
+  }
+
+  // Truncated JSON salvage: recover top-level string fields + every complete MCQ / importantQuestion object!
+  const salvagedQuestions = salvageCompleteObjectsFromArrayField(extracted, [
+    'questions',
+    'mcqs',
+    'quiz',
+    'items',
+  ]);
+  const salvagedImportant = salvageCompleteObjectsFromArrayField(extracted, [
+    'importantQuestions',
+    'important_questions',
+  ]);
+  if (salvagedQuestions.length > 0 || salvagedImportant.length > 0) {
+    const grabStr = (key: string): string | undefined => {
+      const m = extracted.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
+      if (!m || !m[1]) return undefined;
+      try {
+        return JSON.parse(`"${m[1]}"`) as string;
+      } catch {
+        return m[1];
+      }
+    };
+    return {
+      ok: true,
+      data: {
+        videoTitle: grabStr('videoTitle'),
+        detectedSubject: grabStr('detectedSubject'),
+        detectedLanguage: grabStr('detectedLanguage'),
+        suggestedTitle: grabStr('suggestedTitle'),
+        summary: grabStr('summary'),
+        questions: salvagedQuestions,
+        importantQuestions: salvagedImportant,
+      },
+    };
+  }
+
+  return { ok: false, data: {} };
+}
+
+function normalizeFlexibleOptions(rawOptions: unknown): [string, string, string, string] | null {
+  let list: string[] = [];
+  if (Array.isArray(rawOptions)) {
+    list = rawOptions.map((o) => formatMathAndChemistry(String(o ?? '').trim())).filter(Boolean);
+  } else if (rawOptions && typeof rawOptions === 'object') {
+    const rec = rawOptions as Record<string, unknown>;
+    const orderedKeys = ['A', 'B', 'C', 'D', 'a', 'b', 'c', 'd', '0', '1', '2', '3'];
+    const picked: string[] = [];
+    for (const k of orderedKeys) {
+      if (rec[k] !== undefined && rec[k] !== null && String(rec[k]).trim()) {
+        picked.push(formatMathAndChemistry(String(rec[k]).trim()));
+      }
+      if (picked.length === 4) break;
+    }
+    list = picked;
+  }
+  if (list.length < 2) return null;
+  while (list.length < 4) {
+    list.push(`Option ${String.fromCharCode(65 + list.length)}`);
+  }
+  return [list[0], list[1], list[2], list[3]];
+}
+
+function resolveFlexibleCorrectIndex(
+  q: Record<string, unknown>,
+  opts: [string, string, string, string]
+): number {
+  const rawIdx = q.correctIndex ?? q.correct_index ?? q.answerIndex ?? q.correctOptionIndex;
+  if (typeof rawIdx === 'number' && Number.isFinite(rawIdx)) {
+    const rounded = Math.round(rawIdx);
+    if (rounded >= 0 && rounded <= 3) return rounded;
+    if (rounded >= 1 && rounded <= 4) return rounded - 1;
+  }
+  if (typeof rawIdx === 'string') {
+    const trimmed = rawIdx.trim().toUpperCase();
+    if (/^[0-3]$/.test(trimmed)) return Number(trimmed);
+    const letterMatch = trimmed.match(/^(?:OPTION\s*)?([A-D])\b/);
+    if (letterMatch) return letterMatch[1].charCodeAt(0) - 65;
+  }
+  const ansText = String(q.correctAnswer ?? q.correctOption ?? q.answer ?? '').trim();
+  if (ansText) {
+    const letterMatch = ansText.toUpperCase().match(/^(?:OPTION\s*)?([A-D])(?:[.)\s]|$)/);
+    if (letterMatch) return letterMatch[1].charCodeAt(0) - 65;
+    const lowerAns = ansText.toLowerCase();
+    const matchedIdx = opts.findIndex((o) => o.toLowerCase() === lowerAns || o.toLowerCase().includes(lowerAns));
+    if (matchedIdx >= 0) return matchedIdx;
+  }
+  return 0;
+}
+
+function buildExtractedMaterialDigest(params: {
+  videoTitle: string;
+  detectedSubject: string;
+  detectedLanguage: string;
+  summary: string;
+  topicsCovered: string[];
+  markdownContent?: string;
+  importantQuestions?: VideoImportantQuestionDraft[];
+  questions?: IncomingQuestionDraft[];
+  existingMaterial?: string;
+}): string {
+  const sections: string[] = [];
+  if (params.existingMaterial && params.existingMaterial.trim().length > 80) {
+    sections.push(params.existingMaterial.trim().slice(0, 60_000));
+  }
+  const headerLines = [
+    `Video Title: ${params.videoTitle}`,
+    `Subject: ${params.detectedSubject} | Language: ${params.detectedLanguage}`,
+    params.summary ? `Overview: ${params.summary}` : '',
+    params.topicsCovered.length > 0 ? `Topics Covered: ${params.topicsCovered.join(', ')}` : '',
+  ].filter(Boolean);
+  sections.push(headerLines.join('\n'));
+
+  if (params.markdownContent?.trim()) {
+    sections.push(`## Extracted Lecture Notes\n${params.markdownContent.trim().slice(0, 65_000)}`);
+  }
+  if (params.importantQuestions && params.importantQuestions.length > 0) {
+    const qaLines = params.importantQuestions
+      .slice(0, 60)
+      .map(
+        (iq, idx) =>
+          `${idx + 1}. Q: ${iq.question}\n   A: ${iq.answer}${iq.conceptTag ? ` [${iq.conceptTag}]` : ''}`
+      )
+      .join('\n');
+    sections.push(`## Extracted Key Q&As\n${qaLines}`);
+  }
+  if (params.questions && params.questions.length > 0) {
+    const mcqLines = params.questions
+      .slice(0, 120)
+      .map(
+        (q, idx) =>
+          `${idx + 1}. ${q.question} -> Answer: ${q.options[q.correctIndex] ?? ''} (${q.explanation})`
+      )
+      .join('\n');
+    sections.push(`## Extracted Concepts & Practice Facts\n${mcqLines}`);
+  }
+
+  return sections.join('\n\n').slice(0, 140_000);
+}
+
 export async function analyzeVideoLinkWithGemini(input: {
   videoUrl: string;
   action: VideoStudyActionType;
@@ -2871,9 +3132,10 @@ export async function analyzeVideoLinkWithGemini(input: {
   questionCount?: number;
   questionMode?: VideoQuestionCountModeType;
   studentClass?: string | null;
+  cachedMaterial?: VideoCachedMaterialInput | null;
   onProgress?: (message: string) => void;
 }): Promise<VideoStudyAnalysisOutput> {
-  const rawUrl = input.videoUrl.trim();
+  const rawUrl = extractUrlFromRawInput(input.videoUrl);
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(rawUrl);
@@ -2908,19 +3170,38 @@ export async function analyzeVideoLinkWithGemini(input: {
   const academicContext = buildStudentAcademicContext(input.studentClass);
   const isQuizAction = action === 'make_quiz' || action === 'important_quiz';
 
-  // Step 1: Detect real YouTube duration & title so multi-hour lectures (e.g. 7-hour classes) are automatically chunked!
-  input.onProgress?.('Checking video duration & preparing AI analyzer...');
-  const ytMeta = videoId
-    ? await fetchYouTubePublicMetadata(videoId)
-    : { durationSeconds: null, title: null };
-  const durationSeconds = ytMeta.durationSeconds;
+  const usableCachedMaterial =
+    input.cachedMaterial &&
+    typeof input.cachedMaterial.extractedMaterial === 'string' &&
+    input.cachedMaterial.extractedMaterial.trim().length >= 160
+      ? input.cachedMaterial
+      : null;
+
+  // Step 1: Detect real YouTube duration & title (skip network wait when answering directly from saved cloud material!)
+  let durationSeconds: number | null = usableCachedMaterial?.durationSeconds ?? null;
+  let ytMetaTitle: string | null = usableCachedMaterial?.videoTitle?.trim() || null;
+
+  if (!usableCachedMaterial) {
+    input.onProgress?.('Checking video duration & preparing AI analyzer...');
+    const ytMeta = videoId
+      ? await fetchYouTubePublicMetadata(videoId)
+      : { durationSeconds: null, title: null };
+    durationSeconds = ytMeta.durationSeconds;
+    ytMetaTitle = ytMeta.title;
+  } else {
+    input.onProgress?.('Using saved Cloud Video Material for instant AI answer...');
+  }
 
   const segments: Array<{ startSec: number; endSec: number; label: string } | null> = [];
-  if (videoId && durationSeconds && durationSeconds > LONG_VIDEO_SINGLE_PASS_LIMIT_SEC) {
+  if (
+    !usableCachedMaterial &&
+    videoId &&
+    durationSeconds &&
+    durationSeconds > LONG_VIDEO_SINGLE_PASS_LIMIT_SEC
+  ) {
     const cappedDuration = Math.min(durationSeconds, MAX_SUPPORTED_VIDEO_DURATION_SEC);
     for (let start = 0; start < cappedDuration; start += VIDEO_SEGMENT_DURATION_SEC) {
       const end = Math.min(cappedDuration, start + VIDEO_SEGMENT_DURATION_SEC);
-      // Avoid tiny <60s trailing slice by merging into previous segment
       if (end - start < 90 && segments.length > 0) {
         const last = segments[segments.length - 1]!;
         last.endSec = end;
@@ -2934,14 +3215,14 @@ export async function analyzeVideoLinkWithGemini(input: {
       }
     }
   } else {
-    segments.push(null); // Single pass for short/medium videos (<= 45 min) or non-YouTube URLs
+    segments.push(null);
   }
 
   const totalSegments = segments.length;
 
   const languageRule = cleanComment
     ? 'LANGUAGE RULE: Follow any language instruction specified in the Student Additional Comment below. If no language is mentioned in the comment, match the exact primary teaching language used in the video (e.g., Hindi in Devanagari if taught in Hindi, English if taught in English, Hinglish if mixed).'
-    : 'LANGUAGE RULE: Match the exact primary teaching language used in the video (Hindi in natural Devanagari script if taught in Hindi, clear English if taught in English). Keep scientific symbols and chemical formulas standard.';
+    : 'LANGUAGE RULE: Match the exact primary teaching language used in the video (Hindi in natural Devanagari script if taught in Hindi, clear English if taught in English). Keep scientific symbols and chemical formulas standard (use plain Unicode like x², H₂O, √, θ, → — NEVER raw LaTeX backslashes like \\frac or \\theta inside JSON strings).';
 
   const commentSection = cleanComment
     ? `\nSTUDENT ADDITIONAL COMMENT / SPECIAL INSTRUCTIONS (MUST OBEY CAREFULLY):\n"""\n${cleanComment}\n"""\n`
@@ -2959,7 +3240,7 @@ export async function analyzeVideoLinkWithGemini(input: {
     'gemini-4-hydrogen',
   ];
 
-  // Helper to execute a single Gemini call (for either full short video or one timed segment of a multi-hour video)
+  // Helper to execute a single Gemini call (either from saved Cloud Material OR directly on YouTube/URL)
   const runVideoModelCall = async (
     promptText: string,
     seg: { startSec: number; endSec: number; label: string } | null
@@ -2969,6 +3250,49 @@ export async function analyzeVideoLinkWithGemini(input: {
         pool: 'vision_quiz',
         priorityIds: videoPriorityModels,
         execute: async (spec) => {
+          if (usableCachedMaterial) {
+            const materialPrompt = [
+              'SAVED CLOUD VIDEO MATERIAL (Previously extracted from this lecture video — ground your entire response strictly in this saved study material without asking to re-watch the video):',
+              '"""',
+              usableCachedMaterial.extractedMaterial.slice(0, 75_000),
+              '"""',
+              '',
+              promptText,
+            ].join('\n');
+
+            const config: Record<string, unknown> = {
+              responseMimeType: 'application/json',
+              maxOutputTokens: 16384,
+            };
+            try {
+              const response = await withTimeout(
+                ai.models.generateContent({
+                  model: spec.id,
+                  contents: materialPrompt,
+                  config,
+                }),
+                95_000,
+                `${spec.id} (Cloud Material)`
+              );
+              const rawText = (response.text ?? '').trim();
+              if (!rawText) throw new Error(`${spec.id} returned an empty response.`);
+              return rawText;
+            } catch (primaryErr) {
+              const fallbackRes = await withTimeout(
+                ai.models.generateContent({
+                  model: spec.id,
+                  contents: materialPrompt,
+                  config: { maxOutputTokens: 16384 },
+                }),
+                95_000,
+                `${spec.id} (Cloud Material fallback)`
+              );
+              const fallbackText = (fallbackRes.text ?? '').trim();
+              if (!fallbackText) throw primaryErr;
+              return fallbackText;
+            }
+          }
+
           if (videoId) {
             const videoPartWithMeta: Record<string, unknown> = {
               fileData: { fileUri: canonicalUrl },
@@ -2988,8 +3312,10 @@ export async function analyzeVideoLinkWithGemini(input: {
 
             const config: Record<string, unknown> = {
               responseMimeType: 'application/json',
+              maxOutputTokens: 16384,
             };
-            if (spec.thinkingLevel && !/gemini-4/i.test(spec.id)) {
+            // Avoid burning output token budget on thinking during large JSON MCQ quiz generation
+            if (!isQuizAction && spec.thinkingLevel && !/gemini-4/i.test(spec.id)) {
               config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
             }
 
@@ -3010,8 +3336,7 @@ export async function analyzeVideoLinkWithGemini(input: {
               return rawText;
             } catch (primaryErr) {
               const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-              // Retry cleanly without responseMimeType/thinkingConfig (keeping videoMetadata offsets for long videos!)
-              if (/json|mime|thinking|invalid_argument|400/i.test(msg)) {
+              if (/json|mime|thinking|invalid_argument|400|token|metadata/i.test(msg)) {
                 const fallbackParts = seg
                   ? [videoPartWithMeta, { text: promptText }]
                   : [videoPartPlain, { text: promptText }];
@@ -3021,6 +3346,7 @@ export async function analyzeVideoLinkWithGemini(input: {
                     contents: { parts: fallbackParts } as Parameters<
                       typeof ai.models.generateContent
                     >[0]['contents'],
+                    config: { maxOutputTokens: 16384 },
                   }),
                   perCallTimeoutMs,
                   `${spec.id} (YouTube fallback)`
@@ -3038,6 +3364,7 @@ export async function analyzeVideoLinkWithGemini(input: {
                 contents: `${promptText}\n\nTarget Public Lecture/Video URL: ${canonicalUrl}`,
                 config: {
                   tools: [{ urlContext: {} }, { googleSearch: {} }],
+                  maxOutputTokens: 16384,
                 },
               }),
               perCallTimeoutMs,
@@ -3057,13 +3384,15 @@ export async function analyzeVideoLinkWithGemini(input: {
     };
   };
 
-  // Accumulators across all segments (works identically for 1-segment short videos & 11-segment 7-hour marathons!)
-  let detectedVideoTitle = ytMeta.title || '';
-  let detectedSubject = 'General';
-  let detectedLanguage = 'auto';
+  // Accumulators across all segments
+  let detectedVideoTitle = ytMetaTitle || '';
+  let detectedSubject = usableCachedMaterial?.detectedSubject?.trim() || 'General';
+  let detectedLanguage = usableCachedMaterial?.detectedLanguage?.trim() || 'auto';
   let suggestedTitle = '';
   const allSummaries: string[] = [];
-  const allTopics = new Set<string>();
+  const allTopics = new Set<string>(
+    Array.isArray(usableCachedMaterial?.topicsCovered) ? usableCachedMaterial!.topicsCovered : []
+  );
   const allMarkdownSections: string[] = [];
   const allImportantQuestions: VideoImportantQuestionDraft[] = [];
   const allQuizDrafts: IncomingQuestionDraft[] = [];
@@ -3071,10 +3400,11 @@ export async function analyzeVideoLinkWithGemini(input: {
   let lastModelLabel = 'Gemini 2.5 Flash';
   let segmentsProcessed = 0;
 
-  // How many questions to ask per segment / batch (capped at 35 per single Gemini JSON call for rock-solid quality!)
+  // Safe batch cap of 20 MCQs per single Gemini JSON call prevents mid-JSON truncation completely!
+  const MAX_SAFE_VIDEO_BATCH = 20;
   const perSegmentQuota = isAllFromVideo
-    ? Math.min(35, Math.max(20, Math.ceil(60 / Math.max(1, totalSegments))))
-    : Math.min(35, Math.max(6, Math.ceil(targetTotalQuestions / Math.max(1, totalSegments))));
+    ? Math.min(MAX_SAFE_VIDEO_BATCH, Math.max(12, Math.ceil(60 / Math.max(1, totalSegments))))
+    : Math.min(MAX_SAFE_VIDEO_BATCH, Math.max(6, Math.ceil(targetTotalQuestions / Math.max(1, totalSegments))));
 
   const buildPromptForCall = (
     seg: { startSec: number; endSec: number; label: string } | null,
@@ -3083,11 +3413,13 @@ export async function analyzeVideoLinkWithGemini(input: {
     alreadyHaveCount: number,
     avoidList: string[]
   ): string => {
-    const segScopeLine = seg
-      ? `SEGMENT SCOPE (PART ${segIdx + 1} OF ${totalSegments}): Focus strictly on the video segment from ${seg.label}. Analyze BOTH visual board/slides/on-screen questions AND spoken audio in this time range.`
-      : videoId
-        ? 'Analyze BOTH the visual content (blackboard/whiteboard writing, slides, on-screen questions, diagrams, formulas) AND the spoken audio lecture throughout the ENTIRE YouTube video from start to finish.'
-        : `Inspect the provided public lecture/video webpage URL (${canonicalUrl}) using URL context and search tools to identify every topic, concept, formula, and question taught in it.`;
+    const segScopeLine = usableCachedMaterial
+      ? `SOURCE SCOPE: Use the SAVED CLOUD VIDEO MATERIAL provided above (extracted from "${detectedVideoTitle || canonicalUrl}") as your complete source of truth.`
+      : seg
+        ? `SEGMENT SCOPE (PART ${segIdx + 1} OF ${totalSegments}): Focus strictly on the video segment from ${seg.label}. Analyze BOTH visual board/slides/on-screen questions AND spoken audio in this time range.`
+        : videoId
+          ? 'Analyze BOTH the visual content (blackboard/whiteboard writing, slides, on-screen questions, diagrams, formulas) AND the spoken audio lecture throughout the ENTIRE YouTube video from start to finish.'
+          : `Inspect the provided public lecture/video webpage URL (${canonicalUrl}) using URL context and search tools to identify every topic, concept, formula, and question taught in it.`;
 
     const avoidBlock =
       avoidList.length > 0
@@ -3107,11 +3439,12 @@ export async function analyzeVideoLinkWithGemini(input: {
           ? `- Extract EVERY SINGLE question solved on screen/spoken by the teacher AND create MCQs for every core topic/formula taught in this ${seg ? 'segment' : 'video'} (aim for ${batchQuestionsNeeded} distinct, thorough MCQs here).`
           : `- Create ${batchQuestionsNeeded} high-quality, non-duplicate MCQs from this ${seg ? 'segment' : 'video'} (${alreadyHaveCount} created so far toward ${targetTotalQuestions} total).`,
         `- Prioritize actual questions solved on screen/spoken in the lecture first, then cover all key taught concepts, definitions, and formulas.`,
-        `- Every question MUST have exactly 4 plausible options, 1 objectively verified correctIndex (0-3), crisp explanation, hint, conceptTag, flashcardFront, and flashcardBack.`,
+        `- Every question MUST have exactly 4 plausible options, 1 objectively verified integer correctIndex (0, 1, 2, or 3), crisp 1-2 sentence explanation, short hint, conceptTag, flashcardFront, and flashcardBack.`,
         `- Mark isImportantFlashcard: true ONLY for the top 30-40% most exam-critical questions.`,
+        `- Keep JSON strictly valid: NEVER put raw unescaped LaTeX backslashes (use Unicode symbols like x², √, θ, π, →).`,
       ].join('\n');
 
-      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no markdown fences, no surrounding prose) matching:
 {
   "videoTitle": "Exact or concise title of the lecture video",
   "detectedSubject": "Subject name e.g. Physics, Chemistry, Biology, Mathematics, Hindi, History, General",
@@ -3141,9 +3474,10 @@ export async function analyzeVideoLinkWithGemini(input: {
         `- Filter STRICTLY for ONLY the most important, high-yield, frequently asked board/competitive exam questions, formulas, exceptions, and numericals taught in this ${seg ? 'segment' : 'video'}.`,
         `- Create ${batchQuestionsNeeded} high-yield MCQs (${alreadyHaveCount} created so far).`,
         `- Set importance: "high" and isImportantFlashcard: true for EVERY question, with a crisp importanceReason.`,
+        `- Keep JSON strictly valid: NEVER put raw unescaped LaTeX backslashes (use Unicode symbols like x², √, θ, π, →).`,
       ].join('\n');
 
-      jsonShapeInstruction = `Return ONLY a valid JSON object (no surrounding prose) matching:
+      jsonShapeInstruction = `Return ONLY a valid JSON object (no markdown fences, no surrounding prose) matching:
 {
   "videoTitle": "Exact or concise title of the lecture video",
   "detectedSubject": "Subject name",
@@ -3247,43 +3581,7 @@ export async function analyzeVideoLinkWithGemini(input: {
     seg: { startSec: number; endSec: number; label: string } | null,
     segIdx: number
   ): number => {
-    let parsed: {
-      videoTitle?: string;
-      detectedSubject?: string;
-      detectedLanguage?: string;
-      suggestedTitle?: string;
-      summary?: string;
-      topicsCovered?: unknown;
-      markdownContent?: string;
-      importantQuestions?: Array<{
-        question?: string;
-        answer?: string;
-        reason?: string;
-        conceptTag?: string;
-        timestamp?: string;
-      }>;
-      questions?: Array<{
-        question?: string;
-        options?: string[];
-        correctIndex?: number;
-        explanation?: string;
-        hint?: string;
-        importance?: string;
-        isImportantFlashcard?: boolean;
-        importanceReason?: string;
-        conceptTag?: string;
-        flashcardFront?: string;
-        flashcardBack?: string;
-      }>;
-    } = {};
-
-    let parsedOk = false;
-    try {
-      parsed = JSON.parse(extractJsonObject(rawText));
-      parsedOk = true;
-    } catch {
-      parsedOk = false;
-    }
+    const { ok: parsedOk, data: parsed } = parseVideoResponseJson(rawText);
 
     if (!parsedOk && (action === 'explain' || action === 'summarize')) {
       const cleanText = formatMathAndChemistry(rawText.trim());
@@ -3297,19 +3595,27 @@ export async function analyzeVideoLinkWithGemini(input: {
 
     if (!parsedOk) return 0;
 
-    if (!detectedVideoTitle && parsed.videoTitle?.trim()) {
+    if (!detectedVideoTitle && typeof parsed.videoTitle === 'string' && parsed.videoTitle.trim()) {
       detectedVideoTitle = formatMathAndChemistry(parsed.videoTitle.trim()).slice(0, 130);
     }
-    if (detectedSubject === 'General' && parsed.detectedSubject?.trim()) {
+    if (
+      detectedSubject === 'General' &&
+      typeof parsed.detectedSubject === 'string' &&
+      parsed.detectedSubject.trim()
+    ) {
       detectedSubject = parsed.detectedSubject.trim().slice(0, 60);
     }
-    if (detectedLanguage === 'auto' && parsed.detectedLanguage?.trim()) {
+    if (
+      detectedLanguage === 'auto' &&
+      typeof parsed.detectedLanguage === 'string' &&
+      parsed.detectedLanguage.trim()
+    ) {
       detectedLanguage = parsed.detectedLanguage.trim().slice(0, 40);
     }
-    if (!suggestedTitle && parsed.suggestedTitle?.trim()) {
+    if (!suggestedTitle && typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim()) {
       suggestedTitle = formatMathAndChemistry(parsed.suggestedTitle.trim()).slice(0, 110);
     }
-    if (parsed.summary?.trim()) {
+    if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
       allSummaries.push(formatMathAndChemistry(parsed.summary.trim()));
     }
     if (Array.isArray(parsed.topicsCovered)) {
@@ -3320,59 +3626,74 @@ export async function analyzeVideoLinkWithGemini(input: {
     }
 
     if (isQuizAction) {
-      const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions : [];
-      const mapped: IncomingQuestionDraft[] = rawQuestions
-        .filter(
-          (q) =>
-            typeof q?.question === 'string' &&
-            q.question.trim().length > 0 &&
-            Array.isArray(q.options) &&
-            q.options.length >= 4
-        )
-        .map((q) => {
-          const opts = q.options!
-            .slice(0, 4)
-            .map((o) => formatMathAndChemistry(String(o ?? '').trim())) as [
-            string,
-            string,
-            string,
-            string,
-          ];
-          const safeCorrect =
-            typeof q.correctIndex === 'number' &&
-            Number.isInteger(q.correctIndex) &&
-            q.correctIndex >= 0 &&
-            q.correctIndex <= 3
-              ? q.correctIndex
-              : 0;
-          const cleanQ = formatMathAndChemistry(q.question!.trim());
-          const isHigh = action === 'important_quiz' || q.importance === 'high';
-          return {
-            question: cleanQ,
-            options: opts,
-            correctIndex: safeCorrect,
-            explanation: formatMathAndChemistry(
-              (q.explanation || 'Grounded in the lecture video.').trim()
-            ),
-            hint: formatMathAndChemistry(
-              (q.hint || 'Recall the key concept taught in the video.').trim()
-            ),
-            importance: isHigh ? 'high' : 'medium',
-            isImportantFlashcard:
-              action === 'important_quiz' ? true : Boolean(q.isImportantFlashcard),
-            importanceReason: formatMathAndChemistry(
-              (
-                q.importanceReason ||
-                (action === 'important_quiz' ? 'High-Yield Video Question' : '')
-              ).trim()
-            ),
-            conceptTag: formatMathAndChemistry((q.conceptTag || detectedSubject).trim()),
-            sourceLabel: detectedVideoTitle || 'Lecture Video',
-            sourceType: 'video',
-            flashcardFront: formatMathAndChemistry((q.flashcardFront || cleanQ).trim()),
-            flashcardBack: formatMathAndChemistry((q.flashcardBack || opts[safeCorrect]).trim()),
-          };
+      const candidateList =
+        (Array.isArray(parsed.questions) && parsed.questions) ||
+        (Array.isArray(parsed.mcqs) && parsed.mcqs) ||
+        (Array.isArray(parsed.quiz) && parsed.quiz) ||
+        (Array.isArray(parsed.items) && parsed.items) ||
+        [];
+
+      const mapped: IncomingQuestionDraft[] = [];
+      for (const rawItem of candidateList) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const q = rawItem as Record<string, unknown>;
+        const qTextRaw =
+          typeof q.question === 'string'
+            ? q.question
+            : typeof q.prompt === 'string'
+              ? q.prompt
+              : typeof q.q === 'string'
+                ? q.q
+                : '';
+        const cleanQ = formatMathAndChemistry(qTextRaw.trim());
+        if (!cleanQ) continue;
+
+        const opts = normalizeFlexibleOptions(q.options ?? q.choices);
+        if (!opts) continue;
+
+        const safeCorrect = resolveFlexibleCorrectIndex(q, opts);
+        const isHigh = action === 'important_quiz' || q.importance === 'high';
+        mapped.push({
+          question: cleanQ,
+          options: opts,
+          correctIndex: safeCorrect,
+          explanation: formatMathAndChemistry(
+            (typeof q.explanation === 'string' && q.explanation.trim()
+              ? q.explanation
+              : 'Grounded in the lecture video.'
+            ).trim()
+          ),
+          hint: formatMathAndChemistry(
+            (typeof q.hint === 'string' && q.hint.trim()
+              ? q.hint
+              : 'Recall the key concept taught in the video.'
+            ).trim()
+          ),
+          importance: isHigh ? 'high' : 'medium',
+          isImportantFlashcard:
+            action === 'important_quiz' ? true : Boolean(q.isImportantFlashcard),
+          importanceReason: formatMathAndChemistry(
+            (
+              (typeof q.importanceReason === 'string' ? q.importanceReason : '') ||
+              (action === 'important_quiz' ? 'High-Yield Video Question' : '')
+            ).trim()
+          ),
+          conceptTag: formatMathAndChemistry(
+            ((typeof q.conceptTag === 'string' && q.conceptTag.trim()) || detectedSubject).trim()
+          ),
+          sourceLabel: detectedVideoTitle || 'Lecture Video',
+          sourceType: 'video',
+          flashcardFront: formatMathAndChemistry(
+            ((typeof q.flashcardFront === 'string' && q.flashcardFront.trim()) || cleanQ).trim()
+          ),
+          flashcardBack: formatMathAndChemistry(
+            (
+              (typeof q.flashcardBack === 'string' && q.flashcardBack.trim()) ||
+              opts[safeCorrect]
+            ).trim()
+          ),
         });
+      }
 
       const uniqueNew = deduplicateQuestions(allQuizDrafts, mapped);
       allQuizDrafts.push(...uniqueNew);
@@ -3380,16 +3701,26 @@ export async function analyzeVideoLinkWithGemini(input: {
     }
 
     if (action === 'important_questions') {
-      const items = (Array.isArray(parsed.importantQuestions) ? parsed.importantQuestions : [])
-        .filter((item) => typeof item?.question === 'string' && item.question.trim().length > 0)
+      const rawImp =
+        (Array.isArray(parsed.importantQuestions) && parsed.importantQuestions) ||
+        (Array.isArray(parsed.important_questions) && parsed.important_questions) ||
+        [];
+      const items = rawImp
+        .filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).question === 'string' &&
+            String((item as Record<string, unknown>).question).trim().length > 0
+        )
         .map((item, idx) => ({
           id: `vid-imp-${segIdx + 1}-${idx + 1}-${Date.now().toString(36)}`,
-          question: formatMathAndChemistry(item.question!.trim()),
+          question: formatMathAndChemistry(String(item.question).trim()),
           answer: formatMathAndChemistry(
-            (item.answer || 'Refer to the core lecture explanation.').trim()
+            String(item.answer || 'Refer to the core lecture explanation.').trim()
           ),
-          reason: formatMathAndChemistry((item.reason || 'High-Yield Exam Topic').trim()),
-          conceptTag: formatMathAndChemistry((item.conceptTag || detectedSubject).trim()),
+          reason: formatMathAndChemistry(String(item.reason || 'High-Yield Exam Topic').trim()),
+          conceptTag: formatMathAndChemistry(String(item.conceptTag || detectedSubject).trim()),
           timestamp:
             typeof item.timestamp === 'string' && item.timestamp.trim()
               ? item.timestamp.trim()
@@ -3401,7 +3732,9 @@ export async function analyzeVideoLinkWithGemini(input: {
       return items.length;
     }
 
-    const md = formatMathAndChemistry((parsed.markdownContent || parsed.summary || '').trim());
+    const md = formatMathAndChemistry(
+      String(parsed.markdownContent || parsed.summary || '').trim()
+    );
     if (md) {
       const prefix = seg ? `## Part ${segIdx + 1} (${seg.label})\n\n` : '';
       allMarkdownSections.push(`${prefix}${md}`);
@@ -3410,7 +3743,7 @@ export async function analyzeVideoLinkWithGemini(input: {
     return 0;
   };
 
-  // Step 2: Process every video segment (1 segment for short videos, multiple 40-min segments for multi-hour marathons!)
+  // Step 2: Process every video segment (or single fast pass when using saved Cloud Material)
   let lastSegmentError: unknown = null;
   for (let segIdx = 0; segIdx < totalSegments; segIdx += 1) {
     const seg = segments[segIdx];
@@ -3418,19 +3751,23 @@ export async function analyzeVideoLinkWithGemini(input: {
       break;
     }
 
-    const progressLabel = seg
-      ? `Analyzing Part ${segIdx + 1} of ${totalSegments} (${seg.label})...`
-      : `Analyzing lecture video with Gemini AI...`;
+    const progressLabel = usableCachedMaterial
+      ? 'Generating answer from saved Cloud Video Material...'
+      : seg
+        ? `Analyzing Part ${segIdx + 1} of ${totalSegments} (${seg.label})...`
+        : `Analyzing lecture video with Gemini AI...`;
     input.onProgress?.(progressLabel);
 
     const remainingNeeded = isAllFromVideo
       ? perSegmentQuota
-      : Math.max(5, Math.min(35, targetTotalQuestions - allQuizDrafts.length));
+      : Math.max(5, Math.min(MAX_SAFE_VIDEO_BATCH, targetTotalQuestions - allQuizDrafts.length));
 
     const promptText = buildPromptForCall(
       seg,
       segIdx,
-      totalSegments > 1 ? Math.min(perSegmentQuota, remainingNeeded) : Math.min(35, remainingNeeded),
+      totalSegments > 1
+        ? Math.min(perSegmentQuota, remainingNeeded)
+        : Math.min(MAX_SAFE_VIDEO_BATCH, remainingNeeded),
       allQuizDrafts.length,
       allQuizDrafts.map((q) => q.question)
     );
@@ -3439,17 +3776,32 @@ export async function analyzeVideoLinkWithGemini(input: {
       const callRes = await runVideoModelCall(promptText, seg);
       lastModelUsed = callRes.modelUsed;
       lastModelLabel = callRes.modelLabel;
-      const added = ingestParsedSegment(callRes.rawText, seg, segIdx);
+      let added = ingestParsedSegment(callRes.rawText, seg, segIdx);
+
+      // Self-healing single retry if quiz JSON came back empty/unparseable on first try
+      if (added === 0 && isQuizAction) {
+        input.onProgress?.('Retrying structured quiz extraction for clean MCQs...');
+        const compactRetryPrompt = buildPromptForCall(
+          seg,
+          segIdx,
+          Math.min(12, remainingNeeded),
+          allQuizDrafts.length,
+          allQuizDrafts.map((q) => q.question)
+        );
+        const retryRes = await runVideoModelCall(compactRetryPrompt, seg);
+        lastModelUsed = retryRes.modelUsed;
+        lastModelLabel = retryRes.modelLabel;
+        added = ingestParsedSegment(retryRes.rawText, seg, segIdx);
+      }
+
       if (added > 0) {
         segmentsProcessed += 1;
       }
-      // Small breather between segments on long videos so free-tier RPM stays healthy
       if (segIdx + 1 < totalSegments) {
         await new Promise((r) => setTimeout(r, 2000));
       }
     } catch (err) {
       lastSegmentError = err;
-      // If we already succeeded on earlier segments of a multi-hour video, keep partial progress instead of losing everything!
       if (segmentsProcessed > 0) {
         break;
       }
@@ -3457,15 +3809,23 @@ export async function analyzeVideoLinkWithGemini(input: {
     }
   }
 
-  // Step 3: For large requested quiz counts (e.g., 50, 70, 100, Max 150, Other 250+) on shorter videos,
+  // Step 3: For large requested quiz counts (e.g., 50, 70, 100, Max 150, Other 250+),
   // run clean follow-up non-duplicate batches until targetTotalQuestions is reached!
-  if (isQuizAction && !isAllFromVideo && allQuizDrafts.length > 0 && allQuizDrafts.length < targetTotalQuestions) {
+  if (
+    isQuizAction &&
+    !isAllFromVideo &&
+    allQuizDrafts.length > 0 &&
+    allQuizDrafts.length < targetTotalQuestions
+  ) {
     let extraRound = 0;
-    const maxExtraRounds = Math.min(12, Math.ceil((targetTotalQuestions - allQuizDrafts.length) / 25) + 1);
+    const maxExtraRounds = Math.min(
+      14,
+      Math.ceil((targetTotalQuestions - allQuizDrafts.length) / 16) + 2
+    );
     while (allQuizDrafts.length < targetTotalQuestions && extraRound < maxExtraRounds) {
       extraRound += 1;
       const remaining = targetTotalQuestions - allQuizDrafts.length;
-      const batchAsk = Math.min(35, remaining);
+      const batchAsk = Math.min(MAX_SAFE_VIDEO_BATCH, remaining);
       const segForRound = segments[extraRound % totalSegments];
       input.onProgress?.(
         `Generating questions ${allQuizDrafts.length + 1}–${Math.min(
@@ -3486,9 +3846,8 @@ export async function analyzeVideoLinkWithGemini(input: {
         lastModelLabel = callRes.modelLabel;
         const added = ingestParsedSegment(callRes.rawText, segForRound, extraRound % totalSegments);
         if (added === 0) break;
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 1200));
       } catch {
-        // Keep all questions generated so far instead of discarding user's progress!
         break;
       }
     }
@@ -3496,13 +3855,16 @@ export async function analyzeVideoLinkWithGemini(input: {
 
   const finalVideoTitle =
     detectedVideoTitle ||
-    ytMeta.title ||
+    ytMetaTitle ||
     (videoId ? `YouTube Lecture (${videoId})` : parsedUrl.hostname);
   const finalSuggestedTitle = suggestedTitle || finalVideoTitle.slice(0, 110);
   const topicsList = [...allTopics].slice(0, 30);
   const mergedSummary =
     allSummaries.slice(0, 2).join(' ') ||
+    usableCachedMaterial?.summary ||
     `Analyzed "${finalVideoTitle}"${totalSegments > 1 ? ` across ${segmentsProcessed}/${totalSegments} timed segments` : ''}.`;
+
+  const fromCloudCache: 'material_ai' | undefined = usableCachedMaterial ? 'material_ai' : undefined;
 
   if (isQuizAction) {
     const trimmedQuestions = isAllFromVideo
@@ -3528,6 +3890,16 @@ export async function analyzeVideoLinkWithGemini(input: {
       MAX_QUESTIONS_PER_VIDEO_QUIZ
     );
 
+    const extractedMaterial = buildExtractedMaterialDigest({
+      videoTitle: finalVideoTitle,
+      detectedSubject,
+      detectedLanguage,
+      summary: mergedSummary,
+      topicsCovered: topicsList,
+      questions: trimmedQuestions,
+      existingMaterial: usableCachedMaterial?.extractedMaterial,
+    });
+
     return {
       action,
       videoUrl: canonicalUrl,
@@ -3545,6 +3917,8 @@ export async function analyzeVideoLinkWithGemini(input: {
           ? `Generated ${trimmedQuestions.length} questions split cleanly into ${quizParts.length} quizzes (max ${MAX_QUESTIONS_PER_VIDEO_QUIZ} Qs each).`
           : mergedSummary,
       topicsCovered: topicsList,
+      extractedMaterial,
+      fromCloudCache,
       questions: trimmedQuestions,
       quizParts,
       modelUsed: lastModelUsed,
@@ -3561,6 +3935,15 @@ export async function analyzeVideoLinkWithGemini(input: {
         )
       );
     }
+    const extractedMaterial = buildExtractedMaterialDigest({
+      videoTitle: finalVideoTitle,
+      detectedSubject,
+      detectedLanguage,
+      summary: mergedSummary,
+      topicsCovered: topicsList,
+      importantQuestions: allImportantQuestions,
+      existingMaterial: usableCachedMaterial?.extractedMaterial,
+    });
     return {
       action,
       videoUrl: canonicalUrl,
@@ -3575,6 +3958,8 @@ export async function analyzeVideoLinkWithGemini(input: {
       suggestedTitle: finalSuggestedTitle,
       summary: mergedSummary,
       topicsCovered: topicsList,
+      extractedMaterial,
+      fromCloudCache,
       importantQuestions: allImportantQuestions,
       modelUsed: lastModelUsed,
       modelLabel: lastModelLabel,
@@ -3596,6 +3981,17 @@ export async function analyzeVideoLinkWithGemini(input: {
       ? `\n\n> **Note:** Covered ${segmentsProcessed} of ${totalSegments} segments before reaching free-tier rate limits. You can ask for any remaining timestamp range in Additional Comment!`
       : '';
 
+  const finalMarkdown = `${combinedMarkdown}${partialNotice}`;
+  const extractedMaterial = buildExtractedMaterialDigest({
+    videoTitle: finalVideoTitle,
+    detectedSubject,
+    detectedLanguage,
+    summary: mergedSummary,
+    topicsCovered: topicsList,
+    markdownContent: finalMarkdown,
+    existingMaterial: usableCachedMaterial?.extractedMaterial,
+  });
+
   return {
     action,
     videoUrl: canonicalUrl,
@@ -3610,11 +4006,152 @@ export async function analyzeVideoLinkWithGemini(input: {
     suggestedTitle: finalSuggestedTitle,
     summary: mergedSummary,
     topicsCovered: topicsList,
-    markdownContent: `${combinedMarkdown}${partialNotice}`,
+    extractedMaterial,
+    fromCloudCache,
+    markdownContent: finalMarkdown,
     modelUsed: lastModelUsed,
     modelLabel: lastModelLabel,
   };
 }
+
+export async function askVideoTopicWithGemini(params: {
+  prompt: string;
+  videoTitle?: string;
+  videoUrl?: string;
+  detectedSubject?: string;
+  detectedLanguage?: string;
+  summary?: string;
+  topicsCovered?: string[];
+  responseContext?: string;
+  extractedMaterial?: string;
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  studentClass?: string | null;
+}): Promise<{
+  reply: string;
+  modelUsed: string;
+  modelLabel: string;
+}> {
+  const cleanPrompt = params.prompt.trim().slice(0, 2000);
+  if (!cleanPrompt) {
+    throw new Error('Please type a question or task first.');
+  }
+
+  const contextParts: string[] = [];
+  if (params.videoTitle) contextParts.push(`VIDEO TITLE: ${params.videoTitle}`);
+  if (params.detectedSubject) contextParts.push(`SUBJECT: ${params.detectedSubject}`);
+  if (params.detectedLanguage) contextParts.push(`VIDEO LANGUAGE: ${params.detectedLanguage}`);
+  if (params.videoUrl) contextParts.push(`VIDEO LINK: ${params.videoUrl}`);
+  if (params.topicsCovered && params.topicsCovered.length > 0) {
+    contextParts.push(`TOPICS COVERED: ${params.topicsCovered.slice(0, 25).join(', ')}`);
+  }
+  if (params.summary) {
+    contextParts.push(`VIDEO SUMMARY:\n${params.summary.slice(0, 3000)}`);
+  }
+  if (params.extractedMaterial) {
+    contextParts.push(
+      `EXTRACTED VIDEO STUDY MATERIAL:\n${params.extractedMaterial.slice(0, 40_000)}`
+    );
+  }
+  if (params.responseContext) {
+    contextParts.push(
+      `CURRENT RESPONSE SHOWN TO STUDENT:\n${params.responseContext.slice(0, 18_000)}`
+    );
+  }
+
+  const historyLines = (params.history ?? [])
+    .slice(-10)
+    .map((m) => `${m.role === 'user' ? 'Student' : 'AI Tutor'}: ${m.text.slice(0, 2000)}`)
+    .join('\n\n');
+
+  const classNote =
+    params.studentClass && params.studentClass !== 'All Classes'
+      ? `Student Class / Exam Target: ${params.studentClass}.`
+      : '';
+
+  const fullPrompt = [
+    'You are StudyQuiz AI Tutor helping a student right after they analyzed a lecture video link.',
+    classNote,
+    'The student is now asking a follow-up question OR giving you a study task based on this video topic (such as simpler explanation, Hindi/English translation, memory tricks, exam answers, numerical solving, extra practice questions, revision sheet, comparisons, etc.).',
+    '',
+    'RULES:',
+    '1. Ground your answer accurately in the video context and extracted material provided below; if the student asks to expand slightly on the same topic for clarity or exam prep, give accurate textbook-verified help.',
+    '2. Reply in the same language the student used in their question (if they write in Hindi/Hinglish, reply clearly in natural Hindi/Hinglish; if English, reply in clear English; otherwise match the video language).',
+    '3. Format cleanly with headings, bullet points, bold key terms, and readable Unicode math/chemistry symbols (x², H₂O, √, θ, →).',
+    '4. Be direct, thorough, student-friendly, and genuinely helpful.',
+    '',
+    '=== VIDEO CONTEXT ===',
+    contextParts.join('\n\n'),
+    historyLines ? `\n=== PREVIOUS FOLLOW-UP CONVERSATION ===\n${historyLines}` : '',
+    `\n=== STUDENT'S NEW QUESTION / TASK ===\n${cleanPrompt}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const ai = getGeminiClient();
+  const priorityIds = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+  ];
+
+  const routed = await runAcrossPools<string>([
+    {
+      pool: 'vision_quiz',
+      priorityIds,
+      execute: async (spec) => {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: spec.id,
+            contents: fullPrompt,
+            config: {
+              maxOutputTokens: 8192,
+            },
+          }),
+          75_000,
+          `${spec.id} (Video Ask)`
+        );
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new Error(`${spec.id} returned an empty response.`);
+        }
+        return text;
+      },
+    },
+    {
+      pool: 'text_high_quota',
+      execute: async (spec) => {
+        const compactPrompt = fullPrompt.slice(0, 14_000);
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: spec.id,
+            contents: compactPrompt,
+            config: {
+              maxOutputTokens: 4096,
+            },
+          }),
+          60_000,
+          `${spec.id} (Video Ask Backup)`
+        );
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new Error(`${spec.id} returned an empty response.`);
+        }
+        return text;
+      },
+    },
+  ]);
+
+  return {
+    reply: formatMathAndChemistry(routed.result),
+    modelUsed: routed.modelUsed,
+    modelLabel: routed.modelLabel,
+  };
+}
+
 
 
 

@@ -185,11 +185,13 @@ public class HinataAssistActivity extends Activity {
         }
 
         // Hide any floating Hinata sticker while the overlay sheet is open
-        try {
-            Intent hideIntent = new Intent(this, HinataAssistantService.class);
-            hideIntent.setAction(HinataAssistantService.ACTION_HIDE_STICKER);
-            startService(hideIntent);
-        } catch (Throwable ignored) {}
+        if (HinataAssistantService.isStickerVisible()) {
+            try {
+                Intent hideIntent = new Intent(this, HinataAssistantService.class);
+                hideIntent.setAction(HinataAssistantService.ACTION_HIDE_STICKER);
+                startService(hideIntent);
+            } catch (Throwable ignored) {}
+        }
 
         initTextToSpeech();
         buildOverlayUi();

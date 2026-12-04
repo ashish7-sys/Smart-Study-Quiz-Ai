@@ -2,6 +2,10 @@ package com.studyquiz.ai;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.role.RoleManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -11,6 +15,7 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.service.voice.VoiceInteractionService;
 import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.Nullable;
@@ -103,10 +108,10 @@ public class HinataAssistantPlugin extends Plugin {
         Bitmap safeCopy = null;
         if (screenshot != null && !screenshot.isRecycled()) {
             try {
-                Bitmap.Config cfg = screenshot.getConfig() != null
-                    ? screenshot.getConfig()
-                    : Bitmap.Config.ARGB_8888;
-                safeCopy = screenshot.copy(cfg, false);
+                // Always copy to software ARGB_8888 because Android 10+ / Samsung One UI often
+                // delivers Bitmap.Config.HARDWARE from onHandleScreenshot(), which cannot be
+                // cropped or JPEG-compressed directly without throwing IllegalStateException.
+                safeCopy = screenshot.copy(Bitmap.Config.ARGB_8888, false);
             } catch (Throwable ignored) {
                 safeCopy = null;
             }
@@ -190,10 +195,7 @@ public class HinataAssistantPlugin extends Plugin {
                 return null;
             }
             try {
-                Bitmap.Config cfg = sCachedAssistBitmap.getConfig() != null
-                    ? sCachedAssistBitmap.getConfig()
-                    : Bitmap.Config.ARGB_8888;
-                return sCachedAssistBitmap.copy(cfg, false);
+                return sCachedAssistBitmap.copy(Bitmap.Config.ARGB_8888, false);
             } catch (Throwable ignored) {
                 return null;
             }
@@ -259,6 +261,17 @@ public class HinataAssistantPlugin extends Plugin {
     private boolean isDefaultAssistantSelected() {
         try {
             Context ctx = getContext();
+            if (ctx == null) return false;
+            ComponentName serviceComponent = new ComponentName(ctx, MyVoiceInteractionService.class);
+            if (VoiceInteractionService.isActiveService(ctx, serviceComponent)) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                RoleManager roleManager = (RoleManager) ctx.getSystemService(Context.ROLE_SERVICE);
+                if (roleManager != null && roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+                    return true;
+                }
+            }
             String pkg = ctx.getPackageName();
             String assistant = Settings.Secure.getString(ctx.getContentResolver(), "assistant");
             if (assistant != null && assistant.contains(pkg)) return true;
@@ -293,6 +306,30 @@ public class HinataAssistantPlugin extends Plugin {
         res.put("hasNotificationPermission", isNotificationGranted());
         res.put("permissionsSetupDone", isPermissionsSetupDone());
         call.resolve(res);
+    }
+
+    @PluginMethod
+    public void readClipboard(PluginCall call) {
+        String text = "";
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                ClipboardManager clipboard =
+                    (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null && clipboard.hasPrimaryClip()) {
+                    ClipData clip = clipboard.getPrimaryClip();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        CharSequence seq = clip.getItemAt(0).coerceToText(ctx);
+                        if (seq != null) {
+                            text = seq.toString().trim();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            text = "";
+        }
+        call.resolve(new JSObject().put("text", text));
     }
 
     @PluginMethod

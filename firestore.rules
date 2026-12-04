@@ -202,6 +202,78 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidVideoStudyCache(data, videoKey) {
+      return data.keys().hasAll([
+          'videoKey',
+          'videoUrl',
+          'videoTitle',
+          'sourceKind',
+          'detectedSubject',
+          'detectedLanguage',
+          'durationSeconds',
+          'summary',
+          'topicsCovered',
+          'extractedMaterial',
+          'explainMarkdown',
+          'summaryMarkdown',
+          'importantQuestions',
+          'quizQuestions',
+          'importantQuizQuestions',
+          'contributorId',
+          'modelLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'videoKey',
+          'videoUrl',
+          'videoTitle',
+          'sourceKind',
+          'detectedSubject',
+          'detectedLanguage',
+          'durationSeconds',
+          'summary',
+          'topicsCovered',
+          'extractedMaterial',
+          'explainMarkdown',
+          'summaryMarkdown',
+          'importantQuestions',
+          'quizQuestions',
+          'importantQuizQuestions',
+          'contributorId',
+          'modelLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.videoKey is string && data.videoKey == videoKey && isValidId(data.videoKey) && data.videoKey.size() >= 3
+        && data.videoUrl is string && data.videoUrl.size() >= 8 && data.videoUrl.size() <= 1000
+        && data.videoTitle is string && data.videoTitle.size() >= 1 && data.videoTitle.size() <= 200
+        && data.sourceKind is string && (data.sourceKind == 'youtube_native' || data.sourceKind == 'web_url_context')
+        && data.detectedSubject is string && data.detectedSubject.size() >= 1 && data.detectedSubject.size() <= 80
+        && data.detectedLanguage is string && data.detectedLanguage.size() >= 1 && data.detectedLanguage.size() <= 40
+        && data.durationSeconds is number && data.durationSeconds >= -1 && data.durationSeconds <= 86400
+        && data.summary is string && data.summary.size() <= 3000
+        && data.topicsCovered is list
+        && data.topicsCovered.size() <= 40
+        && (data.topicsCovered.size() == 0 || data.topicsCovered[0] is string)
+        && data.extractedMaterial is string && data.extractedMaterial.size() >= 1 && data.extractedMaterial.size() <= 160000
+        && data.explainMarkdown is string && data.explainMarkdown.size() <= 160000
+        && data.summaryMarkdown is string && data.summaryMarkdown.size() <= 120000
+        && data.importantQuestions is list
+        && data.importantQuestions.size() <= 80
+        && (data.importantQuestions.size() == 0 || data.importantQuestions[0] is map)
+        && data.quizQuestions is list
+        && data.quizQuestions.size() <= 160
+        && (data.quizQuestions.size() == 0 || data.quizQuestions[0] is map)
+        && data.importantQuizQuestions is list
+        && data.importantQuizQuestions.size() <= 120
+        && (data.importantQuizQuestions.size() == 0 || data.importantQuizQuestions[0] is map)
+        && data.contributorId is string && isValidId(data.contributorId)
+        && data.modelLabel is string && data.modelLabel.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // Collection 1: /users/{userId} — Private Student Profile (PII Isolated)
     // =========================================================================
@@ -369,7 +441,77 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // Collection 4: /admins/{adminId} — Trusted Server-Managed Admin Registry
+    // Collection 4: /videoStudyCache/{videoKey} — Shared Video Material Memory
+    // Maps video link -> extracted study material (zero PII, zero video files)
+    // =========================================================================
+
+    match /videoStudyCache/{videoKey} {
+      allow get: if isSignedIn() && isValidId(videoKey);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(videoKey)
+        && isValidVideoStudyCache(incoming(), videoKey)
+        && incoming().contributorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isVerified()
+        && isValidId(videoKey)
+        && isValidVideoStudyCache(incoming(), videoKey)
+        && incoming().videoKey == existing().videoKey
+        && incoming().videoUrl == existing().videoUrl
+        && incoming().sourceKind == existing().sourceKind
+        && incoming().contributorId == existing().contributorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          isAdmin() ||
+          // Action 1 (Tier 1 - Original Contributor): Update full video metadata + study outputs
+          (
+            existing().contributorId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'videoTitle',
+              'detectedSubject',
+              'detectedLanguage',
+              'durationSeconds',
+              'summary',
+              'topicsCovered',
+              'extractedMaterial',
+              'explainMarkdown',
+              'summaryMarkdown',
+              'importantQuestions',
+              'quizQuestions',
+              'importantQuizQuestions',
+              'modelLabel',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 2 (Tier 2 - Verified Student): Enrich missing study material / action outputs
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'topicsCovered',
+              'extractedMaterial',
+              'explainMarkdown',
+              'summaryMarkdown',
+              'importantQuestions',
+              'quizQuestions',
+              'importantQuizQuestions',
+              'modelLabel',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(videoKey)
+        && (existing().contributorId == request.auth.uid || isAdmin());
+    }
+
+    // =========================================================================
+    // Collection 5: /admins/{adminId} — Trusted Server-Managed Admin Registry
     // =========================================================================
 
     match /admins/{adminId} {

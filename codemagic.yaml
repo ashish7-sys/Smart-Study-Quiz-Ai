@@ -55,18 +55,20 @@ workflows:
             android/app/src/main/java/com/studyquiz/ai/HinataAssistActivity.java \
             android/app/src/main/java/com/studyquiz/ai/HinataAssistantPlugin.java \
             android/app/src/main/java/com/studyquiz/ai/HinataAssistantService.java \
-            android/app/src/main/java/com/studyquiz/ai/StudyAssistInteractionService.java \
-            android/app/src/main/java/com/studyquiz/ai/StudyAssistSessionService.java \
+            android/app/src/main/java/com/studyquiz/ai/MyVoiceInteractionService.java \
+            android/app/src/main/java/com/studyquiz/ai/MyVoiceInteractionSessionService.java \
+            android/app/src/main/java/com/studyquiz/ai/MyRecognitionService.java \
             android/app/src/main/java/com/studyquiz/ai/GoogleAuthPlugin.java \
             android/app/src/main/res/drawable-nodpi/chubby_hinata_sticker.png \
             android/app/src/main/res/values/hinata_assist_styles.xml \
-            android/app/src/main/res/xml/assist_interaction_service.xml; do
+            android/app/src/main/res/xml/assist_service.xml \
+            android/app/src/main/res/xml/recognition_service.xml; do
             if [ ! -f "$f" ]; then
               echo "ERROR: Missing required native Android file after setup: $f"
               exit 1
             fi
           done
-          echo "Verified all native Android plugins, transparent assist overlay, and sticker assets."
+          echo "Verified all native Android plugins, Digital Assistant VoiceInteraction/Recognition services, transparent assist overlay, and sticker assets."
 
       - name: Build Android Release APK via Gradle
         script: |

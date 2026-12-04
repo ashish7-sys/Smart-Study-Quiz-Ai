@@ -1,0 +1,355 @@
+Replace ONLY the existing in-app navigation/screen transition animations with the new "Quantum Prism Teleport" transition system provided below, split evenly (1/3 each) across its three color themes: Quantum Cyan, Solar Gold, and Plasma Magenta.
+
+====================================================================
+STRICT RULES (FOLLOW EXACTLY)
+====================================================================
+
+1. DO NOT TOUCH THE APP LAUNCH ANIMATION:
+   - The app currently uses the same animation during initial app launch (opening/splash/startup) and on other in-app transitions.
+   - Leave the app launch / initial startup animation 100% unchanged and untouched.
+   - Only replace the remaining in-app transitions that happen AFTER the app has launched.
+
+2. REPLACE ONLY EXISTING TRANSITION LOCATIONS (NO NEW LOCATIONS):
+   - Audit the codebase to find every place where an in-app transition animation is currently triggered (excluding the untouched launch animation).
+   - Replace ONLY those existing animation triggers/components with the new Quantum Prism Teleport transition.
+   - DO NOT add transitions to any new buttons, routes, modals, or screens that do not currently have a transition animation.
+   - DO NOT modify unrelated components, layouts, business logic, props, or app state.
+
+3. EVEN 1/3 + 1/3 + 1/3 THEME DISTRIBUTION:
+   - Take the total list of existing in-app transition points (excluding app launch) and divide them evenly into three groups:
+     * First 1/3 of existing transitions  -> theme = "cyan"    (Quantum Cyan:   #22d3ee + #818cf8)
+     * Second 1/3 of existing transitions -> theme = "gold"    (Solar Gold:     #fbbf24 + #fb7185)
+     * Final 1/3 of existing transitions  -> theme = "magenta" (Plasma Magenta: #e879f9 + #38bdf8)
+   - If the total count is not evenly divisible by 3, distribute any remainder sequentially (e.g., for 7 transitions: 3 Cyan, 2 Solar Gold, 2 Plasma Magenta) so every existing in-app transition gets one of the three themes cleanly.
+
+4. FRAMEWORK / LANGUAGE ADAPTATION:
+   - If this app uses React / TypeScript / Vite / CSS (or HTML/CSS/JS), use the provided code directly and integrate it cleanly into the existing styling and routing/state setup without TypeScript or build errors.
+   - If this app uses another language or framework, translate and adapt this exact animation (1.8s–2.0s duration, 5x9 3D holographic prism shard radial wave, 60fps particle vortex + glowing singularity core + expanding shockwave ring, midpoint screen swap at 46%, screen implode + materialize) natively into the app's existing language/framework while preserving the exact visual design and behavior.
+
+====================================================================
+REFERENCE IMPLEMENTATION CODE (QUANTUM PRISM TELEPORT — 2.0s)
+====================================================================
+
+--- 1. CSS (Add to your global stylesheet, e.g., index.css / globals.css) ---
+
+.quantum-stage {
+  position: relative;
+  overflow: hidden;
+  perspective: 1000px;
+}
+
+@keyframes quantumImplode {
+  0% {
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px) brightness(1);
+    opacity: 1;
+  }
+  45% {
+    transform: scale(0.84) rotate(-2deg);
+    filter: blur(4px) brightness(1.5) contrast(1.25);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(0.55) rotate(-5deg);
+    filter: blur(14px) brightness(2.2);
+    opacity: 0;
+  }
+}
+
+@keyframes quantumMaterialize {
+  0% {
+    transform: scale(1.18) rotate(3deg);
+    filter: blur(14px) brightness(2);
+    opacity: 0;
+  }
+  55% {
+    transform: scale(0.985) rotate(-0.5deg);
+    filter: blur(1px) brightness(1.18);
+    opacity: 0.96;
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+    filter: blur(0px) brightness(1);
+    opacity: 1;
+  }
+}
+
+.quantum-implode {
+  animation: quantumImplode calc(var(--q-dur, 2000ms) * 0.48) cubic-bezier(0.7, 0, 0.84, 0) forwards;
+  will-change: transform, opacity, filter;
+}
+
+.quantum-materialize {
+  animation: quantumMaterialize calc(var(--q-dur, 2000ms) * 0.54) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity, filter;
+}
+
+/* 45-Tile (5x9) 3D Holographic Prism Matrix */
+.quantum-prism-grid {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  pointer-events: none;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  grid-template-rows: repeat(9, 1fr);
+  gap: 3px;
+  padding: 3px;
+  perspective: 900px;
+}
+
+.quantum-prism-tile {
+  border-radius: 6px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(2, 6, 23, 0.98));
+  border: 1px solid var(--q-accent-1, #22d3ee);
+  box-shadow: inset 0 0 12px var(--q-glow, rgba(34, 211, 238, 0.7)),
+              0 0 10px var(--q-glow, rgba(34, 211, 238, 0.7));
+  opacity: 0;
+  transform: scale(0.1) rotateX(75deg) rotateY(-45deg) translateZ(-60px);
+  will-change: transform, opacity;
+  animation: quantumTileWave calc(var(--q-dur, 2000ms) * 0.72) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation-delay: var(--q-delay, 0ms);
+}
+
+@keyframes quantumTileWave {
+  0% {
+    opacity: 0;
+    transform: scale(0.15) rotateX(75deg) rotateY(-45deg) translateZ(-70px);
+  }
+  26% {
+    opacity: 0.95;
+    transform: scale(1.03) rotateX(0deg) rotateY(0deg) translateZ(18px);
+  }
+  52% {
+    opacity: 0.98;
+    transform: scale(0.82) rotateX(-18deg) rotateY(22deg) translateZ(35px);
+  }
+  76% {
+    opacity: 0.85;
+    transform: scale(1.02) rotateX(0deg) rotateY(0deg) translateZ(10px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.1) rotateX(-70deg) rotateY(55deg) translateZ(-80px);
+  }
+}
+
+.quantum-vortex-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 9995;
+  pointer-events: none;
+}
+
+--- 2. Reusable React / TypeScript Component (QuantumTransitionOverlay.tsx) ---
+
+import React, { useEffect, useMemo, useRef } from 'react';
+
+export type QuantumThemeKey = 'cyan' | 'gold' | 'magenta';
+
+export const QUANTUM_THEMES: Record<
+  QuantumThemeKey,
+  { name: string; c1: string; c2: string; glow: string }
+> = {
+  cyan: {
+    name: 'Quantum Cyan',
+    c1: '#22d3ee',
+    c2: '#818cf8',
+    glow: 'rgba(34, 211, 238, 0.7)',
+  },
+  gold: {
+    name: 'Solar Gold',
+    c1: '#fbbf24',
+    c2: '#fb7185',
+    glow: 'rgba(251, 191, 36, 0.7)',
+  },
+  magenta: {
+    name: 'Plasma Magenta',
+    c1: '#e879f9',
+    c2: '#38bdf8',
+    glow: 'rgba(232, 121, 249, 0.7)',
+  },
+};
+
+interface QuantumTransitionOverlayProps {
+  active: boolean;
+  theme: QuantumThemeKey;
+  durationMs?: number; // Default 2000ms (range 1000ms - 3000ms)
+}
+
+const COLS = 5;
+const ROWS = 9;
+
+export const QuantumTransitionOverlay: React.FC&lt;QuantumTransitionOverlayProps&gt; = ({
+  active,
+  theme,
+  durationMs = 2000,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const palette = QUANTUM_THEMES[theme];
+
+  const tiles = useMemo(() => {
+    const cx = (COLS - 1) / 2;
+    const cy = (ROWS - 1) / 2;
+    const maxDist = Math.hypot(2, 4);
+    const spread = durationMs * 0.28;
+    const list: { key: number; delayMs: number }[] = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const dist = Math.hypot(c - cx, r - cy);
+        list.push({
+          key: r * COLS + c,
+          delayMs: Math.round((dist / maxDist) * spread),
+        });
+      }
+    }
+    return list;
+  }, [durationMs]);
+
+  useEffect(() => {
+    if (!active) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    canvas.width = Math.max(1, Math.floor(W * dpr));
+    canvas.height = Math.max(1, Math.floor(H * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cx = W / 2;
+    const cy = H / 2;
+    const particles = Array.from({ length: 84 }, (_, i) => ({
+      angle: (Math.PI * 2 * i) / 84 + Math.random() * 0.4,
+      maxR: Math.hypot(cx, cy) * (0.55 + Math.random() * 0.55),
+      size: 1.6 + Math.random() * 2.8,
+      spin: (Math.random() > 0.5 ? 1 : -1) * (3.2 + Math.random() * 3.5),
+      color: i % 2 === 0 ? palette.c1 : palette.c2,
+    }));
+
+    let rafId = 0;
+    const start = performance.now();
+
+    const frame = (now: number) => {
+      const t = Math.min(1, (now - start) / durationMs);
+      ctx.clearRect(0, 0, W, H);
+
+      const collapse =
+        t < 0.48
+          ? 1 - Math.pow(t / 0.48, 1.6)
+          : Math.pow((t - 0.48) / 0.52, 0.72);
+      const alpha = t < 0.12 ? t / 0.12 : t > 0.82 ? (1 - t) / 0.18 : 1;
+
+      // Glowing Singularity Core
+      const coreStrength = Math.exp(-Math.pow((t - 0.48) / 0.14, 2));
+      if (coreStrength > 0.02) {
+        const coreR = 16 + coreStrength * 64;
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, coreR);
+        grad.addColorStop(0, '#ffffff');
+        grad.addColorStop(0.35, palette.c1);
+        grad.addColorStop(0.7, palette.c2);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.globalAlpha = coreStrength * 0.95;
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Expanding Shockwave Ring
+      if (t > 0.44 && t < 0.95) {
+        const ringP = (t - 0.44) / 0.51;
+        const ringR = ringP * Math.hypot(cx, cy) * 1.15;
+        ctx.globalAlpha = (1 - ringP) * 0.85;
+        ctx.strokeStyle = palette.c1;
+        ctx.lineWidth = 3 * (1 - ringP) + 0.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Swirling Quantum Particles
+      for (const p of particles) {
+        const r = 8 + p.maxR * collapse;
+        const a = p.angle + t * p.spin;
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+        ctx.globalAlpha = Math.max(0, alpha * 0.92);
+        ctx.fillStyle = p.color;
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.arc(x, y, p.size * (0.6 + coreStrength * 0.7), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 1;
+
+      if (t < 1) {
+        rafId = requestAnimationFrame(frame);
+      } else {
+        ctx.clearRect(0, 0, W, H);
+      }
+    };
+
+    rafId = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(rafId);
+  }, [active, palette, durationMs]);
+
+  if (!active) return null;
+
+  return (
+    <>
+      <div
+        className="quantum-prism-grid"
+        style={
+          {
+            '--q-dur': `${durationMs}ms`,
+            '--q-accent-1': palette.c1,
+            '--q-glow': palette.glow,
+          } as React.CSSProperties
+        }
+      >
+        {tiles.map((tile) => (
+          <div
+            key={tile.key}
+            className="quantum-prism-tile"
+            style={{ '--q-delay': `${tile.delayMs}ms` } as React.CSSProperties}
+          />
+        ))}
+      &lt;/div&gt;
+      &lt;canvas ref={canvasRef} className=&quot;quantum-vortex-canvas&quot; /&gt;
+    </>
+  );
+};
+
+--- 3. Trigger Helper Pattern (How to swap screens at 46% midpoint) ---
+
+// Usage pattern when replacing each existing in-app transition:
+//   - Group 1 (First 1/3 of existing in-app transitions):  triggerQuantumTransition('cyan', onSwap)
+//   - Group 2 (Second 1/3 of existing in-app transitions): triggerQuantumTransition('gold', onSwap)
+//   - Group 3 (Final 1/3 of existing in-app transitions):  triggerQuantumTransition('magenta', onSwap)
+//
+// Inside your transition controller/hook:
+//   1. Set phase = 'implode', active = true, theme = selectedTheme
+//   2. Add class "quantum-implode" to the current view container
+//   3. At Math.round(durationMs * 0.46) (e.g., 920ms for 2000ms):
+//        - Run the existing screen/route switch callback (onSwap())
+//        - Switch container class from "quantum-implode" to "quantum-materialize"
+//   4. At durationMs + 60ms:
+//        - Clear classes and set active = false, phase = 'idle'
+//   5. Clean up any pending setTimeout timers on unmount or re-trigger.
+
+====================================================================
+FINAL CHECKLIST BEFORE FINISHING
+====================================================================
+- App launch / startup animation is completely untouched and still plays as before.
+- Only previously existing in-app transition animations were replaced; no new transitions were added anywhere else.
+- Existing in-app transitions are split 1/3 Quantum Cyan, 1/3 Solar Gold, and 1/3 Plasma Magenta.
+- Code compiles cleanly with zero TypeScript/runtime errors and smooth 60fps performance.
