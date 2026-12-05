@@ -5,6 +5,7 @@ import {
   DEFAULT_APK_DOWNLOAD_URL,
   DEFAULT_RELEASE_PAGE_URL,
   GITHUB_LATEST_RELEASE_API_URL,
+  GITHUB_RELEASES_LIST_API_URL,
   REMOTE_VERSION_MANIFEST_URL,
   compareSemver,
   isRemoteVersionNewer,
@@ -245,19 +246,50 @@ function pickBestCandidate(
   if (cmp < 0) {
     return manifest;
   }
-  // Same semantic version: merge GitHub Release direct APK URL with versionCode/forceUpdate/notes
-  const mergedCode =
-    Math.max(gh.versionCode ?? 0, manifest.versionCode ?? 0) || undefined;
+  // Same semantic version: prefer the candidate with higher versionCode and merge direct APK URL
+  const ghCode = gh.versionCode ?? 0;
+  const manifestCode = manifest.versionCode ?? 0;
+  const mergedCode = Math.max(ghCode, manifestCode) || undefined;
+  const preferGh = ghCode > manifestCode;
   return {
-    versionName: manifest.versionName,
+    versionName: preferGh ? gh.versionName : manifest.versionName,
     versionCode: mergedCode,
     apkUrl: gh.apkUrl !== DEFAULT_APK_DOWNLOAD_URL ? gh.apkUrl : manifest.apkUrl,
     releasePageUrl: gh.releasePageUrl || manifest.releasePageUrl,
     publishedAt: gh.publishedAt || manifest.publishedAt,
-    forceUpdate: manifest.forceUpdate,
-    releaseNotes: manifest.releaseNotes.length > 0 ? manifest.releaseNotes : gh.releaseNotes,
+    forceUpdate: Boolean(gh.forceUpdate || manifest.forceUpdate),
+    releaseNotes:
+      preferGh && gh.releaseNotes.length > 0
+        ? gh.releaseNotes
+        : manifest.releaseNotes.length > 0
+          ? manifest.releaseNotes
+          : gh.releaseNotes,
     source: 'merged',
   };
+}
+
+async function fetchLatestGitHubRelease(): Promise<AppUpdateReleaseInfo | null> {
+  const latest = await fetchJsonWithTimeout<GitHubLatestReleasePayload>(
+    GITHUB_LATEST_RELEASE_API_URL,
+    7000
+  );
+  const parsedLatest = parseGitHubRelease(latest);
+  if (parsedLatest) return parsedLatest;
+
+  // Fallback to releases list in case /releases/latest returned 404 or tag wasn't marked latest
+  const list = await fetchJsonWithTimeout<GitHubLatestReleasePayload[]>(
+    GITHUB_RELEASES_LIST_API_URL,
+    7000
+  );
+  if (!Array.isArray(list)) return null;
+  let best: AppUpdateReleaseInfo | null = null;
+  for (const item of list) {
+    const candidate = parseGitHubRelease(item);
+    if (candidate) {
+      best = pickBestCandidate(best, candidate);
+    }
+  }
+  return best;
 }
 
 export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
@@ -268,24 +300,39 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   const apiBase = getActiveApiBaseUrl();
   const backendReleaseUrl = `${apiBase}/api/app/latest-release?${cacheBust}`;
 
-  const [ghRes, manifestRes, backendReleaseRes] = await Promise.all([
-    fetchJsonWithTimeout<GitHubLatestReleasePayload>(GITHUB_LATEST_RELEASE_API_URL, 8000),
-    fetchJsonWithTimeout<RemoteVersionManifestPayload>(`${REMOTE_VERSION_MANIFEST_URL}?${cacheBust}`, 8000),
-    fetchJsonWithTimeout<RemoteVersionManifestPayload>(backendReleaseUrl, 12_000),
+  // Fast-path: GitHub Releases + raw version.json resolve in <1s without waiting for Render cold start.
+  // Backend /api/app/latest-release still runs in parallel with a short 4.5s budget when GitHub succeeds,
+  // or full 16s fallback if GitHub is rate-limited/unreachable.
+  const backendPromise = fetchJsonWithTimeout<RemoteVersionManifestPayload>(
+    backendReleaseUrl,
+    16_000
+  );
+  const [ghCandidate, manifestRes] = await Promise.all([
+    fetchLatestGitHubRelease(),
+    fetchJsonWithTimeout<RemoteVersionManifestPayload>(
+      `${REMOTE_VERSION_MANIFEST_URL}?${cacheBust}`,
+      7000
+    ),
   ]);
 
   if (manifestRes && typeof manifestRes.apiBaseUrl === 'string' && manifestRes.apiBaseUrl.trim()) {
     setDiscoveredApiBaseUrl(manifestRes.apiBaseUrl);
   }
 
-  const ghCandidate = parseGitHubRelease(ghRes);
   const manifestCandidate = parseVersionManifest(manifestRes);
-  const backendCandidate = parseVersionManifest(backendReleaseRes);
+  const fastCombined = pickBestCandidate(ghCandidate, manifestCandidate);
 
-  const combinedRemote = pickBestCandidate(
-    pickBestCandidate(ghCandidate, backendCandidate),
-    manifestCandidate
-  );
+  // If GitHub/manifest already gave us a result, wait at most 2.5s for backend enrichment;
+  // otherwise wait for backend (e.g. if GitHub API was rate-limited on mobile carrier IP).
+  const backendReleaseRes = fastCombined
+    ? await Promise.race([
+        backendPromise,
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500)),
+      ])
+    : await backendPromise;
+
+  const backendCandidate = parseVersionManifest(backendReleaseRes);
+  const combinedRemote = pickBestCandidate(fastCombined, backendCandidate);
 
   if (!combinedRemote) {
     return {

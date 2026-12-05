@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -5,11 +6,44 @@ const rootDir = process.cwd();
 const versionJsonPath = path.join(rootDir, 'public', 'version.json');
 const appVersionTsPath = path.join(rootDir, 'src', 'config', 'appVersion.ts');
 
-const rawBuildNumber = process.env.CM_BUILD_NUMBER || process.env.CI_BUILD_NUMBER || '';
-const buildNumber = Number.parseInt(rawBuildNumber, 10);
+// Codemagic exposes PROJECT_BUILD_NUMBER and BUILD_NUMBER (not CM_BUILD_NUMBER!).
+const rawBuildNumber =
+  process.env.PROJECT_BUILD_NUMBER ||
+  process.env.BUILD_NUMBER ||
+  process.env.CM_BUILD_NUMBER ||
+  process.env.CI_BUILD_NUMBER ||
+  process.env.GITHUB_RUN_NUMBER ||
+  '';
+
+let buildNumber = Number.parseInt(rawBuildNumber, 10);
+
+// Failsafe for CI environments where numeric build counter env var is missing:
+// derive a monotonically increasing build number from git commit count so every push produces a newer release.
+const isCiEnvironment = Boolean(
+  process.env.CI ||
+    process.env.CM_BUILD_ID ||
+    process.env.FCI_BUILD_ID ||
+    process.env.GITHUB_ACTIONS
+);
+if ((!Number.isFinite(buildNumber) || buildNumber <= 0) && isCiEnvironment) {
+  try {
+    const commitCount = Number.parseInt(
+      execSync('git rev-list --count HEAD', { encoding: 'utf8' }).trim(),
+      10
+    );
+    if (Number.isFinite(commitCount) && commitCount > 0) {
+      buildNumber = commitCount;
+      console.log(`Derived CI build number from git commit count: ${buildNumber}`);
+    }
+  } catch {
+    // Fallback below
+  }
+}
 
 if (!Number.isFinite(buildNumber) || buildNumber <= 0) {
-  console.log('No CI build number detected — keeping version from public/version.json.');
+  console.log(
+    'No CI build number detected (PROJECT_BUILD_NUMBER / BUILD_NUMBER) — keeping version from public/version.json.'
+  );
   process.exit(0);
 }
 
@@ -19,19 +53,29 @@ if (!fs.existsSync(versionJsonPath)) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
-const rawBase = String(manifest.versionName || '1.2.0').replace(/^v/i, '').trim();
+const rawBase = String(manifest.versionName || '1.3.0').replace(/^v/i, '').trim();
 const parts = rawBase.split('.').map((p) => Number.parseInt(p.replace(/[^0-9]/g, ''), 10) || 0);
 const major = parts[0] ?? 1;
-const minor = parts[1] ?? 2;
+const minor = parts[1] ?? 3;
+const basePatch = parts[2] ?? 0;
 
-const nextVersionName = `${major}.${minor}.${buildNumber}`;
-const currentCode = Number(manifest.versionCode) || 3;
-const nextVersionCode = Math.max(currentCode + 1, 100 + buildNumber);
+// Ensure patch version is always strictly greater than the static baseline in public/version.json
+const nextPatch = Math.max(buildNumber, basePatch + 1);
+const nextVersionName = `${major}.${minor}.${nextPatch}`;
+const currentCode = Number(manifest.versionCode) || 4;
+const nextVersionCode = Math.max(currentCode + 1, 100 + nextPatch);
 const todayIso = new Date().toISOString().slice(0, 10);
 
-const commitMsg = String(process.env.CM_COMMIT_MESSAGE || process.env.GIT_COMMIT_MESSAGE || '')
+let commitMsg = String(process.env.CM_COMMIT_MESSAGE || process.env.GIT_COMMIT_MESSAGE || '')
   .split(/\r?\n/)[0]
   .trim();
+if (!commitMsg) {
+  try {
+    commitMsg = execSync('git log -1 --pretty=%s', { encoding: 'utf8' }).trim();
+  } catch {
+    commitMsg = '';
+  }
+}
 
 const baseNotes = Array.isArray(manifest.releaseNotes)
   ? manifest.releaseNotes.map((n) => String(n).trim()).filter(Boolean)
@@ -74,5 +118,5 @@ if (fs.existsSync(appVersionTsPath)) {
 }
 
 console.log(
-  `CI Version Bumped -> versionName: "${nextVersionName}", versionCode: ${nextVersionCode}`
+  `CI Version Bumped (raw=${rawBuildNumber || 'git-count'}) -> versionName: "${nextVersionName}", versionCode: ${nextVersionCode}`
 );

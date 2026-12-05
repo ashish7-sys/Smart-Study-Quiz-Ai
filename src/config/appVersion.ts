@@ -1,10 +1,11 @@
-export const APP_VERSION_NAME = '1.3.0';
-export const APP_VERSION_CODE = 4;
+export const APP_VERSION_NAME = '1.3.1';
+export const APP_VERSION_CODE = 5;
 
 export const GITHUB_REPO_OWNER = 'ashish7-sys';
 export const GITHUB_REPO_NAME = 'Smart-Study-Quiz-Ai';
 
 export const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
+export const GITHUB_RELEASES_LIST_API_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases?per_page=5`;
 export const REMOTE_VERSION_MANIFEST_URL = `https://raw.githubusercontent.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/main/public/version.json`;
 export const DEFAULT_APK_DOWNLOAD_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest/download/StudyQuiz-AI-signed.apk`;
 export const DEFAULT_RELEASE_PAGE_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;

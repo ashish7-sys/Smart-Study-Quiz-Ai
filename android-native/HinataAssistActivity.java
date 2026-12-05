@@ -9,10 +9,12 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
@@ -43,6 +45,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -55,6 +58,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -100,6 +104,7 @@ public class HinataAssistActivity extends Activity {
     private static final int REQ_RECORD_AUDIO = 49022;
     private static final int REQ_OVERLAY_FOR_MINIMISE = 49023;
     private static final int REQ_OVERLAY_FOR_SELECT = 49024;
+    private static final int REQ_PICK_GALLERY_IMAGE = 49025;
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
 
     // In-RAM session history preserved while minimized to the Chubby Hinata sticker; wiped on close!
@@ -109,9 +114,14 @@ public class HinataAssistActivity extends Activity {
     private static final class SessionTurn {
         final String role; // "user" | "assistant"
         final String text;
+        @Nullable final String imageBase64;
         SessionTurn(String role, String text) {
+            this(role, text, null);
+        }
+        SessionTurn(String role, String text, @Nullable String imageBase64) {
             this.role = role;
             this.text = text;
+            this.imageBase64 = imageBase64;
         }
     }
 
@@ -132,8 +142,11 @@ public class HinataAssistActivity extends Activity {
     private Bitmap localAssistBitmap;
     private boolean isSelectingOnScreen = false;
     private boolean isMinimizing = false;
-    private boolean isRequestInFlight = false;
+    private boolean isPickingGalleryImage = false;
+    private volatile boolean isRequestInFlight = false;
+    private volatile boolean requestCancelled = false;
     private Call activeHttpCall;
+    private boolean wasAnswerCardVisible = false;
 
     // UI views
     private FrameLayout rootLayout;
@@ -149,8 +162,9 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout answerMessagesList;
     private TextView ttsSpeakerBtn;
 
-    // Thinking bar ("Just a sec...")
+    // Thinking bar ("Wait a sec...")
     private LinearLayout thinkingBar;
+    private TextView thinkLabelView;
 
     // Prompt bar ("Ask Hinata")
     private LinearLayout promptCard;
@@ -158,7 +172,7 @@ public class HinataAssistActivity extends Activity {
     private ImageView cropThumbImage;
     private EditText promptInput;
     private TextView liveMicBtn;
-    private TextView sendBtn;
+    private StylishSendButtonView sendBtn;
 
     // TTS
     private TextToSpeech textToSpeech;
@@ -217,7 +231,7 @@ public class HinataAssistActivity extends Activity {
             textToSpeech = null;
         }
         recycleLocalBitmap();
-        if (!isMinimizing) {
+        if (!isMinimizing && !isPickingGalleryImage) {
             // Strict privacy & memory cleanup: clear RAM screenshot & temporary session on full close
             HinataAssistantPlugin.clearAssistMemory();
         }
@@ -390,16 +404,18 @@ public class HinataAssistActivity extends Activity {
         ));
         bottomColumn.addView(topBarRow);
 
-        // Draggable Floating Dark Frosted-Glass Answer Card (exact match to Screenshot 4)
+        // Draggable Floating Dark Frosted-Glass Answer Card (~75% screen height sheet from bottom!)
         answerCardContainer = new FrameLayout(this);
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xF0111821);
+        cardBg.setColor(0xF2101722);
         cardBg.setCornerRadius(dp(26));
-        cardBg.setStroke(dp(1), 0x3347D1FF);
+        cardBg.setStroke(dp(1), 0x3847D1FF);
         answerCardContainer.setBackground(cardBg);
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int targetSheetCardH = Math.max(dp(340), Math.round(screenH * 0.75f) - dp(164));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(360)
+            targetSheetCardH
         );
         cardLp.bottomMargin = dp(10);
         answerCardContainer.setLayoutParams(cardLp);
@@ -499,48 +515,58 @@ public class HinataAssistActivity extends Activity {
         floatingPillsRow.addView(secondPillRow);
         bottomColumn.addView(floatingPillsRow);
 
-        // Compact "Just a sec..." Thinking Bar (exact match to Screenshot 6)
+        // Compact "Wait a sec..." Thinking Bar (ONLY thing visible at bottom during AI processing!)
         thinkingBar = new LinearLayout(this);
         thinkingBar.setOrientation(LinearLayout.HORIZONTAL);
         thinkingBar.setGravity(Gravity.CENTER_VERTICAL);
-        thinkingBar.setPadding(dp(20), dp(12), dp(14), dp(12));
+        thinkingBar.setPadding(dp(18), dp(11), dp(12), dp(11));
         GradientDrawable thinkBg = new GradientDrawable();
-        thinkBg.setColor(0xF5131B24);
+        thinkBg.setColor(0xF5111924);
         thinkBg.setCornerRadius(dp(30));
-        thinkBg.setStroke(dp(1), 0x3338BDF8);
+        thinkBg.setStroke(dp(1), 0x4D38BDF8);
         thinkingBar.setBackground(thinkBg);
         thinkingBar.setVisibility(View.GONE);
 
-        TextView thinkLabel = new TextView(this);
-        thinkLabel.setText("Just a sec...");
-        thinkLabel.setTextColor(0xFFE2E8F0);
-        thinkLabel.setTextSize(16f);
-        thinkingBar.addView(thinkLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        View pulseDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(0xFF38BDF8);
+        pulseDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotLp.rightMargin = dp(12);
+        thinkingBar.addView(pulseDot, dotLp);
+
+        thinkLabelView = new TextView(this);
+        thinkLabelView.setText("Wait a sec...");
+        thinkLabelView.setTextColor(0xFFE2E8F0);
+        thinkLabelView.setTextSize(15.5f);
+        thinkLabelView.setTypeface(Typeface.DEFAULT_BOLD);
+        thinkingBar.addView(thinkLabelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView stopThinkBtn = new TextView(this);
         stopThinkBtn.setText("■");
         stopThinkBtn.setTextColor(Color.WHITE);
-        stopThinkBtn.setTextSize(14f);
+        stopThinkBtn.setTextSize(13f);
         stopThinkBtn.setGravity(Gravity.CENTER);
         GradientDrawable stopBg = new GradientDrawable();
         stopBg.setShape(GradientDrawable.OVAL);
         stopBg.setColor(0xFF006684);
         stopThinkBtn.setBackground(stopBg);
         stopThinkBtn.setOnClickListener(v -> cancelActiveRequest());
-        thinkingBar.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        thinkingBar.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
         bottomColumn.addView(thinkingBar);
 
-        // Bottom Rounded "Ask Hinata" Prompt Card (exact match to Screenshots 1, 2 & 4)
+        // Bottom Rounded "Ask Hinata" Prompt Card
         promptCard = new LinearLayout(this);
         promptCard.setOrientation(LinearLayout.VERTICAL);
-        promptCard.setPadding(dp(14), dp(10), dp(12), dp(10));
+        promptCard.setPadding(dp(12), dp(9), dp(10), dp(9));
         GradientDrawable promptBg = new GradientDrawable();
         promptBg.setColor(0xF5141C24);
         promptBg.setCornerRadius(dp(28));
-        promptBg.setStroke(dp(1), 0x3838BDF8);
+        promptBg.setStroke(dp(1), 0x3D38BDF8);
         promptCard.setBackground(promptBg);
 
-        // Cropped image thumbnail chip inside top of prompt bar (Screenshot 1!)
+        // Attached image thumbnail chip inside top of prompt bar (screen crop OR gallery photo)
         cropThumbChip = new LinearLayout(this);
         cropThumbChip.setOrientation(LinearLayout.HORIZONTAL);
         cropThumbChip.setGravity(Gravity.CENTER_VERTICAL);
@@ -576,19 +602,28 @@ public class HinataAssistActivity extends Activity {
         cropThumbChip.addView(clearThumbBtn);
         promptCard.addView(cropThumbChip);
 
-        // Input row: [ + (Select from Screen) | Ask Hinata | Mic/Live | Send ↑ ]
+        // Input row: [ + (Pick Photo from Gallery) | Ask Hinata | Mic/Live | Stylish Send Arrow ]
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView plusSelectBtn = new TextView(this);
-        plusSelectBtn.setText("+");
-        plusSelectBtn.setTextColor(0xFFE2E8F0);
-        plusSelectBtn.setTextSize(22f);
-        plusSelectBtn.setGravity(Gravity.CENTER);
-        plusSelectBtn.setContentDescription("Select from Screen");
-        plusSelectBtn.setOnClickListener(v -> triggerSelectFromScreen());
-        inputRow.addView(plusSelectBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        TextView plusGalleryBtn = new TextView(this);
+        plusGalleryBtn.setText("+");
+        plusGalleryBtn.setTextColor(0xFFE2E8F0);
+        plusGalleryBtn.setTextSize(22f);
+        plusGalleryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        plusGalleryBtn.setGravity(Gravity.CENTER);
+        plusGalleryBtn.setContentDescription("Pick image from Gallery");
+        GradientDrawable plusBg = new GradientDrawable();
+        plusBg.setShape(GradientDrawable.OVAL);
+        plusBg.setColor(0x24FFFFFF);
+        plusBg.setStroke(dp(1), 0x3338BDF8);
+        plusGalleryBtn.setBackground(plusBg);
+        plusGalleryBtn.setOnClickListener(v -> openGalleryImagePicker());
+        LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        plusLp.rightMargin = dp(6);
+        plusGalleryBtn.setLayoutParams(plusLp);
+        inputRow.addView(plusGalleryBtn);
 
         promptInput = new EditText(this);
         promptInput.setHint("Ask Hinata");
@@ -622,18 +657,10 @@ public class HinataAssistActivity extends Activity {
         liveMicBtn.setLayoutParams(micLp);
         inputRow.addView(liveMicBtn);
 
-        sendBtn = new TextView(this);
-        sendBtn.setText("↑");
-        sendBtn.setTextColor(Color.WHITE);
-        sendBtn.setTextSize(18f);
-        sendBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        sendBtn.setGravity(Gravity.CENTER);
-        GradientDrawable sendBg = new GradientDrawable();
-        sendBg.setShape(GradientDrawable.OVAL);
-        sendBg.setColor(0xFF006684); // Teal-blue matching Gemini arrow button
-        sendBtn.setBackground(sendBg);
+        sendBtn = new StylishSendButtonView(this);
+        sendBtn.setContentDescription("Send");
         sendBtn.setOnClickListener(v -> submitPrompt(promptInput.getText().toString()));
-        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         promptCard.addView(inputRow);
         bottomColumn.addView(promptCard);
@@ -686,10 +713,7 @@ public class HinataAssistActivity extends Activity {
         frozenBgImageView.setVisibility(View.VISIBLE);
         cropOverlayView.resetSelection();
         cropOverlayView.setVisibility(View.VISIBLE);
-        if (!initialAssist) {
-            answerCardContainer.setVisibility(View.GONE);
-            topBarRow.setVisibility(View.GONE);
-        }
+        updateChromeVisibility();
     }
 
     private void exitScreenSelectionMode() {
@@ -811,9 +835,70 @@ public class HinataAssistActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    private void openGalleryImagePicker() {
+        try {
+            isPickingGalleryImage = true;
+            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.setType("image/*");
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(intent, "Select image from Gallery"), REQ_PICK_GALLERY_IMAGE);
+        } catch (Throwable e) {
+            isPickingGalleryImage = false;
+            Toast.makeText(this, "Could not open Gallery picker.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Nullable
+    private Bitmap decodeSampledUriBitmap(Uri uri, int maxDim) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                if (is == null) return null;
+                BitmapFactory.decodeStream(is, null, bounds);
+            }
+            int sample = 1;
+            int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxSide / (sample * 2) >= maxDim) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            try (InputStream is2 = getContentResolver().openInputStream(uri)) {
+                if (is2 == null) return null;
+                return BitmapFactory.decodeStream(is2, null, opts);
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_GALLERY_IMAGE) {
+            isPickingGalleryImage = false;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                Bitmap picked = decodeSampledUriBitmap(uri, 1600);
+                if (picked != null) {
+                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 1400, 86);
+                    if (!picked.isRecycled()) {
+                        picked.recycle();
+                    }
+                    if (b64 != null && !b64.isEmpty()) {
+                        exitScreenSelectionMode();
+                        attachCroppedBase64(b64);
+                        Toast.makeText(this, "Image attached — ask your question or tap Send!", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "Could not read selected image.", Toast.LENGTH_SHORT).show();
+                    }
+                } else {
+                    Toast.makeText(this, "Could not open selected image.", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_OVERLAY_FOR_SELECT) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
                 triggerLiveProjectionSelection();
@@ -865,8 +950,15 @@ public class HinataAssistActivity extends Activity {
             return;
         }
 
+        // Capture ONLY prior conversation history BEFORE adding the new user turn
+        List<SessionTurn> priorTurns;
+        synchronized (sSessionTurns) {
+            int start = Math.max(0, sSessionTurns.size() - 6);
+            priorTurns = new ArrayList<>(sSessionTurns.subList(start, sSessionTurns.size()));
+        }
+
         String effectivePrompt = prompt.isEmpty()
-            ? "Solve or explain this selected screen part clearly step-by-step in simple Hinglish/English with key points bolded, colored, highlighted, and underlined."
+            ? "Solve or explain this selected image/screen clearly step-by-step in simple Hinglish/English with key points bolded, colored, highlighted, and underlined."
             : prompt;
 
         promptInput.setText("");
@@ -875,93 +967,217 @@ public class HinataAssistActivity extends Activity {
         exitScreenSelectionMode();
 
         synchronized (sSessionTurns) {
-            sSessionTurns.add(new SessionTurn("user", prompt.isEmpty() ? "Explain selected screen" : prompt));
+            sSessionTurns.add(new SessionTurn("user", prompt.isEmpty() ? "Explain selected image" : prompt, imgB64));
         }
-        renderSessionTurns();
-        sendScreenAskRequest(effectivePrompt, imgB64);
+        sendScreenAskRequest(effectivePrompt, imgB64, priorTurns);
     }
 
-    private void sendScreenAskRequest(String prompt, @Nullable String imageBase64) {
+    private void sendScreenAskRequest(
+        String prompt,
+        @Nullable String imageBase64,
+        List<SessionTurn> priorTurns
+    ) {
         cancelActiveRequest();
+        requestCancelled = false;
         isRequestInFlight = true;
+        if (thinkLabelView != null) {
+            thinkLabelView.setText("Wait a sec...");
+        }
         updateChromeVisibility();
 
+        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(this);
+        new Thread(() -> {
+            String finalReply = executeAskWithFallback(apiBase, prompt, imageBase64, priorTurns);
+            if (requestCancelled) return;
+            mainHandler.post(() -> {
+                if (requestCancelled) return;
+                isRequestInFlight = false;
+                activeHttpCall = null;
+                synchronized (sSessionTurns) {
+                    sSessionTurns.add(new SessionTurn("assistant", finalReply));
+                }
+                renderSessionTurns();
+            });
+        }, "HinataScreenAsk").start();
+    }
+
+    @NonNull
+    private String executeAskWithFallback(
+        String apiBase,
+        String prompt,
+        @Nullable String imageBase64,
+        List<SessionTurn> priorTurns
+    ) {
         try {
-            JSONObject body = new JSONObject();
-            body.put("prompt", prompt);
+            // 1. Primary endpoint: POST /api/assistant/screen-ask (send BOTH question & prompt keys!)
+            JSONObject screenAskBody = new JSONObject();
+            screenAskBody.put("question", prompt);
+            screenAskBody.put("prompt", prompt);
             if (imageBase64 != null && !imageBase64.isEmpty()) {
-                body.put("imageBase64", imageBase64);
-                body.put("mimeType", "image/jpeg");
+                screenAskBody.put("imageBase64", imageBase64);
+                screenAskBody.put("mimeType", "image/jpeg");
             }
             JSONArray hist = new JSONArray();
-            synchronized (sSessionTurns) {
-                int start = Math.max(0, sSessionTurns.size() - 8);
-                for (int i = start; i < sSessionTurns.size(); i++) {
-                    SessionTurn t = sSessionTurns.get(i);
-                    JSONObject item = new JSONObject();
-                    item.put("role", t.role);
-                    item.put("text", t.text);
-                    hist.put(item);
+            for (SessionTurn t : priorTurns) {
+                JSONObject item = new JSONObject();
+                item.put("role", t.role);
+                item.put("text", t.text);
+                hist.put(item);
+            }
+            screenAskBody.put("history", hist);
+
+            HttpAttempt primary = executePostWithWarmupRetry(apiBase, "/api/assistant/screen-ask", screenAskBody);
+            if (primary.reply != null && !primary.reply.isEmpty()) {
+                return primary.reply;
+            }
+
+            // 2. Fallback endpoint: POST /api/chat (if older backend returns 404 or non-JSON on /api/assistant/screen-ask)
+            if (primary.statusCode == 404 || primary.nonJson) {
+                JSONObject chatBody = new JSONObject();
+                JSONArray messages = new JSONArray();
+                for (SessionTurn t : priorTurns) {
+                    JSONObject m = new JSONObject();
+                    m.put("role", t.role);
+                    m.put("text", t.text);
+                    messages.put(m);
+                }
+                JSONObject userMsg = new JSONObject();
+                userMsg.put("role", "user");
+                userMsg.put("text", prompt);
+                messages.put(userMsg);
+                chatBody.put("messages", messages);
+                chatBody.put("forceQuiz", false);
+
+                if (imageBase64 != null && !imageBase64.isEmpty()) {
+                    JSONArray imgs = new JSONArray();
+                    JSONObject imgObj = new JSONObject();
+                    imgObj.put("mimeType", "image/jpeg");
+                    imgObj.put("data", imageBase64);
+                    imgObj.put("label", "Selected Screen Region");
+                    imgs.put(imgObj);
+                    chatBody.put("images", imgs);
+                }
+
+                HttpAttempt fallback = executePostWithWarmupRetry(apiBase, "/api/chat", chatBody);
+                if (fallback.reply != null && !fallback.reply.isEmpty()) {
+                    return fallback.reply;
+                }
+                if (fallback.errorMessage != null && !fallback.errorMessage.isEmpty()) {
+                    return fallback.errorMessage;
                 }
             }
-            body.put("history", hist);
 
-            String url = HinataAssistantPlugin.getStoredApiBaseUrl(this) + "/api/assistant/screen-ask";
-            Request req = new Request.Builder()
-                .url(url)
-                .post(RequestBody.create(body.toString(), JSON_MEDIA))
-                .build();
-
-            activeHttpCall = httpClient.newCall(req);
-            activeHttpCall.enqueue(new Callback() {
-                @Override
-                public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                    if (call.isCanceled()) return;
-                    mainHandler.post(() -> {
-                        isRequestInFlight = false;
-                        synchronized (sSessionTurns) {
-                            sSessionTurns.add(new SessionTurn(
-                                "assistant",
-                                "Could not reach StudyQuiz AI server right now. Please check your internet connection and tap once more."
-                            ));
-                        }
-                        renderSessionTurns();
-                        updateChromeVisibility();
-                    });
-                }
-
-                @Override
-                public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
-                    String respText = response.body() != null ? response.body().string() : "";
-                    response.close();
-                    String reply = "Could not parse AI response.";
-                    try {
-                        JSONObject json = new JSONObject(respText);
-                        if (json.has("reply")) {
-                            reply = json.getString("reply");
-                        } else if (json.has("error")) {
-                            reply = json.getString("error");
-                        }
-                    } catch (Throwable ignored) {}
-
-                    final String finalReply = reply;
-                    mainHandler.post(() -> {
-                        isRequestInFlight = false;
-                        synchronized (sSessionTurns) {
-                            sSessionTurns.add(new SessionTurn("assistant", finalReply));
-                        }
-                        renderSessionTurns();
-                        updateChromeVisibility();
-                    });
-                }
-            });
+            if (primary.errorMessage != null && !primary.errorMessage.isEmpty()) {
+                return primary.errorMessage;
+            }
+            return "StudyQuiz AI server is waking up or temporarily busy. Please tap Send once more.";
         } catch (Throwable e) {
-            isRequestInFlight = false;
-            updateChromeVisibility();
+            return "Could not reach StudyQuiz AI server right now. Please check your internet connection and try again.";
         }
+    }
+
+    private static final class HttpAttempt {
+        int statusCode = 0;
+        boolean nonJson = false;
+        @Nullable String reply = null;
+        @Nullable String errorMessage = null;
+    }
+
+    private HttpAttempt executePostWithWarmupRetry(String apiBase, String endpointPath, JSONObject bodyJson) {
+        HttpAttempt last = new HttpAttempt();
+        String url = apiBase + endpointPath;
+        String payloadStr = bodyJson.toString();
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (requestCancelled) return last;
+            HttpAttempt current = new HttpAttempt();
+            try {
+                Request req = new Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .post(RequestBody.create(payloadStr, JSON_MEDIA))
+                    .build();
+                Call call = httpClient.newCall(req);
+                activeHttpCall = call;
+
+                try (Response response = call.execute()) {
+                    current.statusCode = response.code();
+                    String respText = response.body() != null ? response.body().string() : "";
+                    String trimmed = respText.trim();
+
+                    if (trimmed.startsWith("{")) {
+                        try {
+                            JSONObject json = new JSONObject(trimmed);
+                            String extractedReply = extractStringField(json, "reply", "answer", "text", "explanation");
+                            if (extractedReply != null && !extractedReply.isEmpty()) {
+                                current.reply = extractedReply;
+                                return current;
+                            }
+                            String extractedErr = extractStringField(json, "error", "message");
+                            if (extractedErr != null && !extractedErr.isEmpty()) {
+                                current.errorMessage = extractedErr;
+                                if (current.statusCode < 500) {
+                                    return current;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                            current.nonJson = true;
+                        }
+                    } else {
+                        current.nonJson = true;
+                    }
+                }
+            } catch (IOException ioEx) {
+                if (requestCancelled) return current;
+                current.errorMessage = "Network error while contacting StudyQuiz AI server. Please check your connection and try again.";
+            }
+
+            last = current;
+            // On 404 let caller immediately fall back to /api/chat
+            if (current.statusCode == 404) {
+                return current;
+            }
+            // Retry once after waking up sleeping cloud server (502/503/504/HTML cold start)
+            if (attempt == 0 && !requestCancelled) {
+                mainHandler.post(() -> {
+                    if (thinkLabelView != null && isRequestInFlight) {
+                        thinkLabelView.setText("Waking AI server... wait a sec...");
+                    }
+                });
+                wakeUpServerHealth(apiBase);
+            }
+        }
+        return last;
+    }
+
+    @Nullable
+    private static String extractStringField(JSONObject json, String... keys) {
+        for (String key : keys) {
+            if (json.has(key) && !json.isNull(key)) {
+                String val = json.optString(key, "").trim();
+                if (!val.isEmpty()) return val;
+            }
+        }
+        return null;
+    }
+
+    private void wakeUpServerHealth(String apiBase) {
+        try {
+            Request healthReq = new Request.Builder()
+                .url(apiBase + "/api/health")
+                .get()
+                .build();
+            try (Response ignored = httpClient.newCall(healthReq).execute()) {
+                // Warmed up
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Thread.sleep(1400L);
+        } catch (InterruptedException ignored) {}
     }
 
     private void cancelActiveRequest() {
+        requestCancelled = true;
         if (activeHttpCall != null) {
             try {
                 activeHttpCall.cancel();
@@ -979,28 +1195,108 @@ public class HinataAssistActivity extends Activity {
             copy = new ArrayList<>(sSessionTurns);
         }
 
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int userMaxW = Math.round(screenW * 0.74f);
+        int aiMaxW = Math.round(screenW * 0.88f);
+
         for (SessionTurn turn : copy) {
-            TextView tv = new TextView(this);
-            tv.setTextIsSelectable(true);
-            tv.setLineSpacing(dp(3), 1.05f);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            boolean isUser = "user".equals(turn.role);
+
+            // Outer row controls standard chat alignment: User RIGHT, AI LEFT
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(isUser ? Gravity.END : Gravity.START);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             );
-            lp.bottomMargin = dp(12);
-            tv.setLayoutParams(lp);
+            rowLp.bottomMargin = dp(12);
+            row.setLayoutParams(rowLp);
 
-            if ("user".equals(turn.role)) {
+            LinearLayout bubble = new LinearLayout(this);
+            bubble.setOrientation(LinearLayout.VERTICAL);
+
+            if (isUser) {
+                // Right-aligned user prompt bubble (standard AI chat look!)
+                GradientDrawable uBg = new GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    new int[] { 0xFF1D4ED8, 0xFF0E7490 }
+                );
+                uBg.setCornerRadii(new float[] {
+                    dp(18), dp(18),
+                    dp(18), dp(18),
+                    dp(5), dp(5),
+                    dp(18), dp(18)
+                });
+                bubble.setBackground(uBg);
+                bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+                if (turn.imageBase64 != null && !turn.imageBase64.isEmpty()) {
+                    try {
+                        byte[] imgBytes = Base64.decode(turn.imageBase64, Base64.DEFAULT);
+                        Bitmap thumb = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
+                        if (thumb != null) {
+                            ImageView iv = new ImageView(this);
+                            iv.setImageBitmap(thumb);
+                            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                            LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(140), dp(84));
+                            ivLp.bottomMargin = dp(6);
+                            iv.setLayoutParams(ivLp);
+                            bubble.addView(iv);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                TextView tv = new TextView(this);
+                tv.setTextIsSelectable(true);
                 tv.setText(turn.text);
-                tv.setTextColor(0xFF93C5FD);
-                tv.setTextSize(13.5f);
-                tv.setTypeface(Typeface.DEFAULT_BOLD);
+                tv.setTextColor(Color.WHITE);
+                tv.setTextSize(14.5f);
+                tv.setLineSpacing(dp(2), 1.05f);
+                tv.setMaxWidth(userMaxW);
+                bubble.addView(tv);
             } else {
+                // Left-aligned AI response card (standard AI chat look!)
+                GradientDrawable aBg = new GradientDrawable();
+                aBg.setColor(0x1CFFFFFF);
+                aBg.setStroke(dp(1), 0x2B38BDF8);
+                aBg.setCornerRadii(new float[] {
+                    dp(18), dp(18),
+                    dp(18), dp(18),
+                    dp(18), dp(18),
+                    dp(5), dp(5)
+                });
+                bubble.setBackground(aBg);
+                bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+                TextView senderTag = new TextView(this);
+                senderTag.setText("✦ Hinata AI");
+                senderTag.setTextColor(0xFF67E8F9);
+                senderTag.setTextSize(11f);
+                senderTag.setTypeface(Typeface.DEFAULT_BOLD);
+                LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                tagLp.bottomMargin = dp(4);
+                senderTag.setLayoutParams(tagLp);
+                bubble.addView(senderTag);
+
+                TextView tv = new TextView(this);
+                tv.setTextIsSelectable(true);
                 tv.setText(formatRichAiSpannable(turn.text));
                 tv.setTextColor(0xFFF1F5F9);
                 tv.setTextSize(15f);
+                tv.setLineSpacing(dp(3), 1.06f);
+                tv.setMaxWidth(aiMaxW);
+                bubble.addView(tv);
             }
-            answerMessagesList.addView(tv);
+
+            row.addView(bubble, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
+            answerMessagesList.addView(row);
         }
 
         answerScrollView.post(() -> answerScrollView.fullScroll(View.FOCUS_DOWN));
@@ -1012,14 +1308,57 @@ public class HinataAssistActivity extends Activity {
         synchronized (sSessionTurns) {
             hasTurns = !sSessionTurns.isEmpty();
         }
+
+        // CRITICAL UX RULE:
+        // During AI processing (isRequestInFlight == true), NEVER cover the full screen!
+        // Show ONLY the compact "Wait a sec..." bar at the very bottom over a transparent backdrop.
+        if (isRequestInFlight) {
+            rootLayout.setBackgroundColor(Color.TRANSPARENT);
+            answerCardContainer.setVisibility(View.GONE);
+            topBarRow.setVisibility(View.GONE);
+            floatingPillsRow.setVisibility(View.GONE);
+            promptCard.setVisibility(View.GONE);
+            thinkingBar.setVisibility(View.VISIBLE);
+            wasAnswerCardVisible = false;
+            return;
+        }
+
         boolean showAnswerCard = (hasTurns || liveActive) && !isSelectingOnScreen;
 
-        answerCardContainer.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
-        thinkingBar.setVisibility(isRequestInFlight ? View.VISIBLE : View.GONE);
-        promptCard.setVisibility(isRequestInFlight ? View.GONE : View.VISIBLE);
-        topBarRow.setVisibility((showAnswerCard || isRequestInFlight) ? View.VISIBLE : View.GONE);
-        selectAgainPillBtn.setVisibility((showAnswerCard && !isRequestInFlight) ? View.VISIBLE : View.GONE);
-        floatingPillsRow.setVisibility(!showAnswerCard && !isRequestInFlight ? View.VISIBLE : View.GONE);
+        // Subtle backdrop tint only when sheet or initial bar is open
+        rootLayout.setBackgroundColor(isSelectingOnScreen ? Color.TRANSPARENT : 0x44060B14);
+
+        if (showAnswerCard) {
+            // Ensure answer sheet rises cleanly to ~75% of screen height from bottom
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int targetSheetCardH = Math.max(dp(340), Math.round(screenH * 0.75f) - dp(164));
+            ViewGroup.LayoutParams lp = answerCardContainer.getLayoutParams();
+            if (lp != null && lp.height != targetSheetCardH) {
+                lp.height = targetSheetCardH;
+                answerCardContainer.setLayoutParams(lp);
+            }
+            answerCardContainer.setVisibility(View.VISIBLE);
+            if (!wasAnswerCardVisible) {
+                answerCardContainer.setTranslationY(dp(110));
+                answerCardContainer.setAlpha(0f);
+                answerCardContainer.animate()
+                    .translationY(0f)
+                    .alpha(1f)
+                    .setDuration(260L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+            }
+            wasAnswerCardVisible = true;
+        } else {
+            answerCardContainer.setVisibility(View.GONE);
+            wasAnswerCardVisible = false;
+        }
+
+        thinkingBar.setVisibility(View.GONE);
+        promptCard.setVisibility(View.VISIBLE);
+        topBarRow.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
+        selectAgainPillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
+        floatingPillsRow.setVisibility(!showAnswerCard ? View.VISIBLE : View.GONE);
     }
 
     private void minimiseToHinataSticker() {
@@ -1452,22 +1791,119 @@ public class HinataAssistActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Circle-to-Search / Rectangle Cropper View (exact white L-brackets!)
+    // Stylish Vector Gradient Send Button (Cyan -> Indigo -> Purple + sleek arrow)
+    // -------------------------------------------------------------------------
+    private static final class StylishSendButtonView extends View {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrowPath = new Path();
+        private boolean isPressedVisual = false;
+
+        StylishSendButtonView(Context context) {
+            super(context);
+            setClickable(true);
+            float d = context.getResources().getDisplayMetrics().density;
+
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(1.6f * d);
+            ringPaint.setColor(0x66A5F3FC);
+
+            arrowPaint.setStyle(Paint.Style.STROKE);
+            arrowPaint.setStrokeWidth(2.6f * d);
+            arrowPaint.setStrokeCap(Paint.Cap.ROUND);
+            arrowPaint.setStrokeJoin(Paint.Join.ROUND);
+            arrowPaint.setColor(Color.WHITE);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            fillPaint.setShader(new LinearGradient(
+                0f, 0f, w, h,
+                new int[] { 0xFF06B6D4, 0xFF6366F1, 0xFFA855F7 },
+                new float[] { 0f, 0.55f, 1f },
+                Shader.TileMode.CLAMP
+            ));
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    isPressedVisual = true;
+                    animate().scaleX(0.90f).scaleY(0.90f).setDuration(90L).start();
+                    invalidate();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    isPressedVisual = false;
+                    animate().scaleX(1f).scaleY(1f).setDuration(120L).start();
+                    invalidate();
+                    break;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float r = Math.min(w, h) / 2f - 1.5f;
+
+            fillPaint.setAlpha(isPressedVisual ? 225 : 255);
+            canvas.drawCircle(cx, cy, r, fillPaint);
+            canvas.drawCircle(cx, cy, r - 1f, ringPaint);
+
+            // Sleek modern angled launch arrow (paper-plane chevron + dynamic tail)
+            float s = r * 0.44f;
+            arrowPath.reset();
+            // Diagonal upward-right sleek arrow stem
+            arrowPath.moveTo(cx - s * 0.72f, cy + s * 0.72f);
+            arrowPath.lineTo(cx + s * 0.72f, cy - s * 0.72f);
+            // Sharp stylish arrowhead wings
+            arrowPath.moveTo(cx - s * 0.08f, cy - s * 0.78f);
+            arrowPath.lineTo(cx + s * 0.76f, cy - s * 0.76f);
+            arrowPath.lineTo(cx + s * 0.76f, cy + s * 0.08f);
+            canvas.drawPath(arrowPath, arrowPaint);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Circle-to-Search / Rectangle Cropper View (4-Corner + Edge + Move Resizable!)
     // -------------------------------------------------------------------------
     private static final class CircleOrRectCropView extends View {
         interface OnRegionSelectedListener {
             void onSelected(Rect rect);
         }
 
+        private static final int MODE_NONE = 0;
+        private static final int MODE_DRAW = 1;
+        private static final int MODE_TL = 2;
+        private static final int MODE_TR = 3;
+        private static final int MODE_BL = 4;
+        private static final int MODE_BR = 5;
+        private static final int MODE_LEFT = 6;
+        private static final int MODE_RIGHT = 7;
+        private static final int MODE_TOP = 8;
+        private static final int MODE_BOTTOM = 9;
+        private static final int MODE_MOVE = 10;
+
         private final OnRegionSelectedListener listener;
         private final Paint scrimPaint = new Paint();
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bracketPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint handleFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint handleRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint tracePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path freehandPath = new Path();
 
         private float minX, minY, maxX, maxY;
-        private boolean isDrawing = false;
+        private float lastTouchX, lastTouchY;
+        private int dragMode = MODE_NONE;
         private boolean hasSelection = false;
 
         CircleOrRectCropView(Context context, OnRegionSelectedListener listener) {
@@ -1487,6 +1923,13 @@ public class HinataAssistActivity extends Activity {
             bracketPaint.setStrokeJoin(Paint.Join.ROUND);
             bracketPaint.setColor(Color.WHITE);
 
+            handleFillPaint.setStyle(Paint.Style.FILL);
+            handleFillPaint.setColor(0xFFFFFFFF);
+
+            handleRingPaint.setStyle(Paint.Style.STROKE);
+            handleRingPaint.setStrokeWidth(2.5f * d);
+            handleRingPaint.setColor(0xFF38BDF8);
+
             tracePaint.setStyle(Paint.Style.STROKE);
             tracePaint.setStrokeWidth(3.5f * d);
             tracePaint.setStrokeCap(Paint.Cap.ROUND);
@@ -1495,15 +1938,41 @@ public class HinataAssistActivity extends Activity {
 
         void resetSelection() {
             freehandPath.reset();
-            isDrawing = false;
+            dragMode = MODE_NONE;
             hasSelection = false;
             invalidate();
+        }
+
+        private int hitTestMode(float x, float y) {
+            if (!hasSelection) return MODE_DRAW;
+            float d = getResources().getDisplayMetrics().density;
+            float cornerHit = 36f * d;
+            float edgeHit = 24f * d;
+
+            if (dist(x, y, minX, minY) <= cornerHit) return MODE_TL;
+            if (dist(x, y, maxX, minY) <= cornerHit) return MODE_TR;
+            if (dist(x, y, minX, maxY) <= cornerHit) return MODE_BL;
+            if (dist(x, y, maxX, maxY) <= cornerHit) return MODE_BR;
+
+            if (Math.abs(x - minX) <= edgeHit && y >= minY && y <= maxY) return MODE_LEFT;
+            if (Math.abs(x - maxX) <= edgeHit && y >= minY && y <= maxY) return MODE_RIGHT;
+            if (Math.abs(y - minY) <= edgeHit && x >= minX && x <= maxX) return MODE_TOP;
+            if (Math.abs(y - maxY) <= edgeHit && x >= minX && x <= maxX) return MODE_BOTTOM;
+
+            if (x > minX && x < maxX && y > minY && y < maxY) return MODE_MOVE;
+            return MODE_DRAW;
+        }
+
+        private static float dist(float x1, float y1, float x2, float y2) {
+            float dx = x1 - x2;
+            float dy = y1 - y2;
+            return (float) Math.hypot(dx, dy);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (!isDrawing && !hasSelection) {
+            if (dragMode == MODE_NONE && !hasSelection) {
                 canvas.drawRect(0, 0, getWidth(), getHeight(), scrimPaint);
                 return;
             }
@@ -1518,7 +1987,7 @@ public class HinataAssistActivity extends Activity {
             canvas.drawRect(0, top, left, bottom, scrimPaint);
             canvas.drawRect(right, top, getWidth(), bottom, scrimPaint);
 
-            if (isDrawing) {
+            if (dragMode == MODE_DRAW) {
                 canvas.drawPath(freehandPath, tracePaint);
             }
 
@@ -1531,6 +2000,20 @@ public class HinataAssistActivity extends Activity {
             drawBracket(canvas, right, top, len, r, false, true);
             drawBracket(canvas, left, bottom, len, r, true, false);
             drawBracket(canvas, right, bottom, len, r, false, false);
+
+            // Luminous corner grip dots so user can effortlessly pull any of the 4 corners!
+            if (hasSelection) {
+                float dotR = 6.5f * d;
+                drawHandleDot(canvas, left, top, dotR);
+                drawHandleDot(canvas, right, top, dotR);
+                drawHandleDot(canvas, left, bottom, dotR);
+                drawHandleDot(canvas, right, bottom, dotR);
+            }
+        }
+
+        private void drawHandleDot(Canvas c, float cx, float cy, float radius) {
+            c.drawCircle(cx, cy, radius, handleFillPaint);
+            c.drawCircle(cx, cy, radius, handleRingPaint);
         }
 
         private void drawBracket(Canvas c, float cx, float cy, float len, float r, boolean isLeft, boolean isTop) {
@@ -1547,52 +2030,92 @@ public class HinataAssistActivity extends Activity {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            float x = event.getX();
-            float y = event.getY();
+            float x = Math.max(0f, Math.min(getWidth(), event.getX()));
+            float y = Math.max(0f, Math.min(getHeight(), event.getY()));
+            float d = getResources().getDisplayMetrics().density;
+            float minDim = 48f * d;
+
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    freehandPath.reset();
-                    freehandPath.moveTo(x, y);
-                    minX = maxX = x;
-                    minY = maxY = y;
-                    isDrawing = true;
-                    hasSelection = false;
+                    dragMode = hitTestMode(x, y);
+                    lastTouchX = x;
+                    lastTouchY = y;
+                    if (dragMode == MODE_DRAW) {
+                        freehandPath.reset();
+                        freehandPath.moveTo(x, y);
+                        minX = maxX = x;
+                        minY = maxY = y;
+                        hasSelection = false;
+                    }
                     invalidate();
                     return true;
 
                 case MotionEvent.ACTION_MOVE:
-                    freehandPath.lineTo(x, y);
-                    minX = Math.min(minX, x);
-                    maxX = Math.max(maxX, x);
-                    minY = Math.min(minY, y);
-                    maxY = Math.max(maxY, y);
+                    if (dragMode == MODE_DRAW) {
+                        freehandPath.lineTo(x, y);
+                        minX = Math.min(minX, x);
+                        maxX = Math.max(maxX, x);
+                        minY = Math.min(minY, y);
+                        maxY = Math.max(maxY, y);
+                    } else if (dragMode == MODE_TL) {
+                        minX = Math.min(x, maxX - minDim);
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_TR) {
+                        maxX = Math.max(x, minX + minDim);
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_BL) {
+                        minX = Math.min(x, maxX - minDim);
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_BR) {
+                        maxX = Math.max(x, minX + minDim);
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_LEFT) {
+                        minX = Math.min(x, maxX - minDim);
+                    } else if (dragMode == MODE_RIGHT) {
+                        maxX = Math.max(x, minX + minDim);
+                    } else if (dragMode == MODE_TOP) {
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_BOTTOM) {
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_MOVE) {
+                        float dx = x - lastTouchX;
+                        float dy = y - lastTouchY;
+                        float w = maxX - minX;
+                        float h = maxY - minY;
+                        float nextL = Math.max(0f, Math.min(getWidth() - w, minX + dx));
+                        float nextT = Math.max(0f, Math.min(getHeight() - h, minY + dy));
+                        minX = nextL;
+                        maxX = nextL + w;
+                        minY = nextT;
+                        maxY = nextT + h;
+                    }
+                    lastTouchX = x;
+                    lastTouchY = y;
                     invalidate();
                     return true;
 
                 case MotionEvent.ACTION_UP:
-                    isDrawing = false;
-                    float d = getResources().getDisplayMetrics().density;
-                    int minSize = Math.round(32 * d);
-                    int left = Math.round(minX);
-                    int top = Math.round(minY);
-                    int right = Math.round(maxX);
-                    int bottom = Math.round(maxY);
-                    if (right - left < minSize || bottom - top < minSize) {
-                        int padW = Math.round(getWidth() * 0.42f);
-                        int padH = Math.round(getHeight() * 0.18f);
-                        left = Math.max(0, Math.round(x) - padW);
-                        top = Math.max(0, Math.round(y) - padH);
-                        right = Math.min(getWidth(), Math.round(x) + padW);
-                        bottom = Math.min(getHeight(), Math.round(y) + padH);
-                        minX = left;
-                        maxX = right;
-                        minY = top;
-                        maxY = bottom;
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragMode == MODE_DRAW) {
+                        if (maxX - minX < minDim || maxY - minY < minDim) {
+                            float padW = getWidth() * 0.42f;
+                            float padH = getHeight() * 0.18f;
+                            minX = Math.max(0f, x - padW);
+                            minY = Math.max(0f, y - padH);
+                            maxX = Math.min(getWidth(), x + padW);
+                            maxY = Math.min(getHeight(), y + padH);
+                        }
                     }
+                    dragMode = MODE_NONE;
                     hasSelection = true;
                     invalidate();
                     if (listener != null) {
-                        listener.onSelected(new Rect(left, top, right, bottom));
+                        listener.onSelected(new Rect(
+                            Math.max(0, Math.round(minX)),
+                            Math.max(0, Math.round(minY)),
+                            Math.min(getWidth(), Math.round(maxX)),
+                            Math.min(getHeight(), Math.round(maxY))
+                        ));
                     }
                     return true;
             }

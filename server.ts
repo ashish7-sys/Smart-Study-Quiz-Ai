@@ -927,7 +927,13 @@ async function startServer() {
   app.post('/api/assistant/screen-ask', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
-      const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : '';
+      const rawQuestion =
+        typeof body.question === 'string' && body.question.trim()
+          ? body.question
+          : typeof body.prompt === 'string'
+            ? body.prompt
+            : '';
+      const question = rawQuestion.trim().slice(0, 2000);
       const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
       const rawMime = typeof body.mimeType === 'string' ? body.mimeType : 'image/jpeg';
       const mimeType: 'image/jpeg' | 'image/png' | 'image/webp' =

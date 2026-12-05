@@ -65,6 +65,20 @@ const networkSecurityXml = `<?xml version="1.0" encoding="utf-8"?>
 fs.writeFileSync(networkSecurityConfigPath, networkSecurityXml, 'utf8');
 console.log('Generated res/xml/network_security_config.xml (HTTPS-only release transport).');
 
+// Ensure FileProvider res/xml/file_paths.xml explicitly exposes cacheDir/updates/ for in-app APK updates
+const filePathsXmlPath = path.join(xmlResDir, 'file_paths.xml');
+const filePathsXml = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="my_cache_images" path="." />
+    <cache-path name="updates" path="updates/" />
+    <external-cache-path name="external_cache" path="." />
+    <files-path name="my_files" path="." />
+</paths>
+`;
+fs.writeFileSync(filePathsXmlPath, filePathsXml, 'utf8');
+console.log('Generated res/xml/file_paths.xml (FileProvider paths including in-app APK updates cache).');
+
 // Remove obsolete incomplete assist XML if present from older builds
 const obsoleteAssistXmlPath = path.join(xmlResDir, 'assist_interaction_service.xml');
 if (fs.existsSync(obsoleteAssistXmlPath)) {

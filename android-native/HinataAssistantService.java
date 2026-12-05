@@ -36,6 +36,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
@@ -516,7 +517,7 @@ public class HinataAssistantService extends Service {
 
         ScreenRegionSelectorView selectorView = new ScreenRegionSelectorView(
             this,
-            this::onRegionDragged
+            null
         );
         root.addView(selectorView, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -524,7 +525,7 @@ public class HinataAssistantService extends Service {
         ));
 
         TextView hint = new TextView(this);
-        hint.setText("Circle or drag over any question to catch it");
+        hint.setText("Circle or drag a box · pull any corner to resize");
         hint.setTextColor(Color.WHITE);
         hint.setTextSize(13f);
         hint.setPadding(dp(16), dp(9), dp(16), dp(9));
@@ -541,26 +542,64 @@ public class HinataAssistantService extends Service {
         hintLp.topMargin = dp(48);
         root.addView(hint, hintLp);
 
+        LinearLayout actionBar = new LinearLayout(this);
+        actionBar.setOrientation(LinearLayout.HORIZONTAL);
+        actionBar.setGravity(Gravity.CENTER);
+
         TextView cancelBtn = new TextView(this);
         cancelBtn.setText("Cancel");
         cancelBtn.setTextColor(Color.WHITE);
-        cancelBtn.setTextSize(13f);
-        cancelBtn.setPadding(dp(18), dp(9), dp(18), dp(9));
+        cancelBtn.setTextSize(13.5f);
+        cancelBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        cancelBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
         GradientDrawable cancelBg = new GradientDrawable();
-        cancelBg.setColor(0xE01F2937);
-        cancelBg.setCornerRadius(dp(20));
+        cancelBg.setColor(0xE81F2937);
+        cancelBg.setCornerRadius(dp(22));
+        cancelBg.setStroke(dp(1), 0x44FFFFFF);
         cancelBtn.setBackground(cancelBg);
         cancelBtn.setOnClickListener(v -> {
             removeSelectionOverlay();
             HinataAssistantPlugin.emitOpenSheet(HinataAssistantService.this, "select_cancelled");
         });
-        FrameLayout.LayoutParams cancelLp = new FrameLayout.LayoutParams(
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        cLp.rightMargin = dp(10);
+        actionBar.addView(cancelBtn, cLp);
+
+        TextView confirmBtn = new TextView(this);
+        confirmBtn.setText("✓  Use Selection");
+        confirmBtn.setTextColor(Color.WHITE);
+        confirmBtn.setTextSize(13.5f);
+        confirmBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        confirmBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        GradientDrawable confirmBg = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[] { 0xFF06B6D4, 0xFF6366F1, 0xFFA855F7 }
+        );
+        confirmBg.setCornerRadius(dp(22));
+        confirmBtn.setBackground(confirmBg);
+        confirmBtn.setVisibility(View.GONE);
+        confirmBtn.setOnClickListener(v -> {
+            Rect rect = selectorView.getSelectedRect();
+            if (rect != null) {
+                onRegionDragged(rect);
+            }
+        });
+        actionBar.addView(confirmBtn);
+
+        selectorView.setOnSelectionChangedListener(rect ->
+            confirmBtn.setVisibility(rect != null ? View.VISIBLE : View.GONE)
+        );
+
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
         );
-        cancelLp.bottomMargin = dp(52);
-        root.addView(cancelBtn, cancelLp);
+        barLp.bottomMargin = dp(52);
+        root.addView(actionBar, barLp);
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -716,24 +755,41 @@ public class HinataAssistantService extends Service {
     }
 
     /**
-     * Supports BOTH freehand Circle-to-Search loops and rectangular drag selection,
-     * drawing a glowing blue edge + crisp white rounded L-brackets matching Gemini's UI.
+     * Supports freehand Circle-to-Search loops, rectangular drag selection, AND dragging
+     * any of the 4 corners, 4 edges, or box interior to expand/shrink/reposition smoothly.
      */
     private static final class ScreenRegionSelectorView extends View {
         interface OnSelectionDoneListener {
-            void onSelected(Rect rect);
+            void onSelected(@Nullable Rect rect);
         }
 
-        private final OnSelectionDoneListener listener;
+        private static final int MODE_NONE = 0;
+        private static final int MODE_DRAW = 1;
+        private static final int MODE_TL = 2;
+        private static final int MODE_TR = 3;
+        private static final int MODE_BL = 4;
+        private static final int MODE_BR = 5;
+        private static final int MODE_LEFT = 6;
+        private static final int MODE_RIGHT = 7;
+        private static final int MODE_TOP = 8;
+        private static final int MODE_BOTTOM = 9;
+        private static final int MODE_MOVE = 10;
+
+        private OnSelectionDoneListener listener;
         private final Paint scrimPaint = new Paint();
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bracketPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint handleFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint handleRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint tracePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path freehandPath = new Path();
-        private float minX, minY, maxX, maxY;
-        private boolean dragging = false;
 
-        ScreenRegionSelectorView(Context context, OnSelectionDoneListener listener) {
+        private float minX, minY, maxX, maxY;
+        private float lastTouchX, lastTouchY;
+        private int dragMode = MODE_NONE;
+        private boolean hasSelection = false;
+
+        ScreenRegionSelectorView(Context context, @Nullable OnSelectionDoneListener listener) {
             super(context);
             this.listener = listener;
             float d = context.getResources().getDisplayMetrics().density;
@@ -750,16 +806,64 @@ public class HinataAssistantService extends Service {
             bracketPaint.setStrokeJoin(Paint.Join.ROUND);
             bracketPaint.setColor(Color.WHITE);
 
+            handleFillPaint.setStyle(Paint.Style.FILL);
+            handleFillPaint.setColor(0xFFFFFFFF);
+
+            handleRingPaint.setStyle(Paint.Style.STROKE);
+            handleRingPaint.setStrokeWidth(2.5f * d);
+            handleRingPaint.setColor(0xFF38BDF8);
+
             tracePaint.setStyle(Paint.Style.STROKE);
             tracePaint.setStrokeWidth(3.5f * d);
             tracePaint.setStrokeCap(Paint.Cap.ROUND);
             tracePaint.setColor(0xBB7DD3FC);
         }
 
+        void setOnSelectionChangedListener(@Nullable OnSelectionDoneListener l) {
+            this.listener = l;
+        }
+
+        @Nullable
+        Rect getSelectedRect() {
+            if (!hasSelection) return null;
+            return new Rect(
+                Math.max(0, Math.round(minX)),
+                Math.max(0, Math.round(minY)),
+                Math.min(getWidth(), Math.round(maxX)),
+                Math.min(getHeight(), Math.round(maxY))
+            );
+        }
+
+        private int hitTestMode(float x, float y) {
+            if (!hasSelection) return MODE_DRAW;
+            float d = getResources().getDisplayMetrics().density;
+            float cornerHit = 36f * d;
+            float edgeHit = 24f * d;
+
+            if (dist(x, y, minX, minY) <= cornerHit) return MODE_TL;
+            if (dist(x, y, maxX, minY) <= cornerHit) return MODE_TR;
+            if (dist(x, y, minX, maxY) <= cornerHit) return MODE_BL;
+            if (dist(x, y, maxX, maxY) <= cornerHit) return MODE_BR;
+
+            if (Math.abs(x - minX) <= edgeHit && y >= minY && y <= maxY) return MODE_LEFT;
+            if (Math.abs(x - maxX) <= edgeHit && y >= minY && y <= maxY) return MODE_RIGHT;
+            if (Math.abs(y - minY) <= edgeHit && x >= minX && x <= maxX) return MODE_TOP;
+            if (Math.abs(y - maxY) <= edgeHit && x >= minX && x <= maxX) return MODE_BOTTOM;
+
+            if (x > minX && x < maxX && y > minY && y < maxY) return MODE_MOVE;
+            return MODE_DRAW;
+        }
+
+        private static float dist(float x1, float y1, float x2, float y2) {
+            float dx = x1 - x2;
+            float dy = y1 - y2;
+            return (float) Math.hypot(dx, dy);
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (!dragging) {
+            if (dragMode == MODE_NONE && !hasSelection) {
                 canvas.drawRect(0, 0, getWidth(), getHeight(), scrimPaint);
                 return;
             }
@@ -770,16 +874,15 @@ public class HinataAssistantService extends Service {
             float right = Math.min(getWidth(), maxX);
             float bottom = Math.min(getHeight(), maxY);
 
-            // Dim ONLY outside the selected bounding box so the inside stays crystal clear!
             canvas.drawRect(0, 0, getWidth(), top, scrimPaint);
             canvas.drawRect(0, bottom, getWidth(), getHeight(), scrimPaint);
             canvas.drawRect(0, top, left, bottom, scrimPaint);
             canvas.drawRect(right, top, getWidth(), bottom, scrimPaint);
 
-            // Subtle freehand trace while drawing
-            canvas.drawPath(freehandPath, tracePaint);
+            if (dragMode == MODE_DRAW) {
+                canvas.drawPath(freehandPath, tracePaint);
+            }
 
-            // Glowing selection halo + white rounded corner L-brackets (like Circle to Search)
             RectF box = new RectF(left, top, right, bottom);
             float r = 18f * d;
             canvas.drawRoundRect(box, r, r, glowPaint);
@@ -789,6 +892,19 @@ public class HinataAssistantService extends Service {
             drawCornerBracket(canvas, right, top, len, r, false, true);
             drawCornerBracket(canvas, left, bottom, len, r, true, false);
             drawCornerBracket(canvas, right, bottom, len, r, false, false);
+
+            if (hasSelection) {
+                float dotR = 6.5f * d;
+                drawHandleDot(canvas, left, top, dotR);
+                drawHandleDot(canvas, right, top, dotR);
+                drawHandleDot(canvas, left, bottom, dotR);
+                drawHandleDot(canvas, right, bottom, dotR);
+            }
+        }
+
+        private void drawHandleDot(Canvas c, float cx, float cy, float radius) {
+            c.drawCircle(cx, cy, radius, handleFillPaint);
+            c.drawCircle(cx, cy, radius, handleRingPaint);
         }
 
         private void drawCornerBracket(
@@ -813,45 +929,88 @@ public class HinataAssistantService extends Service {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            float x = event.getX();
-            float y = event.getY();
+            float x = Math.max(0f, Math.min(getWidth(), event.getX()));
+            float y = Math.max(0f, Math.min(getHeight(), event.getY()));
+            float d = getResources().getDisplayMetrics().density;
+            float minDim = 48f * d;
+
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    freehandPath.reset();
-                    freehandPath.moveTo(x, y);
-                    minX = maxX = x;
-                    minY = maxY = y;
-                    dragging = true;
+                    dragMode = hitTestMode(x, y);
+                    lastTouchX = x;
+                    lastTouchY = y;
+                    if (dragMode == MODE_DRAW) {
+                        freehandPath.reset();
+                        freehandPath.moveTo(x, y);
+                        minX = maxX = x;
+                        minY = maxY = y;
+                        hasSelection = false;
+                        if (listener != null) listener.onSelected(null);
+                    }
                     invalidate();
                     return true;
 
                 case MotionEvent.ACTION_MOVE:
-                    freehandPath.lineTo(x, y);
-                    minX = Math.min(minX, x);
-                    maxX = Math.max(maxX, x);
-                    minY = Math.min(minY, y);
-                    maxY = Math.max(maxY, y);
+                    if (dragMode == MODE_DRAW) {
+                        freehandPath.lineTo(x, y);
+                        minX = Math.min(minX, x);
+                        maxX = Math.max(maxX, x);
+                        minY = Math.min(minY, y);
+                        maxY = Math.max(maxY, y);
+                    } else if (dragMode == MODE_TL) {
+                        minX = Math.min(x, maxX - minDim);
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_TR) {
+                        maxX = Math.max(x, minX + minDim);
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_BL) {
+                        minX = Math.min(x, maxX - minDim);
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_BR) {
+                        maxX = Math.max(x, minX + minDim);
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_LEFT) {
+                        minX = Math.min(x, maxX - minDim);
+                    } else if (dragMode == MODE_RIGHT) {
+                        maxX = Math.max(x, minX + minDim);
+                    } else if (dragMode == MODE_TOP) {
+                        minY = Math.min(y, maxY - minDim);
+                    } else if (dragMode == MODE_BOTTOM) {
+                        maxY = Math.max(y, minY + minDim);
+                    } else if (dragMode == MODE_MOVE) {
+                        float dx = x - lastTouchX;
+                        float dy = y - lastTouchY;
+                        float w = maxX - minX;
+                        float h = maxY - minY;
+                        float nextL = Math.max(0f, Math.min(getWidth() - w, minX + dx));
+                        float nextT = Math.max(0f, Math.min(getHeight() - h, minY + dy));
+                        minX = nextL;
+                        maxX = nextL + w;
+                        minY = nextT;
+                        maxY = nextT + h;
+                    }
+                    lastTouchX = x;
+                    lastTouchY = y;
                     invalidate();
                     return true;
 
                 case MotionEvent.ACTION_UP:
-                    dragging = false;
-                    float d = getResources().getDisplayMetrics().density;
-                    int minSize = Math.round(32 * d);
-                    int left = Math.round(minX);
-                    int top = Math.round(minY);
-                    int right = Math.round(maxX);
-                    int bottom = Math.round(maxY);
-                    if (right - left < minSize || bottom - top < minSize) {
-                        int padW = Math.round(getWidth() * 0.42f);
-                        int padH = Math.round(getHeight() * 0.22f);
-                        left = Math.max(0, Math.round(x) - padW);
-                        top = Math.max(0, Math.round(y) - padH);
-                        right = Math.min(getWidth(), Math.round(x) + padW);
-                        bottom = Math.min(getHeight(), Math.round(y) + padH);
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragMode == MODE_DRAW) {
+                        if (maxX - minX < minDim || maxY - minY < minDim) {
+                            float padW = getWidth() * 0.40f;
+                            float padH = getHeight() * 0.18f;
+                            minX = Math.max(0f, x - padW);
+                            minY = Math.max(0f, y - padH);
+                            maxX = Math.min(getWidth(), x + padW);
+                            maxY = Math.min(getHeight(), y + padH);
+                        }
                     }
+                    dragMode = MODE_NONE;
+                    hasSelection = true;
+                    invalidate();
                     if (listener != null) {
-                        listener.onSelected(new Rect(left, top, right, bottom));
+                        listener.onSelected(getSelectedRect());
                     }
                     return true;
             }

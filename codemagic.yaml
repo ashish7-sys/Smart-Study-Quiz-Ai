@@ -62,7 +62,8 @@ workflows:
             android/app/src/main/res/drawable-nodpi/chubby_hinata_sticker.png \
             android/app/src/main/res/values/hinata_assist_styles.xml \
             android/app/src/main/res/xml/assist_service.xml \
-            android/app/src/main/res/xml/recognition_service.xml; do
+            android/app/src/main/res/xml/recognition_service.xml \
+            android/app/src/main/res/xml/file_paths.xml; do
             if [ ! -f "$f" ]; then
               echo "ERROR: Missing required native Android file after setup: $f"
               exit 1
@@ -243,7 +244,23 @@ workflows:
               const existingRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers });
               if (existingRes.ok) {
                 release = await existingRes.json();
-                console.log(`Found existing release for ${tag}; updating release asset.`);
+                console.log(`Found existing release for ${tag}; updating release metadata & asset.`);
+                if (release && release.id) {
+                  const patchRes = await fetch(`https://api.github.com/repos/${repo}/releases/${release.id}`, {
+                    method: "PATCH",
+                    headers: { ...headers, "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      name: `StudyQuiz AI ${tag}`,
+                      body,
+                      draft: false,
+                      prerelease: false,
+                      make_latest: "true"
+                    })
+                  });
+                  if (patchRes.ok) {
+                    release = await patchRes.json();
+                  }
+                }
               } else if (existingRes.status === 404) {
                 const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
                   method: "POST",

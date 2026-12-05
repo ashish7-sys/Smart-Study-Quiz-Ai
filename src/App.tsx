@@ -37,12 +37,17 @@ import {
 } from './services/nativeHinataAssistant';
 import {
   auth,
+  clearCachedAuthSession,
   completeGoogleAuthCallbackUrl,
   isMobileGoogleAuthInProgress,
   isNativeCapacitorApp,
+  loadCachedAuthSession,
   reloadCurrentUser,
   resendVerificationEmail,
+  saveCachedAuthSession,
   signOutFirebase,
+  verifyFirebaseUserInBackground,
+  type CachedAuthSession,
 } from './firebase';
 import {
   computeQuizFingerprintId,
@@ -231,17 +236,51 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 function StudyQuizMainApp() {
-  const [quizzes, setQuizzes] = useState<QuizFile[]>([]);
-  const quizzesRef = useRef<QuizFile[]>([]);
+  // 1. Synchronous Optimistic Local Session Check (0ms instant Home routing for returning users)
+  const initialBootstrap = useMemo(() => {
+    const saved = loadCachedAuthSession();
+    if (!saved?.uid) {
+      return {
+        session: null as CachedAuthSession | null,
+        quizzes: [] as QuizFile[],
+        stats: null as StudyProfileStats | null,
+        settings: DEFAULT_SETTINGS,
+        activeQuizId: null as string | null,
+        notifications: [] as NotificationItem[],
+      };
+    }
+    setActiveStorageUser(saved.uid);
+    const localData = localOfflineStore.listQuizzes();
+    const firstOwn =
+      localData.quizzes.find((q) => !q.isCommunity) ?? localData.quizzes[0] ?? null;
+    return {
+      session: saved,
+      quizzes: localData.quizzes,
+      stats: localData.stats,
+      settings: localData.settings,
+      activeQuizId: firstOwn?.id ?? null,
+      notifications: loadSavedNotifications(saved.uid),
+    };
+  }, []);
+
+  const [quizzes, setQuizzes] = useState<QuizFile[]>(() => initialBootstrap.quizzes);
+  const quizzesRef = useRef<QuizFile[]>(initialBootstrap.quizzes);
   quizzesRef.current = quizzes;
-  const [stats, setStats] = useState<StudyProfileStats | null>(null);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [loading, setLoading] = useState(true);
+  const [stats, setStats] = useState<StudyProfileStats | null>(() => initialBootstrap.stats);
+  const [settings, setSettings] = useState<AppSettings>(() => initialBootstrap.settings);
+  const [loading, setLoading] = useState(() => !initialBootstrap.session);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Firebase Auth & Real-Time Firestore Cloud Sync state
+  // Firebase Auth, Optimistic Cached Session & Real-Time Firestore Cloud Sync state
+  const [cachedSession, setCachedSession] = useState<CachedAuthSession | null>(
+    () => initialBootstrap.session
+  );
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const explicitSignOutRef = useRef(false);
+  const lastLoadedWorkspaceUidRef = useRef<string | null | undefined>(
+    initialBootstrap.session ? initialBootstrap.session.uid : undefined
+  );
   // Single-mount Studio Intro v2 lifecycle (4.40s animation + 350ms fade-out managed inside StudyQuizLoadingScreen)
   const [bootSplashGone, setBootSplashGone] = useState(false);
   const handleBootSplashFinish = useCallback(() => {
@@ -265,9 +304,23 @@ function StudyQuizMainApp() {
   const [cloudSharedQuizzes, setCloudSharedQuizzes] = useState<QuizFile[]>([]);
   const cloudMigratedUidRef = useRef<string | null>(null);
 
+  const effectiveUid = firebaseUser?.uid ?? cachedSession?.uid ?? null;
+  const effectiveCloudUser = useMemo<FirebaseUser | null>(() => {
+    if (firebaseUser) return firebaseUser;
+    if (!cachedSession) return null;
+    return {
+      uid: cachedSession.uid,
+      email: cachedSession.email,
+      displayName: cachedSession.displayName,
+      photoURL: cachedSession.photoURL,
+      emailVerified: cachedSession.emailVerified,
+    } as FirebaseUser;
+  }, [firebaseUser, cachedSession]);
   const isCloudAuthenticated = Boolean(firebaseUser && firebaseUser.emailVerified);
 
-  const [activeQuizId, setActiveQuizId] = useState<string | null>(null);
+  const [activeQuizId, setActiveQuizId] = useState<string | null>(
+    () => initialBootstrap.activeQuizId
+  );
   // Past Performance Modal target quiz ID (opened by clicking an attempted quiz's green tick mark)
   const [performanceQuizId, setPerformanceQuizId] = useState<string | null>(null);
   // Transient Weak Bank practice CBT session or Friend Challenge quiz (never duplicates into My Quizzes)
@@ -388,23 +441,25 @@ function StudyQuizMainApp() {
 
   // Real Notifications popover (persisted strictly per signed-in user UID; ephemeral in Guest mode)
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>(
+    () => initialBootstrap.notifications
+  );
   const notificationsEnabledRef = useRef<boolean>(settings.notificationsEnabled);
   notificationsEnabledRef.current = settings.notificationsEnabled;
   const seenCommunityQuizIdsRef = useRef<Set<string>>(new Set());
   const communityNotifReadyRef = useRef<boolean>(false);
 
   useEffect(() => {
-    if (!firebaseUser?.uid) return;
+    if (!effectiveUid) return;
     try {
       window.localStorage.setItem(
-        `${NOTIFICATIONS_STORAGE_KEY}_${firebaseUser.uid}`,
+        `${NOTIFICATIONS_STORAGE_KEY}_${effectiveUid}`,
         JSON.stringify(notifications.slice(0, 30))
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [firebaseUser?.uid, notifications]);
+  }, [effectiveUid, notifications]);
 
   // Admin vault modal (token kept strictly in React memory)
   const [adminModalOpen, setAdminModalOpen] = useState(false);
@@ -415,21 +470,21 @@ function StudyQuizMainApp() {
 
   // Gemini-style AI Study Chat state + multi-session Old Chats History (persisted per user!)
   const [chatSessions, setChatSessions] = useState<AiChatSession[]>(() =>
-    loadChatSessions('guest')
+    loadChatSessions(initialBootstrap.session?.uid || 'guest')
   );
   const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(() => {
-    const initial = loadChatSessions('guest');
+    const initial = loadChatSessions(initialBootstrap.session?.uid || 'guest');
     return initial[0]?.id ?? null;
   });
   const [chatMessages, setChatMessages] = useState<AiChatMessage[]>(() => {
-    const initial = loadChatSessions('guest');
-    return initial[0]?.messages ?? loadPersistedChatMessages('guest');
+    const initial = loadChatSessions(initialBootstrap.session?.uid || 'guest');
+    return initial[0]?.messages ?? loadPersistedChatMessages(initialBootstrap.session?.uid || 'guest');
   });
 
-  // Sync persisted chat history & background job scope whenever Firebase user changes
+  // Sync persisted chat history & background job scope whenever active user scope changes
   useEffect(() => {
-    const scope = firebaseUser?.uid || 'guest';
-    setBackgroundJobUserScope(firebaseUser?.uid ?? null);
+    const scope = effectiveUid || 'guest';
+    setBackgroundJobUserScope(effectiveUid);
     const loadedSessions = loadChatSessions(scope);
     setChatSessions(loadedSessions);
     if (loadedSessions.length > 0) {
@@ -440,11 +495,11 @@ function StudyQuizMainApp() {
       setChatMessages([]);
     }
     void syncBackgroundJobsNow();
-  }, [firebaseUser?.uid]);
+  }, [effectiveUid]);
 
   // Keep active chat session synchronized into Old Chats History whenever messages change
   useEffect(() => {
-    const scope = firebaseUser?.uid || 'guest';
+    const scope = effectiveUid || 'guest';
     savePersistedChatMessages(scope, chatMessages);
     if (chatMessages.length === 0) return;
 
@@ -490,7 +545,7 @@ function StudyQuizMainApp() {
       saveChatSessions(scope, trimmed);
       return trimmed;
     });
-  }, [firebaseUser?.uid, chatMessages, activeChatSessionId]);
+  }, [effectiveUid, chatMessages, activeChatSessionId]);
 
   const handleNewChatSession = useCallback(() => {
     setActiveChatSessionId(null);
@@ -509,7 +564,7 @@ function StudyQuizMainApp() {
 
   const handleDeleteChatSession = useCallback(
     (sessionId: string) => {
-      const scope = firebaseUser?.uid || 'guest';
+      const scope = effectiveUid || 'guest';
       setChatSessions((prev) => {
         const remaining = prev.filter((s) => s.id !== sessionId);
         saveChatSessions(scope, remaining);
@@ -525,7 +580,7 @@ function StudyQuizMainApp() {
         return remaining;
       });
     },
-    [firebaseUser?.uid, activeChatSessionId]
+    [effectiveUid, activeChatSessionId]
   );
 
   // Global Background AI Task Reconciler: runs on boot, online reconnect, app resume, and while jobs are active
@@ -765,20 +820,27 @@ function StudyQuizMainApp() {
 
   useEffect(() => {
     let cancelled = false;
-    let lastCheckedAt = 0;
+    let lastSuccessfulCheckAt = 0;
+    let inFlight = false;
 
     void getInstalledAppVersion().then((info) => {
       if (!cancelled) setInstalledVersionName(info.versionName);
     });
 
-    const runSilentUpdateCheck = () => {
+    const runSilentUpdateCheck = (forceRetry = false) => {
+      if (inFlight) return;
       const now = Date.now();
-      if (now - lastCheckedAt < 30 * 60_000) return;
-      lastCheckedAt = now;
+      if (!forceRetry && lastSuccessfulCheckAt > 0 && now - lastSuccessfulCheckAt < 15 * 60_000) {
+        return;
+      }
+      inFlight = true;
       void checkForAppUpdate()
         .then((res) => {
           if (cancelled) return;
           setInstalledVersionName(res.installed.versionName);
+          if (!res.offline) {
+            lastSuccessfulCheckAt = Date.now();
+          }
           if (res.updateAvailable && res.latest) {
             setAvailableUpdate(res.latest);
             setUpdateModalOpen(true);
@@ -801,23 +863,31 @@ function StudyQuizMainApp() {
           }
         })
         .catch(() => {
-          // Silent when offline
+          // Silent when offline; next foreground/online event retries automatically
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
 
-    // Silently check ~2.2s after launch AND whenever user returns to app (>30m since last check)
-    const timer = window.setTimeout(runSilentUpdateCheck, 2200);
+    // Silently check ~1.5s after launch, on reconnect, and whenever returning to foreground
+    const timer = window.setTimeout(() => runSilentUpdateCheck(false), 1500);
     const onForeground = () => {
       if (document.visibilityState === 'visible') {
-        runSilentUpdateCheck();
+        runSilentUpdateCheck(false);
       }
     };
+    const onOnline = () => {
+      runSilentUpdateCheck(lastSuccessfulCheckAt === 0);
+    };
     document.addEventListener('visibilitychange', onForeground);
+    window.addEventListener('online', onOnline);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onForeground);
+      window.removeEventListener('online', onOnline);
     };
   }, [pushNotification]);
 
@@ -903,9 +973,12 @@ function StudyQuizMainApp() {
   }, []);
 
   useEffect(() => {
-    if (!authReady) return;
-    loadIsolatedWorkspaceForUser(firebaseUser?.uid ?? null);
-  }, [authReady, firebaseUser?.uid, loadIsolatedWorkspaceForUser]);
+    // If we have neither an optimistic cached session nor resolved Firebase auth yet, wait briefly for local check
+    if (!authReady && !cachedSession) return;
+    if (lastLoadedWorkspaceUidRef.current === effectiveUid) return;
+    lastLoadedWorkspaceUidRef.current = effectiveUid;
+    loadIsolatedWorkspaceForUser(effectiveUid);
+  }, [authReady, cachedSession, effectiveUid, loadIsolatedWorkspaceForUser]);
 
   useEffect(() => {
     return () => {
@@ -916,40 +989,120 @@ function StudyQuizMainApp() {
     };
   }, []);
 
-  // Listen to Firebase Auth state changes (with 3s failsafe so slow/blocked WebView storage never hangs on black screen)
+  // Non-blocking background Firebase Auth listener + token verification
+  // Returning users with a cached local session are ALREADY on Home immediately (0ms delay).
   useEffect(() => {
+    let disposed = false;
     let settled = false;
+    let invalidSessionTimer: number | null = null;
+
+    // Brief failsafe only so first-time users without local session never hang if IndexedDB is slow
     const authFallbackTimer = window.setTimeout(() => {
-      if (!settled) {
+      if (!settled && !disposed) {
         settled = true;
         setAuthReady(true);
       }
-    }, 3000);
+    }, 1800);
+
+    const handleUnauthorizedEviction = async () => {
+      if (disposed) return;
+      explicitSignOutRef.current = true;
+      clearCachedAuthSession();
+      setCachedSession(null);
+      setFirebaseUser(null);
+      setCloudMyQuizzes([]);
+      setCloudSharedQuizzes([]);
+      cloudMigratedUidRef.current = null;
+      setSkippedAuthThisSession(false);
+      lastLoadedWorkspaceUidRef.current = null;
+      loadIsolatedWorkspaceForUser(null);
+      await signOutFirebase().catch(() => {});
+    };
 
     const unsub = onAuthStateChanged(
       auth,
       (user) => {
+        if (disposed) return;
         settled = true;
         window.clearTimeout(authFallbackTimer);
-        setFirebaseUser(user);
-        setAuthReady(true);
-        if (!user) {
-          setCloudMyQuizzes([]);
-          setCloudSharedQuizzes([]);
-          cloudMigratedUidRef.current = null;
+        if (invalidSessionTimer !== null) {
+          window.clearTimeout(invalidSessionTimer);
+          invalidSessionTimer = null;
         }
+
+        if (user) {
+          explicitSignOutRef.current = false;
+          setFirebaseUser(user);
+          const refreshedSession = saveCachedAuthSession(user);
+          setCachedSession(refreshedSession);
+          setAuthReady(true);
+
+          // Verify token asynchronously in the background — ONLY log out on explicit unauthorized/revoked error
+          void verifyFirebaseUserInBackground(user).then((status) => {
+            if (disposed) return;
+            if (status === 'unauthorized') {
+              void handleUnauthorizedEviction();
+            } else if (status === 'valid' && auth.currentUser) {
+              const latestSaved = saveCachedAuthSession(auth.currentUser);
+              setCachedSession(latestSaved);
+            }
+          });
+          return;
+        }
+
+        setFirebaseUser(null);
+        setAuthReady(true);
+        setCloudMyQuizzes([]);
+        setCloudSharedQuizzes([]);
+        cloudMigratedUidRef.current = null;
+
+        // If user explicitly logged out, ensure local session is gone immediately
+        if (explicitSignOutRef.current) {
+          clearCachedAuthSession();
+          setCachedSession(null);
+          return;
+        }
+
+        // If offline or device network is down, NEVER log out a cached user!
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return;
+        }
+
+        // Wait for Firebase Auth persistence to fully settle before ever invalidating an optimistic cached session
+        const checkAuthReady = typeof auth.authStateReady === 'function'
+          ? auth.authStateReady()
+          : Promise.resolve();
+        void checkAuthReady.then(() => {
+          if (disposed || explicitSignOutRef.current) return;
+          if (auth.currentUser || isMobileGoogleAuthInProgress()) return;
+          // Grace period in case a native credential sign-in is mid-flight
+          invalidSessionTimer = window.setTimeout(() => {
+            if (disposed || auth.currentUser || isMobileGoogleAuthInProgress()) return;
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+            if (loadCachedAuthSession()) {
+              clearCachedAuthSession();
+              setCachedSession(null);
+              lastLoadedWorkspaceUidRef.current = null;
+              loadIsolatedWorkspaceForUser(null);
+            }
+          }, 1500);
+        });
       },
       () => {
+        if (disposed) return;
         settled = true;
         window.clearTimeout(authFallbackTimer);
+        // Never wipe cachedSession on network/SDK init error
         setAuthReady(true);
       }
     );
     return () => {
+      disposed = true;
       window.clearTimeout(authFallbackTimer);
+      if (invalidSessionTimer !== null) window.clearTimeout(invalidSessionTimer);
       unsub();
     };
-  }, []);
+  }, [loadIsolatedWorkspaceForUser]);
 
   // Attach real-time Firestore listeners ONLY when auth is ready and email is verified
   useEffect(() => {
@@ -1284,8 +1437,12 @@ function StudyQuizMainApp() {
 
   const handleAuthComplete = useCallback(
     (user: FirebaseUser) => {
+      explicitSignOutRef.current = false;
+      const saved = saveCachedAuthSession(user);
+      setCachedSession(saved);
       setActiveStorageUser(user.uid);
       setFirebaseUser(user);
+      setAuthReady(true);
       setSkippedAuthThisSession(false);
       if (user.emailVerified) {
         pushNotification(
@@ -1305,6 +1462,7 @@ function StudyQuizMainApp() {
 
   const handleSkipForNow = useCallback(() => {
     // Always open a 100% clean, fresh blank app with zero persisted data on every "Skip for now"
+    lastLoadedWorkspaceUidRef.current = null;
     loadIsolatedWorkspaceForUser(null);
     setActiveTab('home');
     setSkippedAuthThisSession(true);
@@ -1313,14 +1471,21 @@ function StudyQuizMainApp() {
   const handleSignOutGoogle = useCallback(async () => {
     setCloudSyncing(true);
     setCloudError(null);
+    explicitSignOutRef.current = true;
+    // Immediately clear persisted local auth session so the user stays logged out across launches
+    clearCachedAuthSession();
+    setCachedSession(null);
+    setFirebaseUser(null);
     try {
       await signOutFirebase();
-      loadIsolatedWorkspaceForUser(null);
-      setSkippedAuthThisSession(false);
-      setActiveTab('home');
     } catch (err) {
       setCloudError(err instanceof Error ? err.message : 'Could not sign out.');
     } finally {
+      lastLoadedWorkspaceUidRef.current = null;
+      loadIsolatedWorkspaceForUser(null);
+      setSkippedAuthThisSession(false);
+      setAuthReady(true);
+      setActiveTab('home');
       setCloudSyncing(false);
     }
   }, [loadIsolatedWorkspaceForUser]);
@@ -3426,21 +3591,26 @@ function StudyQuizMainApp() {
   const profileDisplayName =
     effectiveStats?.userName?.trim() ||
     firebaseUser?.displayName?.trim() ||
+    cachedSession?.displayName?.trim() ||
     'Student';
   const captureQuizTitle =
     mergedQuizzes.find((q) => q.id === captureTargetQuizId)?.title ?? activeQuiz?.title ?? null;
+
+  const hasOptimisticOrLiveSession = Boolean(firebaseUser || cachedSession);
+  const waitingForLocalAuthCheck = !authReady && !cachedSession;
 
   // Single-mount Studio Intro v2 overlay rendered ONCE at root outside auth/main switches (zero double-mount, zero flash)
   const bootSplashOverlay = !bootSplashGone ? (
     <StudyQuizLoadingScreen
       fullscreen
       message="Loading StudyQuiz AI..."
-      readyToFinish={authReady}
+      readyToFinish={hasOptimisticOrLiveSession || authReady}
       onFinish={handleBootSplashFinish}
     />
   ) : null;
 
-  const showAuthScreen = authReady && !firebaseUser && !skippedAuthThisSession;
+  // NEVER show Login screen while checking local/Firebase auth state — only once confirmed signed out
+  const showAuthScreen = authReady && !hasOptimisticOrLiveSession && !skippedAuthThisSession;
 
   return (
     <>
@@ -3459,21 +3629,34 @@ function StudyQuizMainApp() {
           />
         </Suspense>
       )}
-      {!authReady ? (
-        <div className="h-screen w-screen bg-[#02020b]" aria-hidden="true" />
-      ) : showAuthScreen ? (
-        <>
-          <AuthWelcomeScreen
-            onAuthenticated={handleAuthComplete}
-            onSkipForNow={handleSkipForNow}
-          />
+      <Suspense fallback={null}>
+        {updateModalOpen && (
           <AppUpdateModal
             open={updateModalOpen}
             currentVersionName={installedVersionName}
             release={availableUpdate}
             onClose={() => setUpdateModalOpen(false)}
           />
-        </>
+        )}
+      </Suspense>
+      {waitingForLocalAuthCheck ? (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Checking saved session..."
+          className="flex h-[100dvh] w-screen flex-col items-center justify-center gap-4 bg-[#02020b] text-white"
+        >
+          <StudyQuizLogoMark className="h-16 w-16 animate-pulse" />
+          <div className="flex items-center gap-2 text-xs font-medium text-indigo-200/80">
+            <Loader2 className="h-4 w-4 animate-spin text-cyan-400" aria-hidden="true" />
+            <span>Loading StudyQuiz AI...</span>
+          </div>
+        </div>
+      ) : showAuthScreen ? (
+        <AuthWelcomeScreen
+          onAuthenticated={handleAuthComplete}
+          onSkipForNow={handleSkipForNow}
+        />
       ) : (
         <div className="cosmic-canvas flex h-[100dvh] w-screen overflow-hidden text-slate-900 dark:text-slate-100">
       {/* Left ChatGPT / Gemini-style Slide-Out History Sidebar */}
@@ -3959,7 +4142,7 @@ function StudyQuizMainApp() {
             <SettingsView
               settings={settings}
               stats={effectiveStats}
-              cloudUser={firebaseUser}
+              cloudUser={effectiveCloudUser}
               cloudSyncing={cloudSyncing}
               cloudError={cloudError}
               onSignOutGoogle={handleSignOutGoogle}
@@ -4159,21 +4342,17 @@ function StudyQuizMainApp() {
           />
         )}
 
-        {/* Real In-App Auto-Updater Modal (Downloads APK + launches Android Package Installer) */}
-        {updateModalOpen && (
-          <AppUpdateModal
-            open={updateModalOpen}
-            currentVersionName={installedVersionName}
-            release={availableUpdate}
-            onClose={() => setUpdateModalOpen(false)}
-          />
-        )}
         {/* Independent Hinata Live Assistant (Gemini-Style Overlay + Unframed Chubby Hinata Sticker) */}
         {(hinataAssistantOpen || hinataAssistantMinimized) && (
           <HinataLiveAssistant
             open={hinataAssistantOpen}
             minimized={hinataAssistantMinimized}
-            userName={effectiveStats?.userName ?? firebaseUser?.displayName ?? null}
+            userName={
+              effectiveStats?.userName ??
+              firebaseUser?.displayName ??
+              cachedSession?.displayName ??
+              null
+            }
             studentClass={effectiveStats?.studentClass ?? null}
             pendingScreenImage={hinataPendingScreenImage}
             onClearPendingScreenImage={() => setHinataPendingScreenImage(null)}

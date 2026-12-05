@@ -31,6 +31,119 @@ import {
 
 const app = initializeApp(firebaseConfig);
 const MOBILE_GOOGLE_STATE_KEY = 'sq_mobile_google_auth_state';
+const CACHED_AUTH_SESSION_KEY = 'studyquiz_cached_auth_session_v1';
+
+export interface CachedAuthSession {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+  emailVerified: boolean;
+  savedAt: number;
+}
+
+export function loadCachedAuthSession(): CachedAuthSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(CACHED_AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedAuthSession> | null;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid.trim()) {
+      return null;
+    }
+    return {
+      uid: parsed.uid.trim(),
+      email: typeof parsed.email === 'string' ? parsed.email : null,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : null,
+      photoURL: typeof parsed.photoURL === 'string' ? parsed.photoURL : null,
+      emailVerified: Boolean(parsed.emailVerified),
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedAuthSession(
+  user: Pick<User, 'uid' | 'email' | 'displayName' | 'photoURL' | 'emailVerified'>
+): CachedAuthSession | null {
+  if (typeof window === 'undefined' || !user?.uid) return null;
+  const session: CachedAuthSession = {
+    uid: user.uid,
+    email: user.email ?? null,
+    displayName: user.displayName ?? null,
+    photoURL: user.photoURL ?? null,
+    emailVerified: Boolean(user.emailVerified),
+    savedAt: Date.now(),
+  };
+  try {
+    window.localStorage.setItem(CACHED_AUTH_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return session;
+}
+
+export function clearCachedAuthSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(CACHED_AUTH_SESSION_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function isExplicitUnauthorizedAuthError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
+  const status =
+    typeof error === 'object' && error !== null && 'status' in error
+      ? Number((error as { status?: unknown }).status)
+      : 0;
+
+  if (status === 401) return true;
+  if (
+    code === 'auth/user-token-expired' ||
+    code === 'auth/invalid-user-token' ||
+    code === 'auth/user-disabled' ||
+    code === 'auth/user-not-found' ||
+    code === 'auth/id-token-revoked'
+  ) {
+    return true;
+  }
+  return (
+    msg.includes('auth/user-token-expired') ||
+    msg.includes('auth/invalid-user-token') ||
+    msg.includes('auth/user-disabled') ||
+    msg.includes('auth/user-not-found') ||
+    msg.includes('auth/id-token-revoked')
+  );
+}
+
+/**
+ * Non-blocking background verification of the active Firebase user token.
+ * NEVER flags offline/network/cold-start errors as unauthorized.
+ */
+export async function verifyFirebaseUserInBackground(
+  user: User
+): Promise<'valid' | 'unauthorized' | 'network-error'> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'network-error';
+  }
+  try {
+    await user.getIdTokenResult(false);
+    await user.reload();
+    return 'valid';
+  } catch (err) {
+    if (isExplicitUnauthorizedAuthError(err)) {
+      return 'unauthorized';
+    }
+    return 'network-error';
+  }
+}
 
 export function isNativeCapacitorApp(): boolean {
   try {
@@ -156,6 +269,7 @@ async function signInWithGoogleTokens(idToken: string, accessToken: string): Pro
   window.sessionStorage.removeItem(MOBILE_GOOGLE_STATE_KEY);
   const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
   const res = await signInWithCredential(auth, credential);
+  saveCachedAuthSession(res.user);
   return res.user;
 }
 
@@ -193,11 +307,13 @@ export async function completeGoogleAuthCallbackUrl(callbackUrl: string): Promis
 export async function signInWithGooglePopup(): Promise<User> {
   if (!isNativeCapacitorApp()) {
     const result = await signInWithPopup(auth, googleProvider);
+    saveCachedAuthSession(result.user);
     return result.user;
   }
 
   if (!isNativeAndroidGoogleAuthAvailable()) {
     const result = await signInWithPopup(auth, googleProvider);
+    saveCachedAuthSession(result.user);
     return result.user;
   }
 
@@ -228,6 +344,7 @@ export async function signInWithGooglePopup(): Promise<User> {
     }
     const credential = GoogleAuthProvider.credential(idToken);
     const credResult = await signInWithCredential(auth, credential);
+    saveCachedAuthSession(credResult.user);
     return credResult.user;
   } finally {
     if (activeMobileAuthCancel === cancelThis) {
@@ -246,11 +363,13 @@ export async function consumeBrowserGoogleRedirect() {
 
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
   const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  saveCachedAuthSession(result.user);
   return result.user;
 }
 
 export async function signUpWithEmailPassword(email: string, password: string): Promise<User> {
   const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  saveCachedAuthSession(result.user);
   try {
     await sendEmailVerification(result.user);
   } catch {
@@ -267,6 +386,9 @@ export async function resendVerificationEmail(): Promise<void> {
 export async function reloadCurrentUser(): Promise<User | null> {
   if (!auth.currentUser) return null;
   await auth.currentUser.reload();
+  if (auth.currentUser) {
+    saveCachedAuthSession(auth.currentUser);
+  }
   return auth.currentUser;
 }
 
@@ -275,6 +397,8 @@ export async function sendPasswordReset(email: string): Promise<void> {
 }
 
 export async function signOutFirebase(): Promise<void> {
+  // Synchronously wipe cached local session first so user stays logged out even if offline or app closes immediately
+  clearCachedAuthSession();
   if (isNativeAndroidGoogleAuthAvailable()) {
     await nativeGoogleAuth.signOut().catch(() => {});
   }
