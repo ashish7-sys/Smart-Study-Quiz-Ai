@@ -976,6 +976,7 @@ async function startServer() {
         messages: [...history, { role: 'user', text: promptText }],
         images,
         forceQuiz: false,
+        fastAssistantMode: true,
         userName: typeof body.userName === 'string' ? body.userName.trim().slice(0, 60) : null,
         studentClass:
           typeof body.studentClass === 'string' ? body.studentClass.trim().slice(0, 60) : null,

@@ -55,7 +55,7 @@ public class HinataAssistantPlugin extends Plugin {
     public static final String PREF_PERMISSIONS_SETUP_DONE = "permissions_setup_done";
     public static final String DEFAULT_API_BASE_URL = "https://studyquiz-ai-api.onrender.com";
 
-    private static final long ASSIST_SCREENSHOT_TTL_MS = 180_000L;
+    private static final long ASSIST_SCREENSHOT_TTL_MS = 15_000L;
 
     private static final Object ASSIST_LOCK = new Object();
     private static volatile HinataAssistantPlugin sActiveInstance = null;
@@ -139,6 +139,17 @@ public class HinataAssistantPlugin extends Plugin {
         HinataAssistActivity.clearSessionState();
     }
 
+    /**
+     * Clears ONLY the cached assist screenshot without clearing the active chat session turns.
+     * Called whenever the user minimizes or asks to "Select from Screen" again so the next
+     * selection ALWAYS captures the live CURRENT screen instead of the initial screenshot.
+     */
+    public static void clearCachedAssistBitmapOnly() {
+        synchronized (ASSIST_LOCK) {
+            recycleAssistBitmapLocked();
+        }
+    }
+
     private static void recycleAssistBitmapLocked() {
         if (sCachedAssistBitmap != null && !sCachedAssistBitmap.isRecycled()) {
             try {
@@ -199,6 +210,31 @@ public class HinataAssistantPlugin extends Plugin {
             } catch (Throwable ignored) {
                 return null;
             }
+        }
+    }
+
+    /**
+     * Returns a copy of the fresh VoiceInteraction screenshot ONCE and immediately clears
+     * the static cache so subsequent "Select from Screen" taps always capture the live current screen.
+     */
+    @Nullable
+    public static Bitmap consumeFreshAssistBitmapCopy() {
+        synchronized (ASSIST_LOCK) {
+            if (sCachedAssistBitmap == null || sCachedAssistBitmap.isRecycled()) {
+                return null;
+            }
+            if (System.currentTimeMillis() - sCachedAssistBitmapTs > ASSIST_SCREENSHOT_TTL_MS) {
+                recycleAssistBitmapLocked();
+                return null;
+            }
+            Bitmap copy = null;
+            try {
+                copy = sCachedAssistBitmap.copy(Bitmap.Config.ARGB_8888, false);
+            } catch (Throwable ignored) {
+                copy = null;
+            }
+            recycleAssistBitmapLocked();
+            return copy;
         }
     }
 
@@ -496,19 +532,8 @@ public class HinataAssistantPlugin extends Plugin {
             call.reject("OVERLAY_PERMISSION_REQUIRED");
             return;
         }
-        boolean hasAssistScreenshot = getFreshAssistBitmapCopy() != null;
-        if (hasAssistScreenshot) {
-            try {
-                Intent svc = new Intent(getContext(), HinataAssistantService.class);
-                svc.setAction(HinataAssistantService.ACTION_START_SELECT_FROM_ASSIST);
-                getContext().startService(svc);
-                call.resolve(new JSObject().put("started", true).put("needsProjection", false));
-                return;
-            } catch (Exception e) {
-                call.reject("Could not launch screen region selector: " + e.getMessage());
-                return;
-            }
-        }
+        // Always clear any stale cached initial screenshot so "Select from Screen" captures the CURRENT live screen
+        clearCachedAssistBitmapOnly();
         if (HinataAssistantService.hasActiveProjection()) {
             try {
                 Activity act = getActivity();

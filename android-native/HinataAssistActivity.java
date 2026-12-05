@@ -9,13 +9,17 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -171,6 +175,7 @@ public class HinataAssistActivity extends Activity {
     private final OkHttpClient httpClient = sHttpClient;
 
     private Bitmap localAssistBitmap;
+    private boolean isInitialFreshScreenStillCurrent = false;
     private boolean isSelectingOnScreen = false;
     private boolean isMinimizing = false;
     private boolean isPickingGalleryImage = false;
@@ -185,14 +190,15 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout bottomColumn;
     private LinearLayout floatingPillsRow;
     private LinearLayout topBarRow;
-    private TextView selectAgainPillBtn;
-    private TextView minimisePillBtn;
+    private LinearLayout selectAgainPillBtn;
+    private LinearLayout minimisePillBtn;
     private FrameLayout answerCardContainer;
     private ScrollView answerScrollView;
     private LinearLayout answerMessagesList;
-    private TextView ttsSpeakerBtn;
+    private FrameLayout ttsSpeakerBtn;
+    private SpeakerIconView ttsSpeakerIcon;
 
-    // Thinking bar ("Wait a sec...")
+    // Thinking bar ("Just a sec...")
     private LinearLayout thinkingBar;
     private TextView thinkLabelView;
 
@@ -201,7 +207,8 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout cropThumbChip;
     private ImageView cropThumbImage;
     private EditText promptInput;
-    private TextView liveMicBtn;
+    private FrameLayout liveMicBtn;
+    private MicIconView liveMicIcon;
     private StylishSendButtonView sendBtn;
 
     // TTS
@@ -246,6 +253,26 @@ public class HinataAssistActivity extends Activity {
         initTextToSpeech();
         buildOverlayUi();
         handleLaunchIntent(getIntent());
+        prewarmServerInBackground();
+    }
+
+    /**
+     * Silently pings /api/health the instant the overlay opens so cloud servers wake up
+     * while the student is still circling or typing — cutting perceived AI latency dramatically.
+     */
+    private void prewarmServerInBackground() {
+        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(getApplicationContext());
+        new Thread(() -> {
+            try {
+                Request req = new Request.Builder()
+                    .url(apiBase + "/api/health")
+                    .get()
+                    .build();
+                try (Response ignored = sHttpClient.newCall(req).execute()) {
+                    // Warmed up silently
+                }
+            } catch (Throwable ignored) {}
+        }, "HinataPrewarm").start();
     }
 
     @Override
@@ -370,16 +397,24 @@ public class HinataAssistActivity extends Activity {
         if (mode == null) mode = MODE_ASSIST_FRESH;
 
         if (MODE_CROPPED_IMAGE.equals(mode) && intent != null) {
+            isInitialFreshScreenStillCurrent = false;
+            recycleLocalBitmap();
+            HinataAssistantPlugin.clearCachedAssistBitmapOnly();
             String croppedB64 = intent.getStringExtra(EXTRA_CROPPED_BASE64);
             if (croppedB64 != null && !croppedB64.isEmpty()) {
                 attachCroppedBase64(croppedB64);
                 exitScreenSelectionMode();
                 renderSessionTurns();
+                hideSoftKeyboard();
                 return;
             }
         }
 
         if (MODE_RESUME_FROM_STICKER.equals(mode)) {
+            // User switched apps/scrolled while minimized -> never reuse initial screenshot!
+            isInitialFreshScreenStillCurrent = false;
+            recycleLocalBitmap();
+            HinataAssistantPlugin.clearCachedAssistBitmapOnly();
             exitScreenSelectionMode();
             if (thinkLabelView != null) {
                 thinkLabelView.setText(sThinkingStatusText);
@@ -390,10 +425,11 @@ public class HinataAssistActivity extends Activity {
             return;
         }
 
-        // Fresh Home-button Assist launch: grab RAM screenshot and allow immediate circle/drag selection!
+        // Fresh Home-button Assist launch: consume fresh RAM screenshot ONCE for immediate selection!
         cancelActiveRequest();
         recycleLocalBitmap();
-        localAssistBitmap = HinataAssistantPlugin.getFreshAssistBitmapCopy();
+        localAssistBitmap = HinataAssistantPlugin.consumeFreshAssistBitmapCopy();
+        isInitialFreshScreenStillCurrent = (localAssistBitmap != null && !localAssistBitmap.isRecycled());
         synchronized (sSessionTurns) {
             sSessionTurns.clear();
             sStagedCropBase64 = null;
@@ -402,9 +438,9 @@ public class HinataAssistActivity extends Activity {
         renderSessionTurns();
         hideSoftKeyboard();
 
-        if (localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
+        if (isInitialFreshScreenStillCurrent) {
             // Show subtle transparent interactive crop layer immediately so user can circle/drag right away,
-            // while keeping the floating pills + "Ask Hinata" bar visible below (just like Screenshots 1 & 2!)
+            // while keeping the floating neon pills + "Ask Hinata" bar visible below
             enterScreenSelectionMode(true);
         } else {
             exitScreenSelectionMode();
@@ -413,7 +449,9 @@ public class HinataAssistActivity extends Activity {
 
     private void buildOverlayUi() {
         rootLayout = new FrameLayout(this);
-        rootLayout.setBackgroundColor(0x55060B14);
+        rootLayout.setBackgroundColor(0x550D030A);
+        rootLayout.setClipChildren(false);
+        rootLayout.setClipToPadding(false);
         // Prevent EditText from automatically grabbing focus and popping the keyboard on launch/reply
         rootLayout.setFocusable(true);
         rootLayout.setFocusableInTouchMode(true);
@@ -455,10 +493,12 @@ public class HinataAssistActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        // 3. Bottom floating stack (Minimise pill + Answer Card + Action Pills + Thinking / Ask Hinata bar)
+        // 3. Bottom floating stack (Top Neon Pills + Neon Crimson Answer Card + Action Pills + Thinking / Ask Hinata bar)
         bottomColumn = new LinearLayout(this);
         bottomColumn.setOrientation(LinearLayout.VERTICAL);
-        bottomColumn.setPadding(dp(12), dp(8), dp(12), dp(14));
+        bottomColumn.setClipChildren(false);
+        bottomColumn.setClipToPadding(false);
+        bottomColumn.setPadding(dp(10), dp(8), dp(10), dp(14));
         FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -470,6 +510,8 @@ public class HinataAssistActivity extends Activity {
         topBarRow = new LinearLayout(this);
         topBarRow.setOrientation(LinearLayout.HORIZONTAL);
         topBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        topBarRow.setClipChildren(false);
+        topBarRow.setClipToPadding(false);
         LinearLayout.LayoutParams topRowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -478,8 +520,9 @@ public class HinataAssistActivity extends Activity {
         topBarRow.setLayoutParams(topRowLp);
         topBarRow.setVisibility(View.GONE);
 
-        selectAgainPillBtn = buildDarkPillButton("⊡  Select from Screen", 0xEB0E2233, 0xFF7DD3FC);
-        selectAgainPillBtn.setOnClickListener(v -> triggerSelectFromScreen());
+        selectAgainPillBtn = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
+        // Always capture the CURRENT live screen when user taps Select from Screen above the Answer Card!
+        selectAgainPillBtn.setOnClickListener(v -> triggerSelectFromScreen(true));
         topBarRow.addView(selectAgainPillBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -488,8 +531,7 @@ public class HinataAssistActivity extends Activity {
         View topSpacer = new View(this);
         topBarRow.addView(topSpacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-        // Floating "Minimise" pill (exact match to Screenshots 4 & 6)
-        minimisePillBtn = buildDarkPillButton("✦  Minimise", 0xEB101720, Color.WHITE);
+        minimisePillBtn = buildNeonPillButton(new SparkleIconView(this, Color.WHITE), "Minimise");
         minimisePillBtn.setOnClickListener(v -> minimiseToHinataSticker());
         topBarRow.addView(minimisePillBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -497,13 +539,11 @@ public class HinataAssistActivity extends Activity {
         ));
         bottomColumn.addView(topBarRow);
 
-        // Draggable Floating Dark Frosted-Glass Answer Card (~75% screen height sheet from bottom!)
+        // Draggable Floating Neon Crimson-Magenta Frosted-Glass Answer Card (~75% screen height from bottom!)
         answerCardContainer = new FrameLayout(this);
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xF2101722);
-        cardBg.setCornerRadius(dp(26));
-        cardBg.setStroke(dp(1), 0x3847D1FF);
-        answerCardContainer.setBackground(cardBg);
+        answerCardContainer.setClipChildren(false);
+        answerCardContainer.setClipToPadding(false);
+        answerCardContainer.setBackground(new NeonCrimsonGlassDrawable(this, 26f, false, true));
         int screenH = getResources().getDisplayMetrics().heightPixels;
         int targetSheetCardH = Math.max(dp(340), Math.round(screenH * 0.75f) - dp(164));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
@@ -516,17 +556,17 @@ public class HinataAssistActivity extends Activity {
 
         LinearLayout cardInner = new LinearLayout(this);
         cardInner.setOrientation(LinearLayout.VERTICAL);
-        cardInner.setPadding(dp(16), dp(10), dp(16), dp(12));
+        cardInner.setPadding(dp(18), dp(14), dp(18), dp(14));
 
         // Centered grab handle bar (drag down to Minimise to Chubby Hinata sticker!)
         View grabHandle = new View(this);
         GradientDrawable handleBg = new GradientDrawable();
-        handleBg.setColor(0x66CBD5E1);
+        handleBg.setColor(0x99C4B5C8);
         handleBg.setCornerRadius(dp(4));
         grabHandle.setBackground(handleBg);
-        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(42), dp(4));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(44), dp(4));
         handleLp.gravity = Gravity.CENTER_HORIZONTAL;
-        handleLp.bottomMargin = dp(10);
+        handleLp.bottomMargin = dp(12);
         grabHandle.setLayoutParams(handleLp);
         setupDragDownToMinimise(grabHandle);
         cardInner.addView(grabHandle);
@@ -535,7 +575,7 @@ public class HinataAssistActivity extends Activity {
         answerScrollView.setVerticalScrollBarEnabled(false);
         answerMessagesList = new LinearLayout(this);
         answerMessagesList.setOrientation(LinearLayout.VERTICAL);
-        answerMessagesList.setPadding(0, 0, 0, dp(34));
+        answerMessagesList.setPadding(0, 0, 0, dp(42));
         answerScrollView.addView(answerMessagesList, new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -551,26 +591,27 @@ public class HinataAssistActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        // Floating circular teal TTS Speaker button in bottom-right of Answer Card (Screenshot 4)
-        ttsSpeakerBtn = new TextView(this);
-        ttsSpeakerBtn.setText("🔊");
-        ttsSpeakerBtn.setTextSize(15f);
-        ttsSpeakerBtn.setGravity(Gravity.CENTER);
-        GradientDrawable spkBg = new GradientDrawable();
-        spkBg.setShape(GradientDrawable.OVAL);
-        spkBg.setColor(0xE8005F7F);
-        ttsSpeakerBtn.setBackground(spkBg);
+        // Floating circular glowing crimson-glass TTS Speaker button in bottom-right of Answer Card
+        ttsSpeakerBtn = new FrameLayout(this);
+        ttsSpeakerBtn.setBackground(new NeonCrimsonGlassDrawable(this, 22f, true, false));
+        ttsSpeakerBtn.setClickable(true);
+        ttsSpeakerBtn.setContentDescription("Read answer aloud");
+        ttsSpeakerIcon = new SpeakerIconView(this);
+        FrameLayout.LayoutParams spkIconLp = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER);
+        ttsSpeakerBtn.addView(ttsSpeakerIcon, spkIconLp);
         ttsSpeakerBtn.setOnClickListener(v -> toggleSpeakLastAnswer());
-        FrameLayout.LayoutParams spkLp = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.BOTTOM | Gravity.END);
-        spkLp.rightMargin = dp(12);
-        spkLp.bottomMargin = dp(12);
+        FrameLayout.LayoutParams spkLp = new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.BOTTOM | Gravity.END);
+        spkLp.rightMargin = dp(14);
+        spkLp.bottomMargin = dp(14);
         answerCardContainer.addView(ttsSpeakerBtn, spkLp);
 
         bottomColumn.addView(answerCardContainer);
 
-        // Floating Action Pills stacked neatly above prompt bar (exact match to Screenshot 2)
+        // Floating Neon Action Pills stacked neatly above prompt bar (initial Home-press state)
         floatingPillsRow = new LinearLayout(this);
         floatingPillsRow.setOrientation(LinearLayout.VERTICAL);
+        floatingPillsRow.setClipChildren(false);
+        floatingPillsRow.setClipToPadding(false);
         LinearLayout.LayoutParams pillsLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -578,20 +619,22 @@ public class HinataAssistActivity extends Activity {
         pillsLp.bottomMargin = dp(10);
         floatingPillsRow.setLayoutParams(pillsLp);
 
-        TextView selectScreenPill = buildDarkPillButton("⊡  Select from Screen", 0xEB101720, Color.WHITE);
+        LinearLayout selectScreenPill = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
         LinearLayout.LayoutParams p1Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         p1Lp.bottomMargin = dp(8);
         selectScreenPill.setLayoutParams(p1Lp);
-        selectScreenPill.setOnClickListener(v -> triggerSelectFromScreen());
+        selectScreenPill.setOnClickListener(v -> triggerSelectFromScreen(false));
         floatingPillsRow.addView(selectScreenPill);
 
         LinearLayout secondPillRow = new LinearLayout(this);
         secondPillRow.setOrientation(LinearLayout.HORIZONTAL);
+        secondPillRow.setClipChildren(false);
+        secondPillRow.setClipToPadding(false);
 
-        TextView summarisePill = buildDarkPillButton("✦  Summarise screen", 0xEB101720, Color.WHITE);
+        LinearLayout summarisePill = buildNeonPillButton(new SparkleIconView(this, Color.WHITE), "Summarise screen");
         LinearLayout.LayoutParams p2Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -601,37 +644,33 @@ public class HinataAssistActivity extends Activity {
         summarisePill.setOnClickListener(v -> summariseCurrentScreen());
         secondPillRow.addView(summarisePill);
 
-        TextView talkLivePill = buildDarkPillButton("🎙  Talk Live", 0xEB0E2233, 0xFF7DD3FC);
+        LinearLayout talkLivePill = buildNeonPillButton(new MicIconView(this), "Talk Live");
         talkLivePill.setOnClickListener(v -> toggleLiveVoice());
         secondPillRow.addView(talkLivePill);
 
         floatingPillsRow.addView(secondPillRow);
         bottomColumn.addView(floatingPillsRow);
 
-        // Compact "Wait a sec..." Thinking Bar (ONLY thing visible at bottom during AI processing!)
+        // Compact "Just a sec..." Neon Crimson Thinking Bar (ONLY bar visible at bottom during AI processing!)
         thinkingBar = new LinearLayout(this);
         thinkingBar.setOrientation(LinearLayout.HORIZONTAL);
         thinkingBar.setGravity(Gravity.CENTER_VERTICAL);
-        thinkingBar.setPadding(dp(18), dp(11), dp(12), dp(11));
-        GradientDrawable thinkBg = new GradientDrawable();
-        thinkBg.setColor(0xF5111924);
-        thinkBg.setCornerRadius(dp(30));
-        thinkBg.setStroke(dp(1), 0x4D38BDF8);
-        thinkingBar.setBackground(thinkBg);
+        thinkingBar.setPadding(dp(20), dp(13), dp(14), dp(13));
+        thinkingBar.setBackground(new NeonCrimsonGlassDrawable(this, 32f, false, false));
         thinkingBar.setVisibility(View.GONE);
 
         View pulseDot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
-        dotBg.setColor(0xFF38BDF8);
+        dotBg.setColor(0xFFFF4D94);
         pulseDot.setBackground(dotBg);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
         dotLp.rightMargin = dp(12);
         thinkingBar.addView(pulseDot, dotLp);
 
         thinkLabelView = new TextView(this);
-        thinkLabelView.setText("Wait a sec...");
-        thinkLabelView.setTextColor(0xFFE2E8F0);
+        thinkLabelView.setText("Just a sec...");
+        thinkLabelView.setTextColor(0xFFFDF2F8);
         thinkLabelView.setTextSize(15.5f);
         thinkLabelView.setTypeface(Typeface.DEFAULT_BOLD);
         thinkingBar.addView(thinkLabelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -641,23 +680,18 @@ public class HinataAssistActivity extends Activity {
         stopThinkBtn.setTextColor(Color.WHITE);
         stopThinkBtn.setTextSize(13f);
         stopThinkBtn.setGravity(Gravity.CENTER);
-        GradientDrawable stopBg = new GradientDrawable();
-        stopBg.setShape(GradientDrawable.OVAL);
-        stopBg.setColor(0xFF006684);
-        stopThinkBtn.setBackground(stopBg);
+        stopThinkBtn.setBackground(new NeonCrimsonGlassDrawable(this, 21f, true, false));
         stopThinkBtn.setOnClickListener(v -> cancelActiveRequest());
-        thinkingBar.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        thinkingBar.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
         bottomColumn.addView(thinkingBar);
 
-        // Bottom Rounded "Ask Hinata" Prompt Card
+        // Bottom Rounded Neon Crimson "Ask Hinata" Prompt Pill Bar
         promptCard = new LinearLayout(this);
         promptCard.setOrientation(LinearLayout.VERTICAL);
-        promptCard.setPadding(dp(12), dp(9), dp(10), dp(9));
-        GradientDrawable promptBg = new GradientDrawable();
-        promptBg.setColor(0xF5141C24);
-        promptBg.setCornerRadius(dp(28));
-        promptBg.setStroke(dp(1), 0x3D38BDF8);
-        promptCard.setBackground(promptBg);
+        promptCard.setClipChildren(false);
+        promptCard.setClipToPadding(false);
+        promptCard.setPadding(dp(12), dp(11), dp(12), dp(11));
+        promptCard.setBackground(new NeonCrimsonGlassDrawable(this, 34f, false, false));
 
         // Attached image thumbnail chip inside top of prompt bar (screen crop OR gallery photo)
         cropThumbChip = new LinearLayout(this);
@@ -665,7 +699,8 @@ public class HinataAssistActivity extends Activity {
         cropThumbChip.setGravity(Gravity.CENTER_VERTICAL);
         cropThumbChip.setPadding(dp(6), dp(4), dp(10), dp(4));
         GradientDrawable thumbChipBg = new GradientDrawable();
-        thumbChipBg.setColor(0xFF1F2A36);
+        thumbChipBg.setColor(0xCC2A0B1B);
+        thumbChipBg.setStroke(dp(1), 0x88FF2E7E);
         thumbChipBg.setCornerRadius(dp(16));
         cropThumbChip.setBackground(thumbChipBg);
         LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
@@ -673,6 +708,7 @@ public class HinataAssistActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         chipLp.bottomMargin = dp(8);
+        chipLp.leftMargin = dp(4);
         cropThumbChip.setLayoutParams(chipLp);
         cropThumbChip.setVisibility(View.GONE);
 
@@ -695,34 +731,29 @@ public class HinataAssistActivity extends Activity {
         cropThumbChip.addView(clearThumbBtn);
         promptCard.addView(cropThumbChip);
 
-        // Input row: [ + (Pick Photo from Gallery) | Ask Hinata | Mic/Live | Stylish Send Arrow ]
+        // Input row: [ + (Gallery) | Ask Hinata | Vector Mic | Coral-Magenta-Violet ArrowUp Send ]
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setClipChildren(false);
+        inputRow.setClipToPadding(false);
 
-        TextView plusGalleryBtn = new TextView(this);
-        plusGalleryBtn.setText("+");
-        plusGalleryBtn.setTextColor(0xFFE2E8F0);
-        plusGalleryBtn.setTextSize(22f);
-        plusGalleryBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        plusGalleryBtn.setGravity(Gravity.CENTER);
+        FrameLayout plusGalleryBtn = new FrameLayout(this);
+        plusGalleryBtn.setBackground(new NeonCrimsonGlassDrawable(this, 22f, true, false));
+        plusGalleryBtn.setClickable(true);
         plusGalleryBtn.setContentDescription("Pick image from Gallery");
-        GradientDrawable plusBg = new GradientDrawable();
-        plusBg.setShape(GradientDrawable.OVAL);
-        plusBg.setColor(0x24FFFFFF);
-        plusBg.setStroke(dp(1), 0x3338BDF8);
-        plusGalleryBtn.setBackground(plusBg);
+        plusGalleryBtn.addView(new PlusIconView(this), new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
         plusGalleryBtn.setOnClickListener(v -> openGalleryImagePicker());
-        LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(44), dp(44));
         plusLp.rightMargin = dp(6);
         plusGalleryBtn.setLayoutParams(plusLp);
         inputRow.addView(plusGalleryBtn);
 
         promptInput = new EditText(this);
         promptInput.setHint("Ask Hinata");
-        promptInput.setHintTextColor(0xFF94A3B8);
+        promptInput.setHintTextColor(0xFFA6909C);
         promptInput.setTextColor(Color.WHITE);
-        promptInput.setTextSize(16f);
+        promptInput.setTextSize(16.5f);
         promptInput.setBackgroundColor(Color.TRANSPARENT);
         promptInput.setMaxLines(3);
         promptInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
@@ -736,16 +767,14 @@ public class HinataAssistActivity extends Activity {
         });
         inputRow.addView(promptInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        liveMicBtn = new TextView(this);
-        liveMicBtn.setText("🎙");
-        liveMicBtn.setTextSize(16f);
-        liveMicBtn.setGravity(Gravity.CENTER);
-        GradientDrawable micBg = new GradientDrawable();
-        micBg.setShape(GradientDrawable.OVAL);
-        micBg.setColor(0x33006684);
-        liveMicBtn.setBackground(micBg);
+        liveMicBtn = new FrameLayout(this);
+        liveMicBtn.setBackground(new NeonCrimsonGlassDrawable(this, 22f, true, false));
+        liveMicBtn.setClickable(true);
+        liveMicBtn.setContentDescription("Talk Live with Hinata");
+        liveMicIcon = new MicIconView(this);
+        liveMicBtn.addView(liveMicIcon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
         liveMicBtn.setOnClickListener(v -> toggleLiveVoice());
-        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(44), dp(44));
         micLp.rightMargin = dp(6);
         liveMicBtn.setLayoutParams(micLp);
         inputRow.addView(liveMicBtn);
@@ -753,7 +782,7 @@ public class HinataAssistActivity extends Activity {
         sendBtn = new StylishSendButtonView(this);
         sendBtn.setContentDescription("Send");
         sendBtn.setOnClickListener(v -> submitPrompt(promptInput.getText().toString()));
-        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(dp(46), dp(46)));
 
         promptCard.addView(inputRow);
         bottomColumn.addView(promptCard);
@@ -765,7 +794,7 @@ public class HinataAssistActivity extends Activity {
             currentSystemBottomInset = sysBars.bottom;
             currentImeBottomInset = ime.bottom;
             int bottomPad = Math.max(sysBars.bottom, ime.bottom) + dp(12);
-            bottomColumn.setPadding(dp(12), dp(8), dp(12), bottomPad);
+            bottomColumn.setPadding(dp(10), dp(8), dp(10), bottomPad);
             updateSheetHeightForCurrentViewport();
             return windowInsets;
         });
@@ -779,19 +808,26 @@ public class HinataAssistActivity extends Activity {
         ViewCompat.requestApplyInsets(rootLayout);
     }
 
-    private TextView buildDarkPillButton(String label, int bgColor, int textColor) {
+    private LinearLayout buildNeonPillButton(View iconView, String label) {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setClickable(true);
+        pill.setPadding(dp(18), dp(12), dp(18), dp(12));
+        pill.setBackground(new NeonCrimsonGlassDrawable(this, 26f, false, false));
+
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        iconLp.rightMargin = dp(8);
+        pill.addView(iconView, iconLp);
+
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextColor(textColor);
+        tv.setTextColor(Color.WHITE);
         tv.setTextSize(13.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(16), dp(10), dp(16), dp(10));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
-        bg.setCornerRadius(dp(22));
-        bg.setStroke(dp(1), 0x4038BDF8);
-        tv.setBackground(bg);
-        return tv;
+        tv.setSingleLine(true);
+        pill.addView(tv);
+        return pill;
     }
 
     private void setupDragDownToMinimise(View handle) {
@@ -859,7 +895,8 @@ public class HinataAssistActivity extends Activity {
             } else {
                 cropped = localAssistBitmap;
             }
-            String b64 = HinataAssistantPlugin.encodeBitmapJpeg(cropped, 1400, 86);
+            // Compact crisp JPEG (1080px, q=78) cuts upload & AI vision wait time substantially
+            String b64 = HinataAssistantPlugin.encodeBitmapJpeg(cropped, 1080, 78);
             if (b64 != null && !b64.isEmpty()) {
                 attachCroppedBase64(b64);
             }
@@ -869,7 +906,7 @@ public class HinataAssistActivity extends Activity {
                 cropped.recycle();
             }
         }
-        // Keep the white corner bracket visible briefly like Screenshot 1 while user types or taps Send!
+        // Keep the white corner bracket visible briefly while user types or taps Send!
         updateChromeVisibility();
     }
 
@@ -896,19 +933,20 @@ public class HinataAssistActivity extends Activity {
         cropThumbChip.setVisibility(View.GONE);
     }
 
-    private void triggerSelectFromScreen() {
-        // Fast path 1: fresh RAM screenshot already held in this session -> instant circle/rect crop!
-        if (localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
+    private void triggerSelectFromScreen(boolean forceLiveCurrentScreen) {
+        // Only reuse localAssistBitmap if this is the unbroken initial Home-press frame AND
+        // the caller didn't explicitly ask for a fresh live screen capture (e.g. from Answer Card).
+        if (!forceLiveCurrentScreen
+            && isInitialFreshScreenStillCurrent
+            && localAssistBitmap != null
+            && !localAssistBitmap.isRecycled()) {
             enterScreenSelectionMode(false);
             return;
         }
-        Bitmap fresh = HinataAssistantPlugin.getFreshAssistBitmapCopy();
-        if (fresh != null) {
-            localAssistBitmap = fresh;
-            enterScreenSelectionMode(false);
-            return;
-        }
-        // Fast path 2: capture brand-new live screen via MediaProjection (after minimizing/switching apps)
+        // Always discard stale screenshots and capture the CURRENT live screen via MediaProjection!
+        isInitialFreshScreenStillCurrent = false;
+        recycleLocalBitmap();
+        HinataAssistantPlugin.clearCachedAssistBitmapOnly();
         triggerLiveProjectionSelection();
     }
 
@@ -992,9 +1030,9 @@ public class HinataAssistActivity extends Activity {
             isPickingGalleryImage = false;
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 Uri uri = data.getData();
-                Bitmap picked = decodeSampledUriBitmap(uri, 1600);
+                Bitmap picked = decodeSampledUriBitmap(uri, 1280);
                 if (picked != null) {
-                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 1400, 86);
+                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 1080, 78);
                     if (!picked.isRecycled()) {
                         picked.recycle();
                     }
@@ -1042,8 +1080,8 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void summariseCurrentScreen() {
-        if (localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
-            String fullB64 = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 1280, 82);
+        if (isInitialFreshScreenStillCurrent && localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
+            String fullB64 = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 1080, 78);
             if (fullB64 != null) {
                 sStagedCropBase64 = fullB64;
                 refreshCroppedChipFromState();
@@ -1051,14 +1089,14 @@ public class HinataAssistActivity extends Activity {
                 return;
             }
         }
-        triggerSelectFromScreen();
+        triggerSelectFromScreen(true);
     }
 
     private void submitPrompt(String rawPrompt) {
         String prompt = rawPrompt != null ? rawPrompt.trim() : "";
         String imgB64 = sStagedCropBase64;
         if (prompt.isEmpty() && (imgB64 == null || imgB64.isEmpty())) {
-            triggerSelectFromScreen();
+            triggerSelectFromScreen(false);
             return;
         }
 
@@ -1343,19 +1381,19 @@ public class HinataAssistActivity extends Activity {
             bubble.setOrientation(LinearLayout.VERTICAL);
 
             if (isUser) {
-                // Right-aligned user prompt bubble (standard AI chat look!)
+                // Right-aligned violet-to-cyan gradient user prompt bubble (exact match to neon mockup!)
                 GradientDrawable uBg = new GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
-                    new int[] { 0xFF1D4ED8, 0xFF0E7490 }
+                    new int[] { 0xFF7C3AED, 0xFF3B82F6, 0xFF0284C7 }
                 );
                 uBg.setCornerRadii(new float[] {
-                    dp(18), dp(18),
-                    dp(18), dp(18),
-                    dp(5), dp(5),
-                    dp(18), dp(18)
+                    dp(20), dp(20),
+                    dp(20), dp(20),
+                    dp(6), dp(6),
+                    dp(20), dp(20)
                 });
                 bubble.setBackground(uBg);
-                bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+                bubble.setPadding(dp(16), dp(11), dp(16), dp(11));
 
                 if (turn.imageBase64 != null && !turn.imageBase64.isEmpty()) {
                     try {
@@ -1377,8 +1415,8 @@ public class HinataAssistActivity extends Activity {
                 tv.setTextIsSelectable(true);
                 tv.setText(turn.text);
                 tv.setTextColor(Color.WHITE);
-                tv.setTextSize(14.5f);
-                tv.setLineSpacing(dp(2), 1.05f);
+                tv.setTextSize(15f);
+                tv.setLineSpacing(dp(2), 1.06f);
                 tv.setMaxWidth(userMaxW);
                 bubble.addView(tv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1390,38 +1428,38 @@ public class HinataAssistActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ));
             } else {
-                // Left-aligned full-width AI response card (exact normal ChatGPT/Gemini/StudyQuiz AI chat width!)
+                // Left-aligned full-width plum frosted-glass Hinata AI response card (exact match to neon mockup!)
                 GradientDrawable aBg = new GradientDrawable();
-                aBg.setColor(0x1CFFFFFF);
-                aBg.setStroke(dp(1), 0x2B38BDF8);
+                aBg.setColor(0xD41C1324);
+                aBg.setStroke(dp(1), 0x45F472B6);
                 aBg.setCornerRadii(new float[] {
                     dp(18), dp(18),
                     dp(18), dp(18),
                     dp(18), dp(18),
-                    dp(5), dp(5)
+                    dp(18), dp(18)
                 });
                 bubble.setBackground(aBg);
-                bubble.setPadding(dp(14), dp(11), dp(14), dp(11));
+                bubble.setPadding(dp(16), dp(13), dp(16), dp(14));
 
                 TextView senderTag = new TextView(this);
                 senderTag.setText("✦ Hinata AI");
-                senderTag.setTextColor(0xFF67E8F9);
-                senderTag.setTextSize(11.5f);
+                senderTag.setTextColor(0xFFFF4D8D);
+                senderTag.setTextSize(12.5f);
                 senderTag.setTypeface(Typeface.DEFAULT_BOLD);
                 LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-                tagLp.bottomMargin = dp(5);
+                tagLp.bottomMargin = dp(6);
                 senderTag.setLayoutParams(tagLp);
                 bubble.addView(senderTag);
 
                 TextView tv = new TextView(this);
                 tv.setTextIsSelectable(true);
                 tv.setText(formatRichAiSpannable(turn.text));
-                tv.setTextColor(0xFFF1F5F9);
-                tv.setTextSize(15f);
-                tv.setLineSpacing(dp(3), 1.08f);
+                tv.setTextColor(0xFFF8FAFC);
+                tv.setTextSize(15.5f);
+                tv.setLineSpacing(dp(3), 1.12f);
                 bubble.addView(tv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1431,7 +1469,7 @@ public class HinataAssistActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-                aiBubbleLp.rightMargin = dp(10);
+                aiBubbleLp.rightMargin = dp(8);
                 row.addView(bubble, aiBubbleLp);
             }
 
@@ -1470,8 +1508,8 @@ public class HinataAssistActivity extends Activity {
 
         boolean showAnswerCard = (hasTurns || liveActive) && !isSelectingOnScreen;
 
-        // Subtle backdrop tint only when sheet or initial bar is open
-        rootLayout.setBackgroundColor(isSelectingOnScreen ? Color.TRANSPARENT : 0x44060B14);
+        // Subtle crimson-obsidian backdrop tint only when sheet or initial bar is open
+        rootLayout.setBackgroundColor(isSelectingOnScreen ? Color.TRANSPARENT : 0x4A0D030A);
 
         if (showAnswerCard) {
             // Ensure answer sheet rises cleanly to ~75% of screen height from bottom (keyboard stays hidden!)
@@ -1524,6 +1562,9 @@ public class HinataAssistActivity extends Activity {
 
     private void launchMinimizedStickerAndFinish() {
         isMinimizing = true;
+        isInitialFreshScreenStillCurrent = false;
+        recycleLocalBitmap();
+        HinataAssistantPlugin.clearCachedAssistBitmapOnly();
         hideSoftKeyboard();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
             try {
@@ -1548,6 +1589,7 @@ public class HinataAssistActivity extends Activity {
         if (ttsSpeaking) {
             textToSpeech.stop();
             ttsSpeaking = false;
+            if (ttsSpeakerIcon != null) ttsSpeakerIcon.setActive(false);
             return;
         }
         String lastAnswer = "";
@@ -1562,6 +1604,7 @@ public class HinataAssistActivity extends Activity {
         if (lastAnswer.isEmpty()) return;
         String clean = stripRichMarkup(lastAnswer);
         ttsSpeaking = true;
+        if (ttsSpeakerIcon != null) ttsSpeakerIcon.setActive(true);
         textToSpeech.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "hinata_assist_tts");
     }
 
@@ -1793,11 +1836,18 @@ public class HinataAssistActivity extends Activity {
 
     private void updateLiveMicUi(boolean active) {
         if (liveMicBtn == null) return;
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(active ? 0xFFE11D48 : 0x33006684);
-        liveMicBtn.setBackground(bg);
-        liveMicBtn.setText(active ? "■" : "🎙");
+        if (active) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setColor(0xFFE11D48);
+            bg.setStroke(dp(1), 0xFFFF80B5);
+            liveMicBtn.setBackground(bg);
+        } else {
+            liveMicBtn.setBackground(new NeonCrimsonGlassDrawable(this, 22f, true, false));
+        }
+        if (liveMicIcon != null) {
+            liveMicIcon.setRecording(active);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1934,9 +1984,361 @@ public class HinataAssistActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Exact AiStudyChatView Send Button (fuchsia-500 -> purple-600 -> cyan-500 + Lucide ArrowUp)
+    // Neon Crimson-Magenta Frosted Glass Surface Drawable (Hardware-Accelerated)
+    // -------------------------------------------------------------------------
+    private static final class NeonCrimsonGlassDrawable extends Drawable {
+        private final float density;
+        private final float cornerRadiusDp;
+        private final boolean isCircle;
+        private final boolean richCardGlow;
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint2 = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint outerHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint midGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private int lastW = -1;
+        private int lastH = -1;
+
+        NeonCrimsonGlassDrawable(Context ctx, float cornerRadiusDp, boolean isCircle, boolean richCardGlow) {
+            this.density = ctx.getResources().getDisplayMetrics().density;
+            this.cornerRadiusDp = cornerRadiusDp;
+            this.isCircle = isCircle;
+            this.richCardGlow = richCardGlow;
+
+            outerHaloPaint.setStyle(Paint.Style.STROKE);
+            outerHaloPaint.setStrokeWidth(6.5f * density);
+            outerHaloPaint.setColor(0x28FF1E6E);
+
+            midGlowPaint.setStyle(Paint.Style.STROKE);
+            midGlowPaint.setStrokeWidth(3.2f * density);
+            midGlowPaint.setColor(0x5EFF2E7E);
+
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(1.45f * density);
+        }
+
+        private void rebuildShaders(int w, int h) {
+            lastW = w;
+            lastH = h;
+            if (w <= 0 || h <= 0) return;
+
+            // Rich dark crimson-obsidian glass gradient
+            fillPaint.setShader(new LinearGradient(
+                0f, 0f, w, h,
+                isCircle
+                    ? new int[] { 0xE63D0920, 0xEC1B0612, 0xE633081C }
+                    : (richCardGlow
+                        ? new int[] { 0xEC2B0617, 0xF00D040A, 0xEC19050F, 0xEC2F071A }
+                        : new int[] { 0xF032081A, 0xF212050D, 0xF02B0718 }),
+                isCircle
+                    ? new float[] { 0f, 0.55f, 1f }
+                    : (richCardGlow
+                        ? new float[] { 0f, 0.36f, 0.72f, 1f }
+                        : new float[] { 0f, 0.5f, 1f }),
+                Shader.TileMode.CLAMP
+            ));
+
+            // Soft luminous ruby-magenta border gradient
+            borderPaint.setShader(new LinearGradient(
+                0f, 0f, w, h,
+                new int[] { 0xFFFF5C9E, 0xFFE11D62, 0xFFFF2E7E, 0xFFFF5C9E },
+                new float[] { 0f, 0.35f, 0.70f, 1f },
+                Shader.TileMode.CLAMP
+            ));
+
+            // Soft crimson corner aura glows (matches silky ruby reflections inside mockup card & bar)
+            float rad1 = Math.max(w, h) * (richCardGlow ? 0.65f : 0.55f);
+            sheenPaint.setShader(new RadialGradient(
+                w * 0.10f, h * 0.14f, Math.max(1f, rad1),
+                new int[] { richCardGlow ? 0x45FF1E6E : 0x38FF1E6E, 0x00FF1E6E },
+                new float[] { 0f, 1f },
+                Shader.TileMode.CLAMP
+            ));
+            sheenPaint2.setShader(new RadialGradient(
+                w * 0.90f, h * 0.88f, Math.max(1f, rad1),
+                new int[] { richCardGlow ? 0x48E11D62 : 0x34E11D62, 0x00E11D62 },
+                new float[] { 0f, 1f },
+                Shader.TileMode.CLAMP
+            ));
+        }
+
+        @Override
+        public void draw(@NonNull Canvas canvas) {
+            Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            if (w <= 0 || h <= 0) return;
+            if (w != lastW || h != lastH) {
+                rebuildShaders(w, h);
+            }
+            float inset = 3.2f * density;
+            rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset);
+
+            if (isCircle) {
+                float cx = rect.centerX();
+                float cy = rect.centerY();
+                float r = Math.min(rect.width(), rect.height()) / 2f;
+                canvas.drawCircle(cx, cy, r, outerHaloPaint);
+                canvas.drawCircle(cx, cy, r, midGlowPaint);
+                canvas.drawCircle(cx, cy, r, fillPaint);
+                canvas.drawCircle(cx, cy, r, sheenPaint);
+                canvas.drawCircle(cx, cy, r, borderPaint);
+            } else {
+                float r = Math.min(cornerRadiusDp * density, Math.min(rect.width(), rect.height()) / 2f);
+                canvas.drawRoundRect(rect, r, r, outerHaloPaint);
+                canvas.drawRoundRect(rect, r, r, midGlowPaint);
+                canvas.drawRoundRect(rect, r, r, fillPaint);
+                canvas.drawRoundRect(rect, r, r, sheenPaint);
+                canvas.drawRoundRect(rect, r, r, sheenPaint2);
+                canvas.drawRoundRect(rect, r, r, borderPaint);
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            fillPaint.setAlpha(alpha);
+            borderPaint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(@Nullable ColorFilter colorFilter) {
+            fillPaint.setColorFilter(colorFilter);
+            borderPaint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Crisp Custom Vector Icon Views (Scan Frame, 4-Point Sparkle, Speaker, Plus, Mic)
+    // -------------------------------------------------------------------------
+    private static final class ScanCropIconView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        ScanCropIconView(Context ctx) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.9f * d);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float pad = Math.min(w, h) * 0.12f;
+            float l = pad;
+            float t = pad;
+            float r = w - pad;
+            float b = h - pad;
+            float seg = (r - l) * 0.28f;
+
+            path.reset();
+            // Top-left corner
+            path.moveTo(l, t + seg);
+            path.lineTo(l, t);
+            path.lineTo(l + seg, t);
+            // Top-right corner
+            path.moveTo(r - seg, t);
+            path.lineTo(r, t);
+            path.lineTo(r, t + seg);
+            // Bottom-left corner
+            path.moveTo(l, b - seg);
+            path.lineTo(l, b);
+            path.lineTo(l + seg, b);
+            // Bottom-right corner
+            path.moveTo(r - seg, b);
+            path.lineTo(r, b);
+            path.lineTo(r, b - seg);
+            canvas.drawPath(path, paint);
+
+            // Inner crop square
+            float inPad = (r - l) * 0.30f;
+            canvas.drawRect(l + inPad, t + inPad, r - inPad, b - inPad, paint);
+        }
+    }
+
+    private static final class SparkleIconView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        SparkleIconView(Context ctx, int color) {
+            super(ctx);
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float r = Math.min(cx, cy) * 0.90f;
+            float inner = r * 0.26f;
+
+            path.reset();
+            path.moveTo(cx, cy - r);
+            path.quadTo(cx, cy, cx + r, cy);
+            path.quadTo(cx, cy, cx, cy + r);
+            path.quadTo(cx, cy, cx - r, cy);
+            path.quadTo(cx, cy, cx, cy - r);
+            path.close();
+            // Keep subtle crisp 4-point star waist
+            if (inner > 0) {
+                canvas.drawPath(path, paint);
+            }
+        }
+    }
+
+    private static final class PlusIconView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        PlusIconView(Context ctx) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2.4f * d);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float arm = Math.min(cx, cy) * 0.68f;
+            canvas.drawLine(cx - arm, cy, cx + arm, cy, paint);
+            canvas.drawLine(cx, cy - arm, cx, cy + arm, paint);
+        }
+    }
+
+    private static final class SpeakerIconView extends View {
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path conePath = new Path();
+        private final RectF arcRect1 = new RectF();
+        private final RectF arcRect2 = new RectF();
+        private boolean active = false;
+
+        SpeakerIconView(Context ctx) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            strokePaint.setColor(Color.WHITE);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(1.9f * d);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setActive(boolean speaking) {
+            this.active = speaking;
+            strokePaint.setColor(speaking ? 0xFFFF85B3 : Color.WHITE);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float cy = h / 2f;
+
+            // Speaker body + cone
+            conePath.reset();
+            conePath.moveTo(w * 0.14f, cy - h * 0.15f);
+            conePath.lineTo(w * 0.30f, cy - h * 0.15f);
+            conePath.lineTo(w * 0.50f, cy - h * 0.34f);
+            conePath.lineTo(w * 0.50f, cy + h * 0.34f);
+            conePath.lineTo(w * 0.30f, cy + h * 0.15f);
+            conePath.lineTo(w * 0.14f, cy + h * 0.15f);
+            conePath.close();
+            canvas.drawPath(conePath, strokePaint);
+
+            // Inner & outer sound waves
+            float r1 = w * 0.16f;
+            arcRect1.set(w * 0.50f - r1 * 0.35f, cy - r1, w * 0.50f + r1 * 1.45f, cy + r1);
+            canvas.drawArc(arcRect1, -46f, 92f, false, strokePaint);
+
+            float r2 = w * 0.28f;
+            arcRect2.set(w * 0.50f - r2 * 0.15f, cy - r2, w * 0.50f + r2 * 1.50f, cy + r2);
+            canvas.drawArc(arcRect2, -48f, 96f, false, strokePaint);
+        }
+    }
+
+    private static final class MicIconView extends View {
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF capsuleRect = new RectF();
+        private final RectF cradleRect = new RectF();
+        private boolean recording = false;
+
+        MicIconView(Context ctx) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            strokePaint.setColor(Color.WHITE);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(1.9f * d);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+            fillPaint.setColor(Color.WHITE);
+            fillPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setRecording(boolean isRec) {
+            this.recording = isRec;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float cx = w / 2f;
+
+            if (recording) {
+                float sq = Math.min(w, h) * 0.24f;
+                float cy = h / 2f;
+                capsuleRect.set(cx - sq, cy - sq, cx + sq, cy + sq);
+                canvas.drawRoundRect(capsuleRect, sq * 0.35f, sq * 0.35f, fillPaint);
+                return;
+            }
+
+            // Mic capsule
+            float capW = w * 0.30f;
+            float capTop = h * 0.10f;
+            float capBot = h * 0.58f;
+            capsuleRect.set(cx - capW / 2f, capTop, cx + capW / 2f, capBot);
+            canvas.drawRoundRect(capsuleRect, capW / 2f, capW / 2f, strokePaint);
+
+            // U-cradle arc around bottom of capsule
+            float crW = w * 0.56f;
+            cradleRect.set(cx - crW / 2f, h * 0.26f, cx + crW / 2f, h * 0.72f);
+            canvas.drawArc(cradleRect, 0f, 180f, false, strokePaint);
+
+            // Stem & base line
+            canvas.drawLine(cx, h * 0.72f, cx, h * 0.88f, strokePaint);
+            canvas.drawLine(cx - w * 0.18f, h * 0.88f, cx + w * 0.18f, h * 0.88f, strokePaint);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Neon Coral-Pink -> Magenta -> Violet Gradient Send Button + White ArrowUp
     // -------------------------------------------------------------------------
     private static final class StylishSendButtonView extends View {
+        private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path arrowPath = new Path();
@@ -1947,8 +2349,12 @@ public class HinataAssistActivity extends Activity {
             setClickable(true);
             float d = context.getResources().getDisplayMetrics().density;
 
+            haloPaint.setStyle(Paint.Style.STROKE);
+            haloPaint.setStrokeWidth(3.5f * d);
+            haloPaint.setColor(0x55FF2E7E);
+
             arrowPaint.setStyle(Paint.Style.STROKE);
-            arrowPaint.setStrokeWidth(2.35f * d);
+            arrowPaint.setStrokeWidth(2.45f * d);
             arrowPaint.setStrokeCap(Paint.Cap.ROUND);
             arrowPaint.setStrokeJoin(Paint.Join.ROUND);
             arrowPaint.setColor(Color.WHITE);
@@ -1957,11 +2363,11 @@ public class HinataAssistActivity extends Activity {
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            // Exact match to AiStudyChatView: bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500
+            // Exact match to neon mockup: luminous coral-pink -> hot magenta -> violet gradient
             fillPaint.setShader(new LinearGradient(
                 0f, 0f, w, h,
-                new int[] { 0xFFD946EF, 0xFF9333EA, 0xFF06B6D4 },
-                new float[] { 0f, 0.50f, 1f },
+                new int[] { 0xFFFB7185, 0xFFEC4899, 0xFFA855F7 },
+                new float[] { 0f, 0.52f, 1f },
                 Shader.TileMode.CLAMP
             ));
         }
@@ -1991,19 +2397,20 @@ public class HinataAssistActivity extends Activity {
             float h = getHeight();
             float cx = w / 2f;
             float cy = h / 2f;
-            float r = Math.min(w, h) / 2f - 1f;
+            float r = Math.min(w, h) / 2f - 2.5f;
 
+            canvas.drawCircle(cx, cy, r, haloPaint);
             fillPaint.setAlpha(isPressedVisual ? 225 : 255);
             canvas.drawCircle(cx, cy, r, fillPaint);
 
-            // Exact Lucide ArrowUp (vertical shaft + symmetrical 45-degree top chevron)
+            // Crisp white Lucide ArrowUp (vertical shaft + symmetrical top chevron)
             float half = r * 0.44f;
             arrowPath.reset();
             arrowPath.moveTo(cx, cy + half);
             arrowPath.lineTo(cx, cy - half);
-            arrowPath.moveTo(cx - half * 0.78f, cy - half * 0.18f);
+            arrowPath.moveTo(cx - half * 0.78f, cy - half * 0.16f);
             arrowPath.lineTo(cx, cy - half);
-            arrowPath.lineTo(cx + half * 0.78f, cy - half * 0.18f);
+            arrowPath.lineTo(cx + half * 0.78f, cy - half * 0.16f);
             canvas.drawPath(arrowPath, arrowPaint);
         }
     }
@@ -2047,11 +2454,11 @@ public class HinataAssistActivity extends Activity {
             this.listener = listener;
             float d = context.getResources().getDisplayMetrics().density;
 
-            scrimPaint.setColor(0x88060B14);
+            scrimPaint.setColor(0x8A0D040B);
 
             glowPaint.setStyle(Paint.Style.STROKE);
             glowPaint.setStrokeWidth(11f * d);
-            glowPaint.setColor(0x5538BDF8);
+            glowPaint.setColor(0x66FF2E7E);
 
             bracketPaint.setStyle(Paint.Style.STROKE);
             bracketPaint.setStrokeWidth(4.5f * d);
@@ -2064,12 +2471,12 @@ public class HinataAssistActivity extends Activity {
 
             handleRingPaint.setStyle(Paint.Style.STROKE);
             handleRingPaint.setStrokeWidth(2.5f * d);
-            handleRingPaint.setColor(0xFF38BDF8);
+            handleRingPaint.setColor(0xFFFF2E7E);
 
             tracePaint.setStyle(Paint.Style.STROKE);
             tracePaint.setStrokeWidth(3.5f * d);
             tracePaint.setStrokeCap(Paint.Cap.ROUND);
-            tracePaint.setColor(0xBB7DD3FC);
+            tracePaint.setColor(0xCCFF66A3);
         }
 
         void resetSelection() {

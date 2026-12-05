@@ -161,11 +161,11 @@ public class HinataAssistantService extends Service {
         }
 
         if (ACTION_START_SELECT_FROM_ASSIST.equals(action)) {
-            Bitmap assistBmp = HinataAssistantPlugin.getFreshAssistBitmapCopy();
+            Bitmap assistBmp = HinataAssistantPlugin.consumeFreshAssistBitmapCopy();
             if (assistBmp != null) {
                 showSelectionOverlay(assistBmp);
             } else if (mediaProjection != null) {
-                showSelectionOverlay(null);
+                captureFreshLiveFrameAndShowSelector(220L);
             } else {
                 HinataAssistantPlugin.emitOpenSheet(this, "select_no_screenshot");
             }
@@ -174,7 +174,7 @@ public class HinataAssistantService extends Service {
 
         if (ACTION_START_SELECT_LIVE.equals(action)) {
             if (mediaProjection != null) {
-                mainHandler.postDelayed(() -> showSelectionOverlay(null), 220L);
+                captureFreshLiveFrameAndShowSelector(260L);
             } else {
                 HinataAssistantPlugin.emitOpenSheet(this, "needs_projection");
             }
@@ -190,7 +190,7 @@ public class HinataAssistantService extends Service {
             startMediaProjectionForeground();
             boolean ok = initMediaProjection(resultCode, resultData);
             if (ok) {
-                mainHandler.postDelayed(() -> showSelectionOverlay(null), 320L);
+                captureFreshLiveFrameAndShowSelector(340L);
             } else {
                 HinataAssistantPlugin.emitOpenSheet(this, "projection_failed");
             }
@@ -356,19 +356,19 @@ public class HinataAssistantService extends Service {
         container.setClipChildren(false);
         container.setClipToPadding(false);
 
-        // Compact "Response is ready" pill directly above the sticker (hidden until reply arrives)
+        // Compact "Response is ready" neon crimson-magenta pill directly above the sticker
         TextView badge = new TextView(this);
-        badge.setText("Response is ready");
-        badge.setTextColor(0xFF67E8F9);
+        badge.setText("✦ Response is ready");
+        badge.setTextColor(0xFFFF85B3);
         badge.setTextSize(10.5f);
         badge.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         badge.setSingleLine(true);
         badge.setGravity(Gravity.CENTER);
-        badge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
         GradientDrawable badgeBg = new GradientDrawable();
-        badgeBg.setColor(0xF00B1324);
-        badgeBg.setCornerRadius(dp(12));
-        badgeBg.setStroke(dp(1), 0xB338BDF8);
+        badgeBg.setColor(0xF21E0714);
+        badgeBg.setCornerRadius(dp(14));
+        badgeBg.setStroke(dp(1), 0xEEFF2E7E);
         badge.setBackground(badgeBg);
         badge.setVisibility(sResponseReadyPending ? View.VISIBLE : View.GONE);
         LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
@@ -535,7 +535,8 @@ public class HinataAssistantService extends Service {
         FrameLayout zone = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0xE8006684); // Teal-blue matching Gemini dismiss circle
+        bg.setColor(0xE8B91C5A);
+        bg.setStroke(dp(1), 0xCCFF4D94);
         zone.setBackground(bg);
 
         TextView xText = new TextView(this);
@@ -617,9 +618,9 @@ public class HinataAssistantService extends Service {
         hint.setTextSize(13f);
         hint.setPadding(dp(16), dp(9), dp(16), dp(9));
         GradientDrawable hintBg = new GradientDrawable();
-        hintBg.setColor(0xE011161F);
+        hintBg.setColor(0xEE1F0714);
         hintBg.setCornerRadius(dp(22));
-        hintBg.setStroke(dp(1), 0x6638BDF8);
+        hintBg.setStroke(dp(1), 0xDDFF2E7E);
         hint.setBackground(hintBg);
         FrameLayout.LayoutParams hintLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -640,9 +641,9 @@ public class HinataAssistantService extends Service {
         cancelBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         cancelBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
         GradientDrawable cancelBg = new GradientDrawable();
-        cancelBg.setColor(0xE81F2937);
+        cancelBg.setColor(0xEB220816);
         cancelBg.setCornerRadius(dp(22));
-        cancelBg.setStroke(dp(1), 0x44FFFFFF);
+        cancelBg.setStroke(dp(1), 0x99FF2E7E);
         cancelBtn.setBackground(cancelBg);
         cancelBtn.setOnClickListener(v -> {
             removeSelectionOverlay();
@@ -663,7 +664,7 @@ public class HinataAssistantService extends Service {
         confirmBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
         GradientDrawable confirmBg = new GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            new int[] { 0xFF06B6D4, 0xFF6366F1, 0xFFA855F7 }
+            new int[] { 0xFFFB7185, 0xFFEC4899, 0xFFA855F7 }
         );
         confirmBg.setCornerRadius(dp(22));
         confirmBtn.setBackground(confirmBg);
@@ -730,10 +731,103 @@ public class HinataAssistantService extends Service {
         }, 130L);
     }
 
+    /**
+     * Captures a guaranteed-fresh live frame of the CURRENT screen via MediaProjection AFTER
+     * hiding any overlay UI and draining stale buffered frames from ImageReader, then opens
+     * the interactive selector frozen cleanly on that exact live screen.
+     */
+    private void captureFreshLiveFrameAndShowSelector(long initialDelayMs) {
+        removeSelectionOverlay();
+        if (stickerContainer != null) {
+            stickerContainer.setVisibility(View.GONE);
+        }
+        ensureProjectionMatchesDisplaySize();
+        drainStaleProjectionImages();
+        mainHandler.postDelayed(() -> pollAndShowLiveSelection(0), initialDelayMs);
+    }
+
+    private void pollAndShowLiveSelection(int attempt) {
+        if (mediaProjection == null || imageReader == null) {
+            HinataAssistantPlugin.emitOpenSheet(this, "needs_projection");
+            return;
+        }
+        Bitmap fresh = captureSingleProjectionFrame(false);
+        if (fresh != null) {
+            showSelectionOverlay(fresh);
+            return;
+        }
+        if (attempt < 5) {
+            mainHandler.postDelayed(() -> pollAndShowLiveSelection(attempt + 1), 65L);
+        } else {
+            // Static screen didn't emit a new surface buffer yet — open transparent live overlay
+            // and capture immediately on selection confirm
+            showSelectionOverlay(null);
+        }
+    }
+
+    private void ensureProjectionMatchesDisplaySize() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int curW = Math.max(360, dm.widthPixels);
+        int curH = Math.max(640, dm.heightPixels);
+        int curD = Math.max(160, dm.densityDpi);
+        if (mediaProjection == null) return;
+        if (curW == screenWidth && curH == screenHeight && imageReader != null && virtualDisplay != null) {
+            return;
+        }
+        screenWidth = curW;
+        screenHeight = curH;
+        screenDensity = curD;
+        try {
+            if (virtualDisplay != null) {
+                virtualDisplay.release();
+                virtualDisplay = null;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (imageReader != null) {
+                imageReader.close();
+                imageReader = null;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2);
+            virtualDisplay = mediaProjection.createVirtualDisplay(
+                "HinataLiveCapture",
+                screenWidth,
+                screenHeight,
+                screenDensity,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader.getSurface(),
+                null,
+                mainHandler
+            );
+        } catch (Throwable ignored) {}
+    }
+
+    private void drainStaleProjectionImages() {
+        if (imageReader == null) return;
+        for (int i = 0; i < 4; i++) {
+            Image stale = null;
+            try {
+                stale = imageReader.acquireNextImage();
+                if (stale == null) break;
+            } catch (Throwable ignored) {
+                break;
+            } finally {
+                if (stale != null) {
+                    try {
+                        stale.close();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
     private void deliverCroppedResult(@Nullable Bitmap cropped, String source) {
         String base64 = null;
         if (cropped != null && !cropped.isRecycled()) {
-            base64 = HinataAssistantPlugin.encodeBitmapJpeg(cropped, 1400, 86);
+            // Compact high-clarity JPEG (1080px, q=78) makes AI vision upload & response noticeably faster!
+            base64 = HinataAssistantPlugin.encodeBitmapJpeg(cropped, 1080, 78);
             cropped.recycle();
         }
         if (base64 != null && !base64.isEmpty()) {
@@ -745,11 +839,16 @@ public class HinataAssistantService extends Service {
 
     @Nullable
     private Bitmap captureSingleProjectionFrame() {
+        return captureSingleProjectionFrame(true);
+    }
+
+    @Nullable
+    private Bitmap captureSingleProjectionFrame(boolean retryOnce) {
         if (imageReader == null) return null;
         Image img = null;
         try {
             img = imageReader.acquireLatestImage();
-            if (img == null) {
+            if (img == null && retryOnce) {
                 try {
                     Thread.sleep(70);
                 } catch (InterruptedException ignored) {}
@@ -881,11 +980,11 @@ public class HinataAssistantService extends Service {
             this.listener = listener;
             float d = context.getResources().getDisplayMetrics().density;
 
-            scrimPaint.setColor(0x88080D18);
+            scrimPaint.setColor(0x8A0D040B);
 
             glowPaint.setStyle(Paint.Style.STROKE);
             glowPaint.setStrokeWidth(10f * d);
-            glowPaint.setColor(0x5538BDF8);
+            glowPaint.setColor(0x66FF2E7E);
 
             bracketPaint.setStyle(Paint.Style.STROKE);
             bracketPaint.setStrokeWidth(4.5f * d);
@@ -898,12 +997,12 @@ public class HinataAssistantService extends Service {
 
             handleRingPaint.setStyle(Paint.Style.STROKE);
             handleRingPaint.setStrokeWidth(2.5f * d);
-            handleRingPaint.setColor(0xFF38BDF8);
+            handleRingPaint.setColor(0xFFFF2E7E);
 
             tracePaint.setStyle(Paint.Style.STROKE);
             tracePaint.setStrokeWidth(3.5f * d);
             tracePaint.setStrokeCap(Paint.Cap.ROUND);
-            tracePaint.setColor(0xBB7DD3FC);
+            tracePaint.setColor(0xCCFF66A3);
         }
 
         void setOnSelectionChangedListener(@Nullable OnSelectionDoneListener l) {

@@ -279,24 +279,38 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
 
 const MODEL_COOLDOWN_MS = 60_000;
 const MODEL_404_COOLDOWN_MS = 30 * 60_000;
-const CHAT_TIMEOUT_MS = 22_000;
+const CHAT_TIMEOUT_MS = 13_000;
+const CHAT_HEDGE_DELAY_MS = 2_200;
 const GENERATE_TIMEOUT_MS = 35_000;
 const BATCH_GENERATE_TIMEOUT_MS = 55_000;
 const LIVE_SESSION_TIMEOUT_MS = 15_000;
 const MAX_QUIZ_QUESTIONS_PER_REQUEST = 200;
 const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 
-// Fast, rock-solid GA Gemini Flash models prioritized first for snappy AI Chat replies
-const CHAT_PREFERRED_MODEL_IDS = [
-  'gemini-2.5-flash',
+// Fast sub-2s multi-model order for quick questions, definitions & everyday chat
+const CHAT_FAST_MODEL_IDS = [
   'gemini-2.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
   'gemini-3-flash-preview',
   'gemini-3.1-flash-lite-preview',
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
+];
+
+// High-accuracy multi-model order for screen images, diagrams, math/science & board exam MCQs
+const CHAT_PREFERRED_MODEL_IDS = [
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash-lite',
 ];
 
 interface CooldownRecord {
@@ -543,6 +557,128 @@ async function runAcrossPools<T>(
           lastMsg ? `Last response: ${lastMsg.slice(0, 160)}` : 'Please retry in a few seconds.'
         }`
   );
+}
+
+/**
+ * Staggered Multi-Model Hedged Race:
+ * Starts the top model immediately; if it finishes fast (<2.2s), zero extra calls are made.
+ * If it is slow or congested, automatically launches backup models in parallel every 2.2s
+ * (up to 3 concurrent racers) and returns the FIRST valid high-quality answer immediately.
+ * If a model errors quickly (404/429/503), the next model in the multi-model queue starts instantly.
+ */
+async function runHedgedAcrossPools<T>(
+  steps: Array<{
+    pool: ModelPoolId;
+    filter?: (spec: RegisteredModelSpec) => boolean;
+    priorityIds?: string[];
+    execute: (spec: RegisteredModelSpec) => Promise<T>;
+  }>,
+  hedgeDelayMs = CHAT_HEDGE_DELAY_MS,
+  maxConcurrent = 3
+): Promise<RoutedExecutionResult<T>> {
+  const queue: Array<{
+    pool: ModelPoolId;
+    spec: RegisteredModelSpec;
+    execute: (spec: RegisteredModelSpec) => Promise<T>;
+  }> = [];
+
+  for (const step of steps) {
+    const candidates = orderEligibleModels(step.pool, step.filter, step.priorityIds);
+    for (const spec of candidates) {
+      queue.push({ pool: step.pool, spec, execute: step.execute });
+    }
+  }
+
+  if (queue.length === 0) {
+    throw new Error(
+      'No AI models are enabled in the active router pools. Enable at least one model in Settings -> AI Model Configuration.'
+    );
+  }
+
+  return new Promise<RoutedExecutionResult<T>>((resolve, reject) => {
+    const attemptedModels: string[] = [];
+    let nextIndex = 0;
+    let inFlight = 0;
+    let settled = false;
+    let lastError: unknown = null;
+    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearHedgeTimer = () => {
+      if (hedgeTimer !== null) {
+        clearTimeout(hedgeTimer);
+        hedgeTimer = null;
+      }
+    };
+
+    const scheduleNextHedge = () => {
+      clearHedgeTimer();
+      if (settled || nextIndex >= queue.length || inFlight >= maxConcurrent) return;
+      hedgeTimer = setTimeout(() => {
+        hedgeTimer = null;
+        if (!settled && inFlight < maxConcurrent && nextIndex < queue.length) {
+          launchNext();
+        }
+      }, hedgeDelayMs);
+    };
+
+    const launchNext = () => {
+      if (settled || nextIndex >= queue.length) return;
+      const item = queue[nextIndex++];
+      inFlight += 1;
+      attemptedModels.push(item.spec.id);
+      scheduleNextHedge();
+
+      item
+        .execute(item.spec)
+        .then((result) => {
+          inFlight -= 1;
+          modelCooldowns.delete(item.spec.id);
+          if (settled) return;
+          settled = true;
+          clearHedgeTimer();
+          resolve({
+            result,
+            modelUsed: item.spec.id,
+            modelLabel: item.spec.label,
+            poolUsed: item.pool,
+            attemptedModels: [...attemptedModels],
+          });
+        })
+        .catch((err) => {
+          inFlight -= 1;
+          lastError = err;
+          if (settled) return;
+
+          if (isFatalAuthError(err)) {
+            settled = true;
+            clearHedgeTimer();
+            reject(err);
+            return;
+          }
+
+          const reason = err instanceof Error ? err.message : String(err);
+          markModelCooldown(item.spec.id, reason);
+
+          if (nextIndex < queue.length && inFlight < maxConcurrent) {
+            // Immediate failover to the next model without waiting for the hedge timer
+            launchNext();
+          } else if (inFlight === 0 && nextIndex >= queue.length) {
+            settled = true;
+            clearHedgeTimer();
+            const lastMsg = lastError instanceof Error ? lastError.message : String(lastError ?? '');
+            reject(
+              new Error(
+                `All available free-tier AI models (${attemptedModels.length} tried) are temporarily busy or unavailable. ${
+                  lastMsg ? `Last response: ${lastMsg.slice(0, 160)}` : 'Please retry in a few seconds.'
+                }`
+              )
+            );
+          }
+        });
+    };
+
+    launchNext();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,6 +2167,7 @@ export interface StudyAiChatInput {
   questionCount?: number;
   userName?: string | null;
   studentClass?: string | null;
+  fastAssistantMode?: boolean;
 }
 
 export interface StudyAiChatResult {
@@ -2248,53 +2385,107 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     };
   }
 
-  // Path 2: Normal full-featured AI Chatbot (Strongest Gemini Flash models first + true multi-turn history!)
+  // Path 2: Fast Multi-Model Hedged AI Chat (Complexity-Aware Routing + Staggered Parallel Racing!)
   const studentLabel = input.userName?.trim() || 'Student';
-  const systemInstruction = [
-    `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
-    buildStudentAcademicContext(input.studentClass),
-    RICH_FORMATTING_DIRECTIVE,
-    'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, solve MCQs accurately with exact textbook/chapter/author citations when applicable, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
-    'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You CAN create quizzes of ANY size up to 200 questions (e.g., 5, 10, 25, 50, or 100 questions) in a single saved CBT quiz using automatic multi-batch generation, and save them directly to My Quizzes and Others\' Quizzes. Never claim you are limited to only 5 questions.',
-    'CONVERSATION RULE (CRITICAL): Always directly answer the user\'s LATEST question naturally in the SAME language/style they used (English, Hindi Devanagari, or Hinglish). NEVER simply repeat or translate your previous assistant message.',
-    'If the student uploads a photo of a textbook page, diagram, or handwritten question, read it carefully and answer directly.',
-    'CRITICAL ACCURACY CHECK: When given an MCQ or a poetic/literary line (like Hindi or English textbook poems/chapters), carefully check whether it comes from an NCERT or State Board textbook chapter (e.g. Bihar Board Godhuli, CBSE Kshitij/Kritika/Sparsh, UP Board, etc.) BEFORE answering. Never misclassify a textbook poem line as a generic proverb/idiom and never guess a wrong option with false confidence.',
-    'CHAT TITLE REQUIREMENT (MANDATORY): On the VERY FIRST LINE of your response, output a smart, specific 2-5 word topic title for this entire conversation wrapped strictly as [[CHAT_TITLE: Your Specific Topic Title]] (same language/script as the chat, e.g. [[CHAT_TITLE: Newton\'s Laws of Motion]] or [[CHAT_TITLE: प्रकाश संश्लेषण की प्रक्रिया]]). Do NOT simply copy the user\'s raw prompt words — summarize the actual topic concisely. Then put a blank line and write your normal helpful answer.',
-  ].join('\n');
+  const fastAssistantMode = Boolean(input.fastAssistantMode);
+
+  // Classify query complexity so simple prompts answer in ~1-2s while vision/STEM/exam doubts use strongest models
+  const isComplexQuery =
+    hasImages ||
+    latestText.length > 130 ||
+    /\b(solve|prove|derive|calculate|equation|numerical|integral|differentiate|reaction|mechanism|mcq|option|explain in detail|step by step|diagram|physics|chemistry|biology|maths?|board|ncert|jee|neet|theorem|poem|chapter|author|summarize|summarise)\b|[=+\-*/^√∫∑πθ]|[\u0900-\u097F]{28,}/i.test(
+      latestText
+    );
+
+  const systemInstruction = fastAssistantMode
+    ? [
+        `You are Hinata AI inside StudyQuiz AI, a fast, ultra-accurate, friendly study assistant helping ${studentLabel}.`,
+        buildStudentAcademicContext(input.studentClass),
+        RICH_FORMATTING_DIRECTIVE,
+        'ANSWER STYLE: Reply directly in the exact same language/style as the student (English, Hindi Devanagari, or Hinglish). Keep answers clear, accurate, and well-structured without filler.',
+        'If a screen capture or photo is attached, read all visible text/formulas/diagrams carefully and give the exact verified answer with crisp key steps.',
+      ].join('\n')
+    : [
+        `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
+        buildStudentAcademicContext(input.studentClass),
+        RICH_FORMATTING_DIRECTIVE,
+        'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, solve MCQs accurately with exact textbook/chapter/author citations when applicable, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
+        'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You CAN create quizzes of ANY size up to 200 questions (e.g., 5, 10, 25, 50, or 100 questions) in a single saved CBT quiz using automatic multi-batch generation, and save them directly to My Quizzes and Others\' Quizzes. Never claim you are limited to only 5 questions.',
+        'CONVERSATION RULE (CRITICAL): Always directly answer the user\'s LATEST question naturally in the SAME language/style they used (English, Hindi Devanagari, or Hinglish). NEVER simply repeat or translate your previous assistant message.',
+        'If the student uploads a photo of a textbook page, diagram, or handwritten question, read it carefully and answer directly.',
+        'CRITICAL ACCURACY CHECK: When given an MCQ or a poetic/literary line (like Hindi or English textbook poems/chapters), carefully check whether it comes from an NCERT or State Board textbook chapter (e.g. Bihar Board Godhuli, CBSE Kshitij/Kritika/Sparsh, UP Board, etc.) BEFORE answering. Never misclassify a textbook poem line as a generic proverb/idiom and never guess a wrong option with false confidence.',
+        'CHAT TITLE REQUIREMENT (MANDATORY): On the VERY FIRST LINE of your response, output a smart, specific 2-5 word topic title for this entire conversation wrapped strictly as [[CHAT_TITLE: Your Specific Topic Title]] (same language/script as the chat, e.g. [[CHAT_TITLE: Newton\'s Laws of Motion]] or [[CHAT_TITLE: प्रकाश संश्लेषण की प्रक्रिया]]). Do NOT simply copy the user\'s raw prompt words — summarize the actual topic concisely. Then put a blank line and write your normal helpful answer.',
+      ].join('\n');
 
   const multiTurnContents = buildStructuredMultiTurnContents(cleanMessages, input.images);
+  const preferredOrder = isComplexQuery ? CHAT_PREFERRED_MODEL_IDS : CHAT_FAST_MODEL_IDS;
+
+  const buildChatModelConfig = (spec: RegisteredModelSpec): Record<string, unknown> => {
+    const config: Record<string, unknown> = { systemInstruction };
+    if (/^gemini-4-/i.test(spec.id)) {
+      // Gemini 4 models strictly require thinkingLevel (LOW/MEDIUM/HIGH/XHIGH), never MINIMAL or thinkingBudget
+      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    } else if (/^gemini-3\.1-flash-lite/i.test(spec.id)) {
+      config.thinkingConfig = {
+        thinkingLevel: isComplexQuery ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+      };
+    } else if (/^gemini-3/i.test(spec.id)) {
+      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    } else if (/^gemini-2\.5-flash/i.test(spec.id)) {
+      // Cap/disable hidden thinking tokens on 2.5 Flash so replies return in ~1-2.5s instead of 8-12s
+      config.thinkingConfig = { thinkingBudget: isComplexQuery ? 384 : 0 };
+    } else if (spec.thinkingLevel) {
+      config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
+    }
+    return config;
+  };
 
   const routingSteps: Array<{
     pool: ModelPoolId;
     priorityIds?: string[];
     execute: (spec: RegisteredModelSpec) => Promise<string>;
   }> = [
-    // Priority 1: Smartest flagship free-tier Gemini Flash models first (Gemini 3.8 Flash -> 3.6 -> 3 -> 2.5 -> 4 Hydrogen -> Flash Lite)
     {
       pool: 'vision_quiz',
-      priorityIds: CHAT_PREFERRED_MODEL_IDS,
+      priorityIds: preferredOrder,
       execute: async (spec) => {
-        const config: Record<string, unknown> = { systemInstruction };
-        if (spec.thinkingLevel) {
-          config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
+        const config = buildChatModelConfig(spec);
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: spec.id,
+              contents: multiTurnContents,
+              config,
+            }),
+            CHAT_TIMEOUT_MS,
+            spec.id
+          );
+          const text = (response.text ?? '').trim();
+          if (!text) throw new Error(`${spec.id} returned an empty chat reply.`);
+          return text;
+        } catch (primaryErr) {
+          const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          if (config.thinkingConfig && /thinking|invalid_argument|400/i.test(msg)) {
+            const fallbackResp = await withTimeout(
+              ai.models.generateContent({
+                model: spec.id,
+                contents: multiTurnContents,
+                config: { systemInstruction },
+              }),
+              CHAT_TIMEOUT_MS,
+              spec.id
+            );
+            const fallbackText = (fallbackResp.text ?? '').trim();
+            if (!fallbackText) throw primaryErr;
+            return fallbackText;
+          }
+          throw primaryErr;
         }
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: spec.id,
-            contents: multiTurnContents,
-            config,
-          }),
-          CHAT_TIMEOUT_MS,
-          spec.id
-        );
-        const text = (response.text ?? '').trim();
-        if (!text) throw new Error(`${spec.id} returned an empty chat reply.`);
-        return text;
       },
     },
   ];
 
-  // Priority 2 (Last-Resort Fallback ONLY when all Gemini Flash models are cooling down & request is compact text-only)
+  // Pool B (Gemma 4 31B & 26B — 30 RPM, 14.4K RPD) joins the multi-model race for compact text queries!
   const approxTextLength = cleanMessages.reduce((acc, m) => acc + m.text.length, 0);
   if (!hasImages && approxTextLength < 20000) {
     routingSteps.push({
@@ -2323,10 +2514,14 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     });
   }
 
-  const routed = await runAcrossPools<string>(routingSteps);
+  const routed = await runHedgedAcrossPools<string>(
+    routingSteps,
+    fastAssistantMode ? 1_900 : CHAT_HEDGE_DELAY_MS,
+    3
+  );
   const { chatTitle: taggedTitle, cleanReply } = extractAiChatTitleTag(routed.result);
   let resolvedTitle = taggedTitle;
-  if (!resolvedTitle && cleanMessages.length <= 4) {
+  if (!fastAssistantMode && !resolvedTitle && cleanMessages.length <= 4) {
     resolvedTitle = await generateFallbackChatTitle(ai, latestText, cleanReply);
   }
 
