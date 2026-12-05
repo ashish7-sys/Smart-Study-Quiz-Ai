@@ -260,7 +260,7 @@ const hinataAssistActivityDeclaration = `        <activity
             android:launchMode="singleTask"
             android:taskAffinity="com.studyquiz.ai.assist"
             android:excludeFromRecents="true"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />

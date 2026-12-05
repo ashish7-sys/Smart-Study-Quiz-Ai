@@ -47,6 +47,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -57,8 +58,12 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -107,9 +112,21 @@ public class HinataAssistActivity extends Activity {
     private static final int REQ_PICK_GALLERY_IMAGE = 49025;
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
 
-    // In-RAM session history preserved while minimized to the Chubby Hinata sticker; wiped on close!
+    // In-RAM session history & background request state preserved while minimized to Chubby Hinata sticker!
     private static final List<SessionTurn> sSessionTurns = new ArrayList<>();
     private static String sStagedCropBase64 = null;
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+    private static final OkHttpClient sHttpClient = new OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build();
+    private static volatile boolean sRequestInFlight = false;
+    private static volatile boolean sRequestCancelled = false;
+    private static volatile boolean sResponseReadyUnread = false;
+    private static volatile String sThinkingStatusText = "Just a sec...";
+    private static volatile Call sActiveHttpCall = null;
+    private static volatile WeakReference<HinataAssistActivity> sActiveActivityRef = new WeakReference<>(null);
 
     private static final class SessionTurn {
         final String role; // "user" | "assistant"
@@ -130,23 +147,36 @@ public class HinataAssistActivity extends Activity {
             sSessionTurns.clear();
             sStagedCropBase64 = null;
         }
+        sResponseReadyUnread = false;
     }
 
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final OkHttpClient httpClient = new OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build();
+    public static void clearResponseReadyFlag() {
+        sResponseReadyUnread = false;
+    }
+
+    public static void cancelInFlightRequestFromOutside() {
+        sRequestCancelled = true;
+        Call call = sActiveHttpCall;
+        sActiveHttpCall = null;
+        if (call != null) {
+            try {
+                call.cancel();
+            } catch (Throwable ignored) {}
+        }
+        sRequestInFlight = false;
+        sResponseReadyUnread = false;
+    }
+
+    private final Handler mainHandler = sMainHandler;
+    private final OkHttpClient httpClient = sHttpClient;
 
     private Bitmap localAssistBitmap;
     private boolean isSelectingOnScreen = false;
     private boolean isMinimizing = false;
     private boolean isPickingGalleryImage = false;
-    private volatile boolean isRequestInFlight = false;
-    private volatile boolean requestCancelled = false;
-    private Call activeHttpCall;
     private boolean wasAnswerCardVisible = false;
+    private int currentImeBottomInset = 0;
+    private int currentSystemBottomInset = 0;
 
     // UI views
     private FrameLayout rootLayout;
@@ -192,13 +222,19 @@ public class HinataAssistActivity extends Activity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        getWindow().setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        );
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             getWindow().setStatusBarColor(Color.TRANSPARENT);
             getWindow().setNavigationBarColor(Color.TRANSPARENT);
         }
 
-        // Hide any floating Hinata sticker while the overlay sheet is open
+        sActiveActivityRef = new WeakReference<>(this);
+        sResponseReadyUnread = false;
+
+        // Hide any floating Hinata sticker & clear badge while the overlay sheet is open
         if (HinataAssistantService.isStickerVisible()) {
             try {
                 Intent hideIntent = new Intent(this, HinataAssistantService.class);
@@ -216,13 +252,21 @@ public class HinataAssistActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        sActiveActivityRef = new WeakReference<>(this);
+        sResponseReadyUnread = false;
         handleLaunchIntent(intent);
     }
 
     @Override
     protected void onDestroy() {
+        if (sActiveActivityRef.get() == this) {
+            sActiveActivityRef = new WeakReference<>(null);
+        }
         stopLiveVoice();
-        cancelActiveRequest();
+        // CRITICAL: Only cancel an in-flight AI request on FULL CLOSE — NEVER when minimizing to sticker!
+        if (!isMinimizing && !isPickingGalleryImage) {
+            cancelActiveRequest();
+        }
         if (textToSpeech != null) {
             try {
                 textToSpeech.stop();
@@ -246,12 +290,50 @@ public class HinataAssistActivity extends Activity {
             return;
         }
         synchronized (sSessionTurns) {
-            if (!sSessionTurns.isEmpty() || isRequestInFlight || liveActive) {
+            if (!sSessionTurns.isEmpty() || sRequestInFlight || liveActive) {
                 minimiseToHinataSticker();
                 return;
             }
         }
         closeCompletely();
+    }
+
+    private void hideSoftKeyboard() {
+        try {
+            if (promptInput != null) {
+                promptInput.clearFocus();
+            }
+            if (rootLayout != null) {
+                rootLayout.requestFocus();
+            }
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            View tokenView = getCurrentFocus();
+            if (tokenView == null) {
+                tokenView = promptInput != null ? promptInput : rootLayout;
+            }
+            if (imm != null && tokenView != null) {
+                imm.hideSoftInputFromWindow(tokenView.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void updateSheetHeightForCurrentViewport() {
+        if (answerCardContainer == null || rootLayout == null) return;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int ideal75H = Math.max(dp(320), Math.round(screenH * 0.75f) - dp(156));
+        int rootH = rootLayout.getHeight();
+        int effectiveBottomInset = Math.max(currentImeBottomInset, currentSystemBottomInset);
+        int availableAboveKeyboard = rootH > 0
+            ? Math.max(dp(120), rootH - effectiveBottomInset - dp(168))
+            : ideal75H;
+        int targetH = currentImeBottomInset > dp(80)
+            ? Math.min(ideal75H, availableAboveKeyboard)
+            : ideal75H;
+        ViewGroup.LayoutParams lp = answerCardContainer.getLayoutParams();
+        if (lp != null && lp.height != targetH) {
+            lp.height = targetH;
+            answerCardContainer.setLayoutParams(lp);
+        }
     }
 
     private void recycleLocalBitmap() {
@@ -299,12 +381,17 @@ public class HinataAssistActivity extends Activity {
 
         if (MODE_RESUME_FROM_STICKER.equals(mode)) {
             exitScreenSelectionMode();
+            if (thinkLabelView != null) {
+                thinkLabelView.setText(sThinkingStatusText);
+            }
             renderSessionTurns();
             refreshCroppedChipFromState();
+            hideSoftKeyboard();
             return;
         }
 
         // Fresh Home-button Assist launch: grab RAM screenshot and allow immediate circle/drag selection!
+        cancelActiveRequest();
         recycleLocalBitmap();
         localAssistBitmap = HinataAssistantPlugin.getFreshAssistBitmapCopy();
         synchronized (sSessionTurns) {
@@ -313,6 +400,7 @@ public class HinataAssistActivity extends Activity {
         }
         refreshCroppedChipFromState();
         renderSessionTurns();
+        hideSoftKeyboard();
 
         if (localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
             // Show subtle transparent interactive crop layer immediately so user can circle/drag right away,
@@ -326,6 +414,10 @@ public class HinataAssistActivity extends Activity {
     private void buildOverlayUi() {
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(0x55060B14);
+        // Prevent EditText from automatically grabbing focus and popping the keyboard on launch/reply
+        rootLayout.setFocusable(true);
+        rootLayout.setFocusableInTouchMode(true);
+        rootLayout.requestFocus();
 
         // 1. Frozen RAM screenshot backdrop (only visible during screen selection)
         frozenBgImageView = new ImageView(this);
@@ -341,8 +433,9 @@ public class HinataAssistActivity extends Activity {
         outsideScrim.setBackgroundColor(Color.TRANSPARENT);
         outsideScrim.setOnClickListener(v -> {
             if (isSelectingOnScreen) return;
+            hideSoftKeyboard();
             synchronized (sSessionTurns) {
-                if (!sSessionTurns.isEmpty() || isRequestInFlight || liveActive) {
+                if (!sSessionTurns.isEmpty() || sRequestInFlight || liveActive) {
                     minimiseToHinataSticker();
                 } else {
                     closeCompletely();
@@ -665,7 +758,25 @@ public class HinataAssistActivity extends Activity {
         promptCard.addView(inputRow);
         bottomColumn.addView(promptCard);
 
+        // Smooth edge-to-edge IME & system-bar inset handling (Android 13/14/15/16 Samsung One UI safe!)
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (view, windowInsets) -> {
+            Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+            Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+            currentSystemBottomInset = sysBars.bottom;
+            currentImeBottomInset = ime.bottom;
+            int bottomPad = Math.max(sysBars.bottom, ime.bottom) + dp(12);
+            bottomColumn.setPadding(dp(12), dp(8), dp(12), bottomPad);
+            updateSheetHeightForCurrentViewport();
+            return windowInsets;
+        });
+        rootLayout.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if ((b - t) != (ob - ot)) {
+                updateSheetHeightForCurrentViewport();
+            }
+        });
+
         setContentView(rootLayout);
+        ViewCompat.requestApplyInsets(rootLayout);
     }
 
     private TextView buildDarkPillButton(String label, int bgColor, int textColor) {
@@ -704,6 +815,7 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void enterScreenSelectionMode(boolean initialAssist) {
+        hideSoftKeyboard();
         if (localAssistBitmap == null || localAssistBitmap.isRecycled()) {
             triggerLiveProjectionSelection();
             return;
@@ -962,6 +1074,7 @@ public class HinataAssistActivity extends Activity {
             : prompt;
 
         promptInput.setText("");
+        hideSoftKeyboard();
         sStagedCropBase64 = null;
         refreshCroppedChipFromState();
         exitScreenSelectionMode();
@@ -978,31 +1091,50 @@ public class HinataAssistActivity extends Activity {
         List<SessionTurn> priorTurns
     ) {
         cancelActiveRequest();
-        requestCancelled = false;
-        isRequestInFlight = true;
+        sRequestCancelled = false;
+        sRequestInFlight = true;
+        sResponseReadyUnread = false;
+        sThinkingStatusText = "Just a sec...";
         if (thinkLabelView != null) {
-            thinkLabelView.setText("Wait a sec...");
+            thinkLabelView.setText(sThinkingStatusText);
         }
+        hideSoftKeyboard();
         updateChromeVisibility();
 
-        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(this);
+        final Context appCtx = getApplicationContext();
+        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
         new Thread(() -> {
-            String finalReply = executeAskWithFallback(apiBase, prompt, imageBase64, priorTurns);
-            if (requestCancelled) return;
-            mainHandler.post(() -> {
-                if (requestCancelled) return;
-                isRequestInFlight = false;
-                activeHttpCall = null;
-                synchronized (sSessionTurns) {
-                    sSessionTurns.add(new SessionTurn("assistant", finalReply));
+            String finalReply = executeAskWithFallbackStatic(apiBase, prompt, imageBase64, priorTurns);
+            if (sRequestCancelled) return;
+
+            sRequestInFlight = false;
+            sActiveHttpCall = null;
+            synchronized (sSessionTurns) {
+                sSessionTurns.add(new SessionTurn("assistant", finalReply));
+            }
+
+            sMainHandler.post(() -> {
+                if (sRequestCancelled) return;
+                HinataAssistActivity active = sActiveActivityRef.get();
+                if (active != null && !active.isFinishing() && !active.isDestroyed()) {
+                    sResponseReadyUnread = false;
+                    active.hideSoftKeyboard();
+                    active.renderSessionTurns();
+                } else {
+                    // User minimized while AI was thinking — keep response saved & show "Response is ready" above sticker!
+                    sResponseReadyUnread = true;
+                    try {
+                        Intent readyIntent = new Intent(appCtx, HinataAssistantService.class);
+                        readyIntent.setAction(HinataAssistantService.ACTION_SHOW_RESPONSE_READY);
+                        appCtx.startService(readyIntent);
+                    } catch (Throwable ignored) {}
                 }
-                renderSessionTurns();
             });
         }, "HinataScreenAsk").start();
     }
 
     @NonNull
-    private String executeAskWithFallback(
+    private static String executeAskWithFallbackStatic(
         String apiBase,
         String prompt,
         @Nullable String imageBase64,
@@ -1083,13 +1215,13 @@ public class HinataAssistActivity extends Activity {
         @Nullable String errorMessage = null;
     }
 
-    private HttpAttempt executePostWithWarmupRetry(String apiBase, String endpointPath, JSONObject bodyJson) {
+    private static HttpAttempt executePostWithWarmupRetry(String apiBase, String endpointPath, JSONObject bodyJson) {
         HttpAttempt last = new HttpAttempt();
         String url = apiBase + endpointPath;
         String payloadStr = bodyJson.toString();
 
         for (int attempt = 0; attempt < 2; attempt++) {
-            if (requestCancelled) return last;
+            if (sRequestCancelled) return last;
             HttpAttempt current = new HttpAttempt();
             try {
                 Request req = new Request.Builder()
@@ -1097,8 +1229,8 @@ public class HinataAssistActivity extends Activity {
                     .header("Accept", "application/json")
                     .post(RequestBody.create(payloadStr, JSON_MEDIA))
                     .build();
-                Call call = httpClient.newCall(req);
-                activeHttpCall = call;
+                Call call = sHttpClient.newCall(req);
+                sActiveHttpCall = call;
 
                 try (Response response = call.execute()) {
                     current.statusCode = response.code();
@@ -1128,7 +1260,7 @@ public class HinataAssistActivity extends Activity {
                     }
                 }
             } catch (IOException ioEx) {
-                if (requestCancelled) return current;
+                if (sRequestCancelled) return current;
                 current.errorMessage = "Network error while contacting StudyQuiz AI server. Please check your connection and try again.";
             }
 
@@ -1138,10 +1270,12 @@ public class HinataAssistActivity extends Activity {
                 return current;
             }
             // Retry once after waking up sleeping cloud server (502/503/504/HTML cold start)
-            if (attempt == 0 && !requestCancelled) {
-                mainHandler.post(() -> {
-                    if (thinkLabelView != null && isRequestInFlight) {
-                        thinkLabelView.setText("Waking AI server... wait a sec...");
+            if (attempt == 0 && !sRequestCancelled) {
+                sThinkingStatusText = "Waking AI server... just a sec...";
+                sMainHandler.post(() -> {
+                    HinataAssistActivity active = sActiveActivityRef.get();
+                    if (active != null && active.thinkLabelView != null && sRequestInFlight) {
+                        active.thinkLabelView.setText(sThinkingStatusText);
                     }
                 });
                 wakeUpServerHealth(apiBase);
@@ -1161,13 +1295,13 @@ public class HinataAssistActivity extends Activity {
         return null;
     }
 
-    private void wakeUpServerHealth(String apiBase) {
+    private static void wakeUpServerHealth(String apiBase) {
         try {
             Request healthReq = new Request.Builder()
                 .url(apiBase + "/api/health")
                 .get()
                 .build();
-            try (Response ignored = httpClient.newCall(healthReq).execute()) {
+            try (Response ignored = sHttpClient.newCall(healthReq).execute()) {
                 // Warmed up
             }
         } catch (Throwable ignored) {}
@@ -1177,14 +1311,7 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void cancelActiveRequest() {
-        requestCancelled = true;
-        if (activeHttpCall != null) {
-            try {
-                activeHttpCall.cancel();
-            } catch (Throwable ignored) {}
-            activeHttpCall = null;
-        }
-        isRequestInFlight = false;
+        cancelInFlightRequestFromOutside();
         updateChromeVisibility();
     }
 
@@ -1197,12 +1324,11 @@ public class HinataAssistActivity extends Activity {
 
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int userMaxW = Math.round(screenW * 0.74f);
-        int aiMaxW = Math.round(screenW * 0.88f);
 
         for (SessionTurn turn : copy) {
             boolean isUser = "user".equals(turn.role);
 
-            // Outer row controls standard chat alignment: User RIGHT, AI LEFT
+            // Outer row controls standard AI chat alignment: User RIGHT, AI LEFT full-width
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(isUser ? Gravity.END : Gravity.START);
@@ -1254,9 +1380,17 @@ public class HinataAssistActivity extends Activity {
                 tv.setTextSize(14.5f);
                 tv.setLineSpacing(dp(2), 1.05f);
                 tv.setMaxWidth(userMaxW);
-                bubble.addView(tv);
+                bubble.addView(tv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
+
+                row.addView(bubble, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
             } else {
-                // Left-aligned AI response card (standard AI chat look!)
+                // Left-aligned full-width AI response card (exact normal ChatGPT/Gemini/StudyQuiz AI chat width!)
                 GradientDrawable aBg = new GradientDrawable();
                 aBg.setColor(0x1CFFFFFF);
                 aBg.setStroke(dp(1), 0x2B38BDF8);
@@ -1267,18 +1401,18 @@ public class HinataAssistActivity extends Activity {
                     dp(5), dp(5)
                 });
                 bubble.setBackground(aBg);
-                bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+                bubble.setPadding(dp(14), dp(11), dp(14), dp(11));
 
                 TextView senderTag = new TextView(this);
                 senderTag.setText("✦ Hinata AI");
                 senderTag.setTextColor(0xFF67E8F9);
-                senderTag.setTextSize(11f);
+                senderTag.setTextSize(11.5f);
                 senderTag.setTypeface(Typeface.DEFAULT_BOLD);
                 LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-                tagLp.bottomMargin = dp(4);
+                tagLp.bottomMargin = dp(5);
                 senderTag.setLayoutParams(tagLp);
                 bubble.addView(senderTag);
 
@@ -1287,15 +1421,20 @@ public class HinataAssistActivity extends Activity {
                 tv.setText(formatRichAiSpannable(turn.text));
                 tv.setTextColor(0xFFF1F5F9);
                 tv.setTextSize(15f);
-                tv.setLineSpacing(dp(3), 1.06f);
-                tv.setMaxWidth(aiMaxW);
-                bubble.addView(tv);
+                tv.setLineSpacing(dp(3), 1.08f);
+                bubble.addView(tv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
+
+                LinearLayout.LayoutParams aiBubbleLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                aiBubbleLp.rightMargin = dp(10);
+                row.addView(bubble, aiBubbleLp);
             }
 
-            row.addView(bubble, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ));
             answerMessagesList.addView(row);
         }
 
@@ -1310,15 +1449,21 @@ public class HinataAssistActivity extends Activity {
         }
 
         // CRITICAL UX RULE:
-        // During AI processing (isRequestInFlight == true), NEVER cover the full screen!
-        // Show ONLY the compact "Wait a sec..." bar at the very bottom over a transparent backdrop.
-        if (isRequestInFlight) {
+        // During AI processing (sRequestInFlight == true), NEVER cover the full screen and NEVER keep keyboard open!
+        // Show ONLY the compact "Just a sec..." bar at the bottom + right-aligned "Minimise" pill so user can minimize anytime!
+        if (sRequestInFlight) {
+            hideSoftKeyboard();
             rootLayout.setBackgroundColor(Color.TRANSPARENT);
             answerCardContainer.setVisibility(View.GONE);
-            topBarRow.setVisibility(View.GONE);
             floatingPillsRow.setVisibility(View.GONE);
             promptCard.setVisibility(View.GONE);
+            topBarRow.setVisibility(View.VISIBLE);
+            selectAgainPillBtn.setVisibility(View.GONE);
+            minimisePillBtn.setVisibility(View.VISIBLE);
             thinkingBar.setVisibility(View.VISIBLE);
+            if (thinkLabelView != null) {
+                thinkLabelView.setText(sThinkingStatusText);
+            }
             wasAnswerCardVisible = false;
             return;
         }
@@ -1329,16 +1474,11 @@ public class HinataAssistActivity extends Activity {
         rootLayout.setBackgroundColor(isSelectingOnScreen ? Color.TRANSPARENT : 0x44060B14);
 
         if (showAnswerCard) {
-            // Ensure answer sheet rises cleanly to ~75% of screen height from bottom
-            int screenH = getResources().getDisplayMetrics().heightPixels;
-            int targetSheetCardH = Math.max(dp(340), Math.round(screenH * 0.75f) - dp(164));
-            ViewGroup.LayoutParams lp = answerCardContainer.getLayoutParams();
-            if (lp != null && lp.height != targetSheetCardH) {
-                lp.height = targetSheetCardH;
-                answerCardContainer.setLayoutParams(lp);
-            }
+            // Ensure answer sheet rises cleanly to ~75% of screen height from bottom (keyboard stays hidden!)
+            updateSheetHeightForCurrentViewport();
             answerCardContainer.setVisibility(View.VISIBLE);
             if (!wasAnswerCardVisible) {
+                hideSoftKeyboard();
                 answerCardContainer.setTranslationY(dp(110));
                 answerCardContainer.setAlpha(0f);
                 answerCardContainer.animate()
@@ -1358,10 +1498,12 @@ public class HinataAssistActivity extends Activity {
         promptCard.setVisibility(View.VISIBLE);
         topBarRow.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         selectAgainPillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
+        minimisePillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         floatingPillsRow.setVisibility(!showAnswerCard ? View.VISIBLE : View.GONE);
     }
 
     private void minimiseToHinataSticker() {
+        hideSoftKeyboard();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             Toast.makeText(
                 this,
@@ -1382,6 +1524,7 @@ public class HinataAssistActivity extends Activity {
 
     private void launchMinimizedStickerAndFinish() {
         isMinimizing = true;
+        hideSoftKeyboard();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
             try {
                 Intent svc = new Intent(this, HinataAssistantService.class);
@@ -1791,11 +1934,10 @@ public class HinataAssistActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Stylish Vector Gradient Send Button (Cyan -> Indigo -> Purple + sleek arrow)
+    // Exact AiStudyChatView Send Button (fuchsia-500 -> purple-600 -> cyan-500 + Lucide ArrowUp)
     // -------------------------------------------------------------------------
     private static final class StylishSendButtonView extends View {
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path arrowPath = new Path();
         private boolean isPressedVisual = false;
@@ -1805,12 +1947,8 @@ public class HinataAssistActivity extends Activity {
             setClickable(true);
             float d = context.getResources().getDisplayMetrics().density;
 
-            ringPaint.setStyle(Paint.Style.STROKE);
-            ringPaint.setStrokeWidth(1.6f * d);
-            ringPaint.setColor(0x66A5F3FC);
-
             arrowPaint.setStyle(Paint.Style.STROKE);
-            arrowPaint.setStrokeWidth(2.6f * d);
+            arrowPaint.setStrokeWidth(2.35f * d);
             arrowPaint.setStrokeCap(Paint.Cap.ROUND);
             arrowPaint.setStrokeJoin(Paint.Join.ROUND);
             arrowPaint.setColor(Color.WHITE);
@@ -1819,10 +1957,11 @@ public class HinataAssistActivity extends Activity {
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
+            // Exact match to AiStudyChatView: bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500
             fillPaint.setShader(new LinearGradient(
                 0f, 0f, w, h,
-                new int[] { 0xFF06B6D4, 0xFF6366F1, 0xFFA855F7 },
-                new float[] { 0f, 0.55f, 1f },
+                new int[] { 0xFFD946EF, 0xFF9333EA, 0xFF06B6D4 },
+                new float[] { 0f, 0.50f, 1f },
                 Shader.TileMode.CLAMP
             ));
         }
@@ -1832,7 +1971,7 @@ public class HinataAssistActivity extends Activity {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     isPressedVisual = true;
-                    animate().scaleX(0.90f).scaleY(0.90f).setDuration(90L).start();
+                    animate().scaleX(0.92f).scaleY(0.92f).setDuration(90L).start();
                     invalidate();
                     break;
                 case MotionEvent.ACTION_UP:
@@ -1852,22 +1991,19 @@ public class HinataAssistActivity extends Activity {
             float h = getHeight();
             float cx = w / 2f;
             float cy = h / 2f;
-            float r = Math.min(w, h) / 2f - 1.5f;
+            float r = Math.min(w, h) / 2f - 1f;
 
             fillPaint.setAlpha(isPressedVisual ? 225 : 255);
             canvas.drawCircle(cx, cy, r, fillPaint);
-            canvas.drawCircle(cx, cy, r - 1f, ringPaint);
 
-            // Sleek modern angled launch arrow (paper-plane chevron + dynamic tail)
-            float s = r * 0.44f;
+            // Exact Lucide ArrowUp (vertical shaft + symmetrical 45-degree top chevron)
+            float half = r * 0.44f;
             arrowPath.reset();
-            // Diagonal upward-right sleek arrow stem
-            arrowPath.moveTo(cx - s * 0.72f, cy + s * 0.72f);
-            arrowPath.lineTo(cx + s * 0.72f, cy - s * 0.72f);
-            // Sharp stylish arrowhead wings
-            arrowPath.moveTo(cx - s * 0.08f, cy - s * 0.78f);
-            arrowPath.lineTo(cx + s * 0.76f, cy - s * 0.76f);
-            arrowPath.lineTo(cx + s * 0.76f, cy + s * 0.08f);
+            arrowPath.moveTo(cx, cy + half);
+            arrowPath.lineTo(cx, cy - half);
+            arrowPath.moveTo(cx - half * 0.78f, cy - half * 0.18f);
+            arrowPath.lineTo(cx, cy - half);
+            arrowPath.lineTo(cx + half * 0.78f, cy - half * 0.18f);
             canvas.drawPath(arrowPath, arrowPaint);
         }
     }

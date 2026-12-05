@@ -55,6 +55,8 @@ import java.nio.ByteBuffer;
 public class HinataAssistantService extends Service {
     public static final String ACTION_SHOW_STICKER = "com.studyquiz.ai.hinata.SHOW_STICKER";
     public static final String ACTION_HIDE_STICKER = "com.studyquiz.ai.hinata.HIDE_STICKER";
+    public static final String ACTION_SHOW_RESPONSE_READY = "com.studyquiz.ai.hinata.RESPONSE_READY";
+    public static final String ACTION_CLEAR_RESPONSE_READY = "com.studyquiz.ai.hinata.CLEAR_RESPONSE_READY";
     public static final String ACTION_START_SELECT_FROM_ASSIST = "com.studyquiz.ai.hinata.SELECT_ASSIST";
     public static final String ACTION_START_SELECT_LIVE = "com.studyquiz.ai.hinata.SELECT_LIVE";
     public static final String ACTION_START_PROJECTION_AND_SELECT = "com.studyquiz.ai.hinata.PROJECTION_SELECT";
@@ -68,11 +70,13 @@ public class HinataAssistantService extends Service {
 
     private static volatile boolean sStickerVisible = false;
     private static volatile boolean sHasProjection = false;
+    private static volatile boolean sResponseReadyPending = false;
 
     private WindowManager windowManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private FrameLayout stickerContainer;
+    private LinearLayout stickerContainer;
+    private TextView responseReadyBadgeView;
     private WindowManager.LayoutParams stickerParams;
     private FrameLayout dismissZoneView;
 
@@ -138,7 +142,22 @@ public class HinataAssistantService extends Service {
         if (ACTION_SHOW_STICKER.equals(action)) {
             removeSelectionOverlay();
             showMinimizedSticker();
+            updateResponseReadyBadgeUi(sResponseReadyPending);
             return START_STICKY;
+        }
+
+        if (ACTION_SHOW_RESPONSE_READY.equals(action)) {
+            sResponseReadyPending = true;
+            if (stickerContainer != null && sStickerVisible) {
+                updateResponseReadyBadgeUi(true);
+            }
+            return START_STICKY;
+        }
+
+        if (ACTION_CLEAR_RESPONSE_READY.equals(action)) {
+            sResponseReadyPending = false;
+            updateResponseReadyBadgeUi(false);
+            return START_NOT_STICKY;
         }
 
         if (ACTION_START_SELECT_FROM_ASSIST.equals(action)) {
@@ -316,22 +335,49 @@ public class HinataAssistantService extends Service {
 
     /**
      * Unframed transparent Chubby Hinata die-cut sticker (NO circular background or border!)
-     * matching the minimized floating assistant ergonomics from the user's screenshots.
+     * with an optional compact "Response is ready" pill floating right above it when a
+     * background AI reply finishes while minimized.
      */
     private void showMinimizedSticker() {
         if (windowManager == null) return;
         if (stickerContainer != null) {
             stickerContainer.setVisibility(View.VISIBLE);
             sStickerVisible = true;
+            updateResponseReadyBadgeUi(sResponseReadyPending);
             return;
         }
 
         refreshDisplayMetrics();
 
-        FrameLayout container = new FrameLayout(this);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setGravity(Gravity.CENTER_HORIZONTAL);
         container.setBackgroundColor(Color.TRANSPARENT);
         container.setClipChildren(false);
         container.setClipToPadding(false);
+
+        // Compact "Response is ready" pill directly above the sticker (hidden until reply arrives)
+        TextView badge = new TextView(this);
+        badge.setText("Response is ready");
+        badge.setTextColor(0xFF67E8F9);
+        badge.setTextSize(10.5f);
+        badge.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        badge.setSingleLine(true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setColor(0xF00B1324);
+        badgeBg.setCornerRadius(dp(12));
+        badgeBg.setStroke(dp(1), 0xB338BDF8);
+        badge.setBackground(badgeBg);
+        badge.setVisibility(sResponseReadyPending ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        badgeLp.bottomMargin = dp(4);
+        container.addView(badge, badgeLp);
+        responseReadyBadgeView = badge;
 
         ImageView stickerImg = new ImageView(this);
         stickerImg.setBackgroundColor(Color.TRANSPARENT);
@@ -342,19 +388,20 @@ public class HinataAssistantService extends Service {
         } else {
             stickerImg.setImageResource(android.R.drawable.ic_btn_speak_now);
         }
-        container.addView(stickerImg, new FrameLayout.LayoutParams(dp(74), dp(82)));
+        container.addView(stickerImg, new LinearLayout.LayoutParams(dp(74), dp(82)));
 
         stickerParams = new WindowManager.LayoutParams(
-            dp(74),
-            dp(82),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         );
         stickerParams.gravity = Gravity.TOP | Gravity.START;
-        stickerParams.x = Math.max(dp(10), screenWidth - dp(80));
-        stickerParams.y = Math.round(screenHeight * 0.72f);
+        int initialBoxW = sResponseReadyPending ? dp(126) : dp(78);
+        stickerParams.x = Math.max(dp(10), screenWidth - initialBoxW - dp(8));
+        stickerParams.y = Math.round(screenHeight * 0.70f);
 
         container.setOnTouchListener(new View.OnTouchListener() {
             private int initialX;
@@ -383,8 +430,10 @@ public class HinataAssistantService extends Service {
                             showDismissZone(true);
                         }
                         if (dragged) {
-                            stickerParams.x = Math.max(0, Math.min(screenWidth - dp(74), initialX + Math.round(dx)));
-                            stickerParams.y = Math.max(dp(24), Math.min(screenHeight - dp(86), initialY + Math.round(dy)));
+                            int viewW = Math.max(dp(74), container.getWidth());
+                            int viewH = Math.max(dp(82), container.getHeight());
+                            stickerParams.x = Math.max(0, Math.min(screenWidth - viewW, initialX + Math.round(dx)));
+                            stickerParams.y = Math.max(dp(24), Math.min(screenHeight - viewH - dp(8), initialY + Math.round(dy)));
                             try {
                                 windowManager.updateViewLayout(container, stickerParams);
                             } catch (Throwable ignored) {}
@@ -396,11 +445,15 @@ public class HinataAssistantService extends Service {
                         v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
                         showDismissZone(false);
                         if (!dragged) {
-                            // Tap Chubby Hinata sticker -> reopen transparent overlay right over current app
+                            // Tap sticker or "Response is ready" badge -> reopen sheet with ready response!
+                            sResponseReadyPending = false;
+                            HinataAssistActivity.clearResponseReadyFlag();
                             removeSticker();
                             HinataAssistantPlugin.emitOpenSheet(HinataAssistantService.this, "hinata_sticker_tap");
                         } else if (isInsideDismissZone(event.getRawX(), event.getRawY())) {
-                            // Dragged onto round teal X dismiss zone -> close & recycle RAM memory
+                            // Dragged onto round teal X dismiss zone -> cancel any in-flight work & recycle RAM
+                            sResponseReadyPending = false;
+                            HinataAssistActivity.cancelInFlightRequestFromOutside();
                             HinataAssistantPlugin.emitStickerClosed();
                             teardownAll();
                             stopSelf();
@@ -418,6 +471,39 @@ public class HinataAssistantService extends Service {
         } catch (Throwable ignored) {
             sStickerVisible = false;
         }
+    }
+
+    private void updateResponseReadyBadgeUi(boolean show) {
+        if (responseReadyBadgeView == null || stickerContainer == null || stickerParams == null) {
+            return;
+        }
+        mainHandler.post(() -> {
+            if (responseReadyBadgeView == null || stickerContainer == null || stickerParams == null) {
+                return;
+            }
+            if (show) {
+                responseReadyBadgeView.setVisibility(View.VISIBLE);
+                responseReadyBadgeView.setAlpha(0f);
+                responseReadyBadgeView.setScaleX(0.82f);
+                responseReadyBadgeView.setScaleY(0.82f);
+                responseReadyBadgeView.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(220L)
+                    .start();
+                // Keep pill neatly inside right edge of screen once wider label appears
+                int estPillW = dp(128);
+                if (stickerParams.x + estPillW > screenWidth - dp(6)) {
+                    stickerParams.x = Math.max(dp(6), screenWidth - estPillW - dp(6));
+                    try {
+                        windowManager.updateViewLayout(stickerContainer, stickerParams);
+                    } catch (Throwable ignored) {}
+                }
+            } else {
+                responseReadyBadgeView.setVisibility(View.GONE);
+            }
+        });
     }
 
     private boolean isInsideDismissZone(float rawX, float rawY) {
@@ -486,6 +572,7 @@ public class HinataAssistantService extends Service {
             } catch (Throwable ignored) {}
         }
         stickerContainer = null;
+        responseReadyBadgeView = null;
         sStickerVisible = false;
     }
 
