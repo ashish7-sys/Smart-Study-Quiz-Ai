@@ -418,6 +418,146 @@
         "updatedAt"
       ]
     },
+    "SubjectChapterSection": {
+      "title": "SubjectChapterSection",
+      "description": "Shared cloud persistence for AI-generated and independently verified chapter learning sections keyed by deterministic class/board/subject/chapter/section ID (zero PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic section document ID."
+        },
+        "classId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "classLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "boardId": {
+          "type": "string",
+          "enum": ["cbse", "bseb", "icse", "other"]
+        },
+        "subjectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "partId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "chapterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sectionType": {
+          "type": "string",
+          "enum": [
+            "full_explanation",
+            "key_points",
+            "main_topic",
+            "important_questions",
+            "predicted_questions",
+            "less_important_recognisable",
+            "short_notes_quick_revision"
+          ]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180000
+        },
+        "sourceReferences": {
+          "type": "array",
+          "description": "Up to 10 verified syllabus/textbook source references."
+        },
+        "sourceLimitationNote": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "modelUsed": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "modelLabel": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "modelTaskRole": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "status": {
+          "type": "string",
+          "enum": ["SAVED", "VERIFIED", "NEEDS_REVIEW"]
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["pending", "verified", "needs_review", "failed"]
+        },
+        "verificationSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "verificationScore": {
+          "type": "number"
+        },
+        "verifierModelLabel": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "version": {
+          "type": "number"
+        },
+        "contributorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "classId",
+        "classLabel",
+        "boardId",
+        "subjectId",
+        "partId",
+        "chapterId",
+        "sectionType",
+        "content",
+        "sourceReferences",
+        "sourceLimitationNote",
+        "modelUsed",
+        "modelLabel",
+        "modelTaskRole",
+        "status",
+        "verificationStatus",
+        "verificationSummary",
+        "verificationScore",
+        "verifierModelLabel",
+        "version",
+        "contributorId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AdminRecord": {
       "title": "AdminRecord",
       "description": "Server-managed admin registry document (read-only to owner/admin, never client-writable).",
@@ -449,6 +589,10 @@
     "/videoStudyCache/{videoKey}": {
       "schema": { "$ref": "#/entities/VideoStudyCache" },
       "description": "Shared cloud cache mapping video link keys to extracted study material for instant multi-user recall."
+    },
+    "/subjectChapterSections/{sectionId}": {
+      "schema": { "$ref": "#/entities/SubjectChapterSection" },
+      "description": "Shared cloud storage for verified chapter learning sections across all 7 study sections."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },

@@ -770,3 +770,57 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* ============================================================================
+   SUBJECTS & AI LEARNING SYSTEM — NEON PURPLE / RED-MAGENTA THEME ACCENTS
+   ============================================================================ */
+
+.subjects-header-btn {
+  background: linear-gradient(110deg, #2b0f4e 0%, #58154e 58%, #9d174d 100%);
+  border: 1px solid rgba(244, 114, 182, 0.58);
+  box-shadow:
+    0 0 18px -2px rgba(236, 72, 153, 0.55),
+    0 0 8px -2px rgba(168, 85, 247, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.subjects-header-btn:hover {
+  background: linear-gradient(110deg, #3b1469 0%, #701a62 58%, #be185d 100%);
+  border-color: rgba(251, 182, 206, 0.85);
+  box-shadow:
+    0 0 24px -1px rgba(236, 72, 153, 0.75),
+    0 0 12px -1px rgba(192, 132, 252, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+.subjects-header-btn-active {
+  background: linear-gradient(110deg, #6b21a8 0%, #be185d 55%, #e11d48 100%);
+  border: 1px solid rgba(253, 164, 175, 0.9);
+  box-shadow:
+    0 0 26px 0 rgba(236, 72, 153, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}
+
+.subjects-hero-card {
+  background: linear-gradient(125deg, rgba(48, 16, 86, 0.92) 0%, rgba(92, 16, 66, 0.88) 60%, rgba(36, 17, 74, 0.94) 100%);
+  border: 1px solid rgba(232, 121, 249, 0.34);
+  box-shadow:
+    0 12px 34px -12px rgba(192, 38, 211, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.subjects-nav-card {
+  background: linear-gradient(115deg, rgba(31, 16, 64, 0.94) 0%, rgba(56, 14, 54, 0.86) 65%, rgba(88, 17, 56, 0.82) 100%);
+  border: 1px solid rgba(217, 70, 239, 0.3);
+  box-shadow:
+    0 8px 24px -10px rgba(168, 85, 247, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.subjects-nav-card:hover {
+  border-color: rgba(244, 114, 182, 0.62);
+  box-shadow:
+    0 10px 28px -8px rgba(236, 72, 153, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+

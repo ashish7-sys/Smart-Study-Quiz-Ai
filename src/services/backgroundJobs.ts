@@ -216,7 +216,7 @@ async function fetchJobEndpoint<T>(
   pathUrl: string,
   init: RequestInit = {},
   timeoutMs = 20_000
-): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+): Promise<{ ok: boolean; status: number; nonJson: boolean; data: T | null; error?: string }> {
   const base = getActiveApiBaseUrl();
   const resolved =
     pathUrl.startsWith('http://') || pathUrl.startsWith('https://')
@@ -237,10 +237,22 @@ async function fetchJobEndpoint<T>(
         },
       });
       const ct = res.headers.get('content-type') || '';
-      const json = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      const isJson = ct.includes('application/json');
+      let json: unknown = null;
+      if (isJson) {
+        const text = await res.text().catch(() => '');
+        if (text.trim()) {
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = null;
+          }
+        }
+      }
       return {
-        ok: res.ok,
+        ok: res.ok && isJson && json !== null,
         status: res.status,
+        nonJson: !isJson || json === null,
         data: json as T | null,
         error:
           json && typeof (json as { error?: unknown }).error === 'string'
@@ -254,7 +266,7 @@ async function fetchJobEndpoint<T>(
 
   try {
     const res = await runFetch(resolved);
-    if (!isNativeCapacitorApp() && base && (res.status === 404 || res.status >= 500)) {
+    if (!isNativeCapacitorApp() && base && (res.status === 404 || res.status >= 500 || res.nonJson)) {
       return await runFetch(pathUrl);
     }
     return res;
@@ -264,6 +276,31 @@ async function fetchJobEndpoint<T>(
     }
     throw new Error('Network unavailable');
   }
+}
+
+async function wakeCloudServerBrief(maxWaitMs = 28_000): Promise<boolean> {
+  const base = getActiveApiBaseUrl();
+  const healthUrl = base ? `${base}/api/health` : '/api/health';
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 10_000);
+      try {
+        const res = await fetch(healthUrl, { method: 'GET', cache: 'no-store', signal: controller.signal });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          return true;
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    } catch {
+      // Keep polling while waking
+    }
+    await new Promise((r) => window.setTimeout(r, 2200));
+  }
+  return false;
 }
 
 function waitForOnlineOrDelay(ms: number): Promise<void> {
@@ -294,7 +331,8 @@ function waitForOnlineOrDelay(ms: number): Promise<void> {
  * - Even if the user closes the app OR turns off the internet 100ms after submit succeeds,
  *   the server finishes the AI job and stores the result for up to 24h!
  * - If the user stays in the app, polling automatically pauses when offline and resumes when online.
- * - If an older Render server returns 404 for /api/jobs/submit, transparently falls back to fallbackDirect().
+ * - If an older Render server returns 404 or non-JSON cold-start HTML for /api/jobs/submit,
+ *   automatically wakes up the server, retries, or transparently falls back to fallbackDirect().
  */
 export async function submitAndAwaitBackgroundJob<T>(options: {
   kind: ClientBgJobKind;
@@ -316,21 +354,39 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
 
   let submittedJob: TrackedBackgroundJob | null = null;
   try {
-    const submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
+    const submitInit: RequestInit = {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: options.kind,
+        label: options.label,
+        payload: options.payload,
+        meta: options.meta,
+      }),
+    };
+    let submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
       '/api/jobs/submit',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          kind: options.kind,
-          label: options.label,
-          payload: options.payload,
-          meta: options.meta,
-        }),
-      },
+      submitInit,
       30_000
     );
 
-    if (submitRes.status === 404) {
+    // If Render cloud server is waking up (502/503/504/HTML non-JSON), wait for /api/health and retry once
+    if (
+      !submitRes.ok &&
+      (submitRes.status === 502 ||
+        submitRes.status === 503 ||
+        submitRes.status === 504 ||
+        (submitRes.nonJson && submitRes.status !== 404))
+    ) {
+      options.onProgress?.('Waking up StudyQuiz AI cloud server...');
+      await wakeCloudServerBrief(28_000);
+      submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
+        '/api/jobs/submit',
+        submitInit,
+        35_000
+      );
+    }
+
+    if (submitRes.status === 404 || (submitRes.nonJson && submitRes.status >= 500)) {
       // Backward compatibility if pointing to an older Render server without /api/jobs/submit
       const directData = await options.fallbackDirect();
       return { data: directData, jobId: null };

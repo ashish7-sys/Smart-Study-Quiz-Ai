@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Award,
   BookOpen,
   Camera,
   Check,
@@ -12,6 +13,7 @@ import {
   Edit3,
   FileText,
   FolderOpen,
+  Globe,
   GraduationCap,
   HelpCircle,
   Image as ImageIcon,
@@ -23,11 +25,18 @@ import {
   Save,
   Settings,
   Sparkles,
+  Target,
   Trash2,
   Wand2,
   X,
 } from 'lucide-react';
-import type { QuizFile, QuizQuestion, SourceType, StudyProfileStats } from '../types';
+import type {
+  QuizExamMode,
+  QuizFile,
+  QuizQuestion,
+  SourceType,
+  StudyProfileStats,
+} from '../types';
 import {
   QUESTION_COUNT_OPTIONS,
   STUDY_CLASSES,
@@ -131,6 +140,9 @@ export function StudyCaptureWorkspace({
   );
 
   // Section B: Create a Quiz State
+  const [examMode, setExamMode] = useState<QuizExamMode>('normal');
+  const [boardName, setBoardName] = useState<string>('Bihar Board (BSEB)');
+  const [customBoardName, setCustomBoardName] = useState<string>('');
   const [subject, setSubject] = useState<string>('Science');
   const [customSubject, setCustomSubject] = useState<string>('');
   const [studentClass, setStudentClass] = useState<string>('Class 10');
@@ -144,6 +156,21 @@ export function StudyCaptureWorkspace({
 
   const [generatingQuiz, setGeneratingQuiz] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
+
+  const BOARD_EXAM_OPTIONS = [
+    'Bihar Board (BSEB)',
+    'CBSE',
+    'UP Board (UPMSP)',
+    'ICSE / ISC',
+    'MP Board (MPBSE)',
+    'Rajasthan Board (RBSE)',
+    'Jharkhand Board (JAC)',
+    'Maharashtra Board',
+    'NEET (NTA)',
+    'JEE (NTA)',
+    'Auto (NCERT)',
+    'Other',
+  ];
 
   const chapterOptions = useMemo(
     () => getChaptersForSubjectAndClass(subject, studentClass),
@@ -567,11 +594,21 @@ export function StudyCaptureWorkspace({
     const effectiveClass = studentClass === 'Other' ? customClass.trim() : studentClass;
     const effectiveChapter = chapter === 'Other' ? customChapter.trim() : chapter;
     const effectiveLanguage = language === 'Other' ? customLanguage.trim() : language;
+    const effectiveBoard =
+      examMode === 'normal'
+        ? undefined
+        : boardName === 'Other'
+          ? customBoardName.trim()
+          : boardName;
     const parsedCount =
       questionCountOption === 'Other'
         ? Number.parseInt(customQuestionCount, 10)
         : Number.parseInt(questionCountOption, 10);
 
+    if (examMode !== 'normal' && !effectiveBoard) {
+      setGenerateError('Please enter your Board or Exam name.');
+      return;
+    }
     if (!effectiveSubject) {
       setGenerateError('Please enter your custom Subject.');
       return;
@@ -602,6 +639,8 @@ export function StudyCaptureWorkspace({
         questionCount: parsedCount,
         language: effectiveLanguage,
         availableChapters: chapterOptions,
+        examMode,
+        boardName: effectiveBoard,
       });
 
       if (!res.questions || res.questions.length === 0) {
@@ -609,11 +648,18 @@ export function StudyCaptureWorkspace({
         return;
       }
 
+      const modeSummaryTag =
+        examMode === 'board_prediction'
+          ? `${effectiveBoard || 'Board'} VVI Predictor`
+          : examMode === 'pyq_official'
+            ? `${effectiveBoard || 'Board'} Official PYQ`
+            : 'AI Quiz';
+
       const { quiz, stats } = api.saveNewQuizWithQuestions({
         title: res.suggestedTitle,
         subject: res.detectedSubject || effectiveSubject,
         language: res.detectedLanguage || effectiveLanguage,
-        sourceSummary: `AI Quiz · ${effectiveClass} · ${effectiveSubject} · ${effectiveChapter} · ${effectiveLanguage}`,
+        sourceSummary: `${modeSummaryTag} · ${effectiveClass} · ${effectiveSubject} · ${effectiveChapter} · ${effectiveLanguage}`,
         questions: res.questions,
       });
 
@@ -1120,6 +1166,109 @@ export function StudyCaptureWorkspace({
           </div>
 
           <div className="space-y-2.5 p-4">
+            {/* 0. QUIZ MODE SELECTOR: Standard | Board Predictor (VVI) | Official PYQ */}
+            <div className="study-crimson-row rounded-2xl p-2.5">
+              <div className="mb-2 flex items-center justify-between gap-2 px-1">
+                <span className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-rose-100 uppercase">
+                  <Target className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                  <span>Quiz Intelligence Mode</span>
+                </span>
+                {examMode !== 'normal' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-semibold text-cyan-200">
+                    <Globe className="h-3 w-3" aria-hidden="true" />
+                    <span>Live Web Trends</span>
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  {
+                    id: 'normal' as QuizExamMode,
+                    label: 'Standard',
+                    sub: 'Full Syllabus',
+                  },
+                  {
+                    id: 'board_prediction' as QuizExamMode,
+                    label: 'VVI Predictor',
+                    sub: 'Board Model',
+                  },
+                  {
+                    id: 'pyq_official' as QuizExamMode,
+                    label: 'Official PYQ',
+                    sub: 'Past Papers',
+                  },
+                ].map((tab) => {
+                  const active = examMode === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setExamMode(tab.id)}
+                      className={`rounded-xl px-2 py-2 text-center transition active:scale-[0.98] ${
+                        active
+                          ? 'border border-purple-400/75 bg-gradient-to-br from-purple-600 via-fuchsia-600 to-rose-600 text-white shadow-[0_0_16px_rgba(168,85,247,0.45)]'
+                          : 'border border-rose-500/20 bg-black/35 text-rose-100/80 hover:border-rose-400/45 hover:text-white'
+                      }`}
+                    >
+                      <p className="text-xs font-bold leading-tight">{tab.label}</p>
+                      <p className="mt-0.5 text-[10px] opacity-80">{tab.sub}</p>
+                    </button>
+                  );
+                })}
+              </div>
+              {examMode !== 'normal' && (
+                <p className="mt-2 px-1 text-[11px] leading-snug text-rose-100/75">
+                  {examMode === 'board_prediction'
+                    ? 'Researches official board blueprints & 5-year PYQ repeat trends to predict fresh VVI questions (never repeats your saved quiz questions).'
+                    : 'Builds authentic exam-level MCQs aligned with official board Previous Year Questions & official sample papers.'}
+                </p>
+              )}
+            </div>
+
+            {/* CONDITIONAL TARGET BOARD / EXAM SELECTOR (Visible for VVI Predictor & Official PYQ) */}
+            {examMode !== 'normal' && (
+              <div className="study-crimson-row rounded-2xl border border-purple-400/35 px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <label
+                    htmlFor="study-board-select"
+                    className="flex shrink-0 items-center gap-2.5 text-xs font-semibold text-white sm:text-sm"
+                  >
+                    <Award className="h-4 w-4 text-amber-300" aria-hidden="true" />
+                    <span>Target Board / Exam</span>
+                  </label>
+
+                  <div className="relative min-w-0 flex-1 max-w-[56%]">
+                    <select
+                      id="study-board-select"
+                      value={boardName}
+                      onChange={(e) => setBoardName(e.target.value)}
+                      className="w-full appearance-none bg-transparent py-1 pr-6 text-right text-xs font-semibold text-amber-200 focus:outline-none sm:text-sm"
+                    >
+                      {BOARD_EXAM_OPTIONS.map((b) => (
+                        <option key={b} value={b} className="bg-[#18040c] text-white">
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-0 h-4 w-4 -translate-y-1/2 text-amber-300"
+                      aria-hidden="true"
+                    />
+                  </div>
+                </div>
+
+                {boardName === 'Other' && (
+                  <input
+                    type="text"
+                    value={customBoardName}
+                    onChange={(e) => setCustomBoardName(e.target.value)}
+                    placeholder="Enter Board / Exam (e.g., West Bengal Board, BPSC, CUET)"
+                    className="mt-2 w-full rounded-xl border border-purple-400/40 bg-black/50 px-3 py-2 text-xs text-white placeholder:text-rose-200/45 focus:border-purple-300 focus:outline-none"
+                  />
+                )}
+              </div>
+            )}
+
             {/* 1. SELECT SUBJECT */}
             <div className="study-crimson-row rounded-2xl px-3.5 py-2.5">
               <div className="flex items-center justify-between gap-3">
@@ -1349,12 +1498,24 @@ export function StudyCaptureWorkspace({
               {generatingQuiz ? (
                 <>
                   <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-                  <span>Generating AI Quiz...</span>
+                  <span>
+                    {examMode === 'board_prediction'
+                      ? 'Researching Board Trends & Predicting VVI...'
+                      : examMode === 'pyq_official'
+                        ? 'Fetching Official PYQ Patterns...'
+                        : 'Generating AI Quiz...'}
+                  </span>
                 </>
               ) : (
                 <>
                   <Rocket className="h-5 w-5" aria-hidden="true" />
-                  <span>Generate Quiz</span>
+                  <span>
+                    {examMode === 'board_prediction'
+                      ? 'Predict & Generate VVI Quiz'
+                      : examMode === 'pyq_official'
+                        ? 'Generate Official PYQ Quiz'
+                        : 'Generate Quiz'}
+                  </span>
                   <ArrowRight className="h-5 w-5" aria-hidden="true" />
                 </>
               )}

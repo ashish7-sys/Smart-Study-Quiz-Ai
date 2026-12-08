@@ -814,12 +814,8 @@ export function appendExtractedQuestions(
   quiz.questions.push(...addedQuestions);
   quiz.captureCount += 1;
   quiz.contentFingerprint = computeQuizContentFingerprint(quiz.questions);
-  if (quiz.isShared) {
-    if (hasExistingSharedDuplicate(db, quiz.id, quiz.contentFingerprint)) {
-      quiz.isShared = false;
-    } else if (!quiz.sharedAt) {
-      quiz.sharedAt = now;
-    }
+  if (quiz.isShared && !quiz.sharedAt && quiz.questions.length >= 50) {
+    quiz.sharedAt = now;
   }
   if (
     suggestedTitle &&
@@ -1102,3 +1098,117 @@ export function restoreFromBackupSnapshot(payload: unknown): {
     settings: db.settings,
   };
 }
+
+// ============================================================================
+// Persistent Global Community Shared Quizzes (50+ Questions · Zero PII)
+// Ensures 50+ Q quizzes appear in Others' Quizzes across ALL devices & guests
+// ============================================================================
+
+const SHARED_COMMUNITY_FILE = path.resolve(
+  process.env.STUDYQUIZ_DATA_DIR?.trim()
+    ? path.resolve(process.env.STUDYQUIZ_DATA_DIR.trim())
+    : path.resolve(process.cwd(), 'data'),
+  'shared-community-quizzes.json'
+);
+
+interface SharedCommunityDb {
+  version: number;
+  updatedAt: string;
+  quizzes: QuizFile[];
+}
+
+function loadSharedCommunityDb(): SharedCommunityDb {
+  try {
+    if (!fs.existsSync(SHARED_COMMUNITY_FILE)) {
+      return { version: 1, updatedAt: new Date().toISOString(), quizzes: [] };
+    }
+    const raw = fs.readFileSync(SHARED_COMMUNITY_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<SharedCommunityDb>;
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      quizzes: Array.isArray(parsed.quizzes) ? parsed.quizzes : [],
+    };
+  } catch {
+    return { version: 1, updatedAt: new Date().toISOString(), quizzes: [] };
+  }
+}
+
+function persistSharedCommunityDb(db: SharedCommunityDb): void {
+  const dir = path.dirname(SHARED_COMMUNITY_FILE);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  db.updatedAt = new Date().toISOString();
+  const tmp = `${SHARED_COMMUNITY_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf-8');
+  fs.renameSync(tmp, SHARED_COMMUNITY_FILE);
+}
+
+export function listPublicSharedQuizzes(): QuizFile[] {
+  const db = loadSharedCommunityDb();
+  return db.quizzes
+    .filter((q) => Array.isArray(q.questions) && q.questions.length >= 50)
+    .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'));
+}
+
+export function publishPublicSharedQuiz(incoming: Partial<QuizFile>): QuizFile | null {
+  if (!incoming || !Array.isArray(incoming.questions) || incoming.questions.length < 50) {
+    return null;
+  }
+  const normalized = normalizeServerQuizFile({
+    ...incoming,
+    isCommunity: true,
+    isShared: true,
+    pinned: false,
+    attemptHistory: [],
+    bestScorePercent: null,
+  });
+  // Strip private per-user attempt stats before sharing publicly
+  normalized.questions = normalized.questions.slice(0, 220).map((q) => ({
+    ...q,
+    bookmarked: false,
+    attempts: 0,
+    wrongCount: 0,
+    skippedCount: 0,
+    lastAnsweredCorrect: null,
+  }));
+  normalized.contentFingerprint =
+    incoming.contentFingerprint?.trim() || computeQuizContentFingerprint(normalized.questions);
+  normalized.sharedAt = normalized.sharedAt || new Date().toISOString();
+  normalized.updatedAt = new Date().toISOString();
+
+  const db = loadSharedCommunityDb();
+  const existingIdx = db.quizzes.findIndex(
+    (q) =>
+      q.id === normalized.id ||
+      (normalized.contentFingerprint && q.contentFingerprint === normalized.contentFingerprint)
+  );
+  if (existingIdx >= 0) {
+    // Keep whichever version has >= questions or newer metadata
+    const prev = db.quizzes[existingIdx];
+    db.quizzes[existingIdx] =
+      normalized.questions.length >= prev.questions.length ? normalized : { ...prev, title: normalized.title, subject: normalized.subject, updatedAt: normalized.updatedAt };
+  } else {
+    db.quizzes.unshift(normalized);
+    if (db.quizzes.length > 200) {
+      db.quizzes = db.quizzes.slice(0, 200);
+    }
+  }
+  persistSharedCommunityDb(db);
+  return normalized;
+}
+
+export function unpublishPublicSharedQuiz(idOrFingerprint: string): boolean {
+  const key = idOrFingerprint.trim();
+  if (!key) return false;
+  const db = loadSharedCommunityDb();
+  const before = db.quizzes.length;
+  db.quizzes = db.quizzes.filter((q) => q.id !== key && q.contentFingerprint !== key);
+  if (db.quizzes.length !== before) {
+    persistSharedCommunityDb(db);
+    return true;
+  }
+  return false;
+}
+

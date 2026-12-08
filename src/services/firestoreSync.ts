@@ -16,19 +16,25 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import type {
+  BoardId,
+  ChapterSectionRecord,
+  LearningSectionType,
   QuizAttemptSummary,
   QuizFile,
   QuizQuestion,
+  SubjectsModelTaskRole,
   VideoImportantQuestionItem,
   VideoStudyAction,
   VideoStudyAnalysisResult,
 } from '../types';
+import { buildSectionRecordId, LEARNING_SECTIONS_ORDER } from '../data/subjectsSyllabus';
 import { normalizeQuizQuestion } from './localOfflineStore';
 import {
   computeVideoCacheKey,
   extractYouTubeVideoId,
   normalizeCanonicalVideoUrl,
 } from '../utils/videoUrl';
+import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
 
 // Blueprint constants synchronized verbatim with firebase-blueprint.json & firestore.rules
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -441,9 +447,38 @@ export async function publishSharedQuizOnceToCloud(
   const path = `sharedQuizzes/${sharedDocId}`;
   const ref = doc(db, 'sharedQuizzes', sharedDocId);
 
-  const sanitizedQuestions = quiz.questions
+  const rawSanitized = quiz.questions
     .slice(0, MAX_QUESTIONS)
     .map((q) => sanitizeQuestionForCloud(q, true));
+
+  // Protect against Firestore's 1 MiB document size hard limit (especially for 100-200 Q Hindi Devanagari quizzes)
+  const estimateUtf8Bytes = (obj: unknown): number => {
+    try {
+      const json = JSON.stringify(obj);
+      return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(json).length : json.length * 2;
+    } catch {
+      return 0;
+    }
+  };
+  let sanitizedQuestions = rawSanitized;
+  if (estimateUtf8Bytes(sanitizedQuestions) > 840_000) {
+    sanitizedQuestions = rawSanitized.map((q) => ({
+      ...q,
+      explanation: clampOptionalString(q.explanation, 420),
+      hint: clampOptionalString(q.hint, 160),
+      flashcardFront: clampOptionalString(q.flashcardFront, 220),
+      flashcardBack: clampOptionalString(q.flashcardBack, 280),
+    }));
+  }
+  if (estimateUtf8Bytes(sanitizedQuestions) > 860_000) {
+    sanitizedQuestions = sanitizedQuestions.map((q) => ({
+      ...q,
+      explanation: clampOptionalString(q.explanation, 220),
+      hint: '',
+      flashcardFront: clampOptionalString(q.question, 160),
+      flashcardBack: '',
+    }));
+  }
 
   if (sanitizedQuestions.length < MIN_SHARED_QUIZ_QUESTIONS) {
     return false;
@@ -627,7 +662,7 @@ export function subscribeCloudMyQuizzes(
 }
 
 export function subscribeCloudSharedQuizzes(
-  user: User,
+  user: User | null,
   onQuizzes: (quizzes: QuizFile[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
@@ -654,7 +689,7 @@ export function subscribeCloudSharedQuizzes(
         if (questions.length < MIN_SHARED_QUIZ_QUESTIONS) {
           continue;
         }
-        const isOwn = data.authorId === user.uid;
+        const isOwn = Boolean(user && data.authorId === user.uid);
         const item: QuizFile = {
           id: String(data.id || d.id),
           title: String(data.title || 'Shared Quiz'),
@@ -666,7 +701,7 @@ export function subscribeCloudSharedQuizzes(
           attemptHistory: [],
           bestScorePercent: null,
           authorName: isOwn
-            ? `${String(data.authorName || user.displayName || 'You')} (You)`
+            ? `${String(data.authorName || user?.displayName || 'You')} (You)`
             : String(data.authorName || 'Student'),
           isCommunity: true,
           isShared: true,
@@ -1224,4 +1259,264 @@ export function buildInstantResultFromCloudVideoCache(
 
   return null;
 }
+
+// ============================================================================
+// SUBJECTS CHAPTER LEARNING SECTIONS CLOUD SYNC (/subjectChapterSections)
+// ============================================================================
+
+function hydrateChapterSectionDoc(
+  sectionId: string,
+  d: Record<string, unknown>,
+  fallback?: {
+    classId?: string;
+    boardId?: BoardId;
+    subjectId?: string;
+    partId?: string | null;
+    chapterId?: string;
+    sectionType?: LearningSectionType;
+  }
+): ChapterSectionRecord | null {
+  if (typeof d.content !== 'string' || d.content.trim().length < 20) return null;
+  const sectionType = (d.sectionType as LearningSectionType) || fallback?.sectionType;
+  if (!sectionType || !LEARNING_SECTIONS_ORDER.includes(sectionType)) return null;
+
+  const status =
+    d.status === 'VERIFIED' || d.status === 'NEEDS_REVIEW' || d.status === 'SAVED'
+      ? d.status
+      : 'SAVED';
+  const verificationStatus =
+    d.verificationStatus === 'verified' ||
+    d.verificationStatus === 'needs_review' ||
+    d.verificationStatus === 'failed'
+      ? d.verificationStatus
+      : 'pending';
+
+  return {
+    id: sectionId,
+    classId: String(d.classId || fallback?.classId || 'class-10'),
+    classLabel: String(d.classLabel || 'Class 10'),
+    boardId: (d.boardId as BoardId) || fallback?.boardId || 'bseb',
+    subjectId: String(d.subjectId || fallback?.subjectId || 'science'),
+    partId: typeof d.partId === 'string' && d.partId ? d.partId : fallback?.partId ?? null,
+    chapterId: String(d.chapterId || fallback?.chapterId || ''),
+    sectionType,
+    content: d.content,
+    sourceReferences: Array.isArray(d.sourceReferences)
+      ? d.sourceReferences.map(String).slice(0, 10)
+      : [],
+    sourceLimitationNote:
+      typeof d.sourceLimitationNote === 'string' && d.sourceLimitationNote
+        ? d.sourceLimitationNote
+        : null,
+    modelUsed: String(d.modelUsed || ''),
+    modelLabel: String(d.modelLabel || ''),
+    modelTaskRole: (d.modelTaskRole as SubjectsModelTaskRole) || 'MODEL_B_EDUCATIONAL_CONTENT',
+    status,
+    verificationStatus,
+    verificationReport:
+      typeof d.verificationSummary === 'string' && d.verificationSummary
+        ? {
+            passed: verificationStatus === 'verified',
+            coverageScore: Number(d.verificationScore) || 0,
+            summary: d.verificationSummary,
+            issues: [],
+            missingConcepts: [],
+            verifierModelId: '',
+            verifierModelLabel: String(d.verifierModelLabel || ''),
+            verifiedAt: toIsoString(d.updatedAt),
+          }
+        : null,
+    errorMessage: null,
+    createdAt: toIsoString(d.createdAt),
+    updatedAt: toIsoString(d.updatedAt),
+    version: Math.max(1, Number(d.version) || 1),
+  };
+}
+
+export async function fetchCloudChapterSections(params: {
+  classId: string;
+  boardId: BoardId;
+  subjectId: string;
+  partId: string | null;
+  chapterId: string;
+}): Promise<Partial<Record<LearningSectionType, ChapterSectionRecord>>> {
+  const out: Partial<Record<LearningSectionType, ChapterSectionRecord>> = {};
+  await Promise.all(
+    LEARNING_SECTIONS_ORDER.map(async (sectionType) => {
+      const sectionId = buildSectionRecordId({
+        classId: params.classId,
+        boardId: params.boardId,
+        subjectId: params.subjectId,
+        partId: params.partId,
+        chapterId: params.chapterId,
+        sectionType,
+      });
+      try {
+        const snap = await getDoc(doc(db, 'subjectChapterSections', sectionId));
+        if (!snap.exists()) return;
+        const hydrated = hydrateChapterSectionDoc(sectionId, snap.data() as Record<string, unknown>, {
+          ...params,
+          sectionType,
+        });
+        if (hydrated) {
+          out[sectionType] = hydrated;
+        }
+      } catch {
+        // Non-blocking fallback to backend/local seed cache
+      }
+    })
+  );
+  return out;
+}
+
+/**
+ * Real-time global subscription for a chapter's 7 learning sections.
+ * Whenever ANY user or backend syncs a newly generated section, all open devices receive it live!
+ */
+export function subscribeCloudChapterSections(
+  params: {
+    classId: string;
+    boardId: BoardId;
+    subjectId: string;
+    partId: string | null;
+    chapterId: string;
+  },
+  onSections: (sections: Partial<Record<LearningSectionType, ChapterSectionRecord>>) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'subjectChapterSections'),
+    where('classId', '==', params.classId),
+    where('boardId', '==', params.boardId),
+    where('chapterId', '==', params.chapterId),
+    where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
+    limit(20)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const out: Partial<Record<LearningSectionType, ChapterSectionRecord>> = {};
+      for (const d of snapshot.docs) {
+        const data = d.data() as Record<string, unknown>;
+        if (data.subjectId !== params.subjectId) continue;
+        const docPart = typeof data.partId === 'string' && data.partId ? data.partId : null;
+        if ((params.partId ?? null) !== docPart) continue;
+        const hydrated = hydrateChapterSectionDoc(d.id, data, params);
+        if (hydrated) {
+          out[hydrated.sectionType] = hydrated;
+        }
+      }
+      if (Object.keys(out).length > 0) {
+        onSections(out);
+      }
+    },
+    () => {
+      // Non-fatal: backend API & built-in seed cache remain active
+    }
+  );
+}
+
+export async function syncCloudChapterSection(
+  user: User,
+  section: ChapterSectionRecord
+): Promise<boolean> {
+  if (!user || !user.emailVerified || !section?.content?.trim()) return false;
+  if (section.status !== 'SAVED' && section.status !== 'VERIFIED' && section.status !== 'NEEDS_REVIEW') {
+    return false;
+  }
+
+  const sectionId = sanitizeId(section.id, 'sec');
+  const ref = doc(db, 'subjectChapterSections', sectionId);
+  const uid = sanitizeId(user.uid, 'user');
+
+  const safeStatus: 'SAVED' | 'VERIFIED' | 'NEEDS_REVIEW' =
+    section.status === 'VERIFIED'
+      ? 'VERIFIED'
+      : section.status === 'NEEDS_REVIEW'
+        ? 'NEEDS_REVIEW'
+        : 'SAVED';
+
+  const safeVerStatus =
+    section.verificationStatus === 'verified' ||
+    section.verificationStatus === 'needs_review' ||
+    section.verificationStatus === 'failed'
+      ? section.verificationStatus
+      : 'pending';
+
+  const sharedFields = {
+    content: section.content.slice(0, 179000),
+    sourceReferences: (section.sourceReferences ?? [])
+      .map((s) => String(s || '').trim().slice(0, 180))
+      .filter(Boolean)
+      .slice(0, 10),
+    sourceLimitationNote: clampOptionalString(section.sourceLimitationNote || '', 500),
+    modelUsed: clampOptionalString(section.modelUsed || '', 100),
+    modelLabel: clampOptionalString(section.modelLabel || '', 100),
+    modelTaskRole: clampString(section.modelTaskRole, 60, 'MODEL_B_EDUCATIONAL_CONTENT'),
+    status: safeStatus,
+    verificationStatus: safeVerStatus,
+    verificationSummary: clampOptionalString(section.verificationReport?.summary || '', 500),
+    verificationScore: clampNumber(section.verificationReport?.coverageScore, 0, 100, 0),
+    verifierModelLabel: clampOptionalString(
+      section.verificationReport?.verifierModelLabel || '',
+      100
+    ),
+    version: clampNumber(section.version, 1, 1000, 1),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    // Ensure /users/{uid} exists so Firestore rule exists(/users/$(request.auth.uid)) always passes
+    await ensureCloudUserProfile(user, {});
+
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: sectionId,
+        classId: clampString(section.classId, 64, 'class-10'),
+        classLabel: clampString(section.classLabel, 60, 'Class 10'),
+        boardId:
+          section.boardId === 'cbse' || section.boardId === 'icse' || section.boardId === 'other'
+            ? section.boardId
+            : 'bseb',
+        subjectId: clampString(section.subjectId, 64, 'science'),
+        partId: clampOptionalString(section.partId || '', 64),
+        chapterId: clampString(section.chapterId, 80, 'chapter'),
+        sectionType: section.sectionType,
+        contributorId: uid,
+        createdAt: serverTimestamp(),
+        ...sharedFields,
+      });
+      return true;
+    }
+
+    const existing = snap.data();
+    const existingVer = typeof existing.version === 'number' ? existing.version : 1;
+    const isContributor = existing.contributorId === uid;
+    const existingContent = typeof existing.content === 'string' ? existing.content : '';
+    const existingHasAscii = Boolean(existingContent && containsAsciiDiagram(existingContent));
+    const incomingIsSvgClean = !containsAsciiDiagram(section.content);
+    const isAsciiToSvgUpgrade = existingHasAscii && incomingIsSvgClean;
+
+    // Never downgrade a clean SVG cloud section back to legacy ASCII art
+    if (!existingHasAscii && !incomingIsSvgClean) {
+      return false;
+    }
+
+    if (existing.status === 'VERIFIED' && !isContributor && !isAsciiToSvgUpgrade) {
+      return false;
+    }
+
+    await updateDoc(ref, {
+      ...sharedFields,
+      version: isAsciiToSvgUpgrade
+        ? Math.max(existingVer + 1, sharedFields.version)
+        : Math.max(existingVer, sharedFields.version),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 

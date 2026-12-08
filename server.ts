@@ -6,6 +6,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { attachLiveAssistantWebSocket } from './server/liveAssistant.ts';
 import {
+  extractImagesBatchWithLiveAPI,
+  type ExtractImageInput,
+} from './server/liveVisionExtractor.ts';
+import {
   claimFirstRunAdminPassword,
   createAdminSession,
   extractBearerToken,
@@ -54,18 +58,103 @@ import {
   getDeveloperEmail,
   getQuizById,
   getStudyProfileStats,
+  listPublicSharedQuizzes,
   listQuizzes,
+  publishPublicSharedQuiz,
   recordQuizAttempt,
   recordWeakPracticeAttempt,
   resetToSeedData,
   resetUserName,
   restoreFromBackupSnapshot,
   setUserProfile,
+  unpublishPublicSharedQuiz,
   updateAppSettings,
   updateQuestionState,
   updateQuizMeta,
 } from './server/store.ts';
-import type { ReviewRating, SourceType } from './src/types.ts';
+import {
+  CLASS_DEFINITIONS,
+  EDUCATION_BOARDS,
+  getSubjectsForClassAndBoard,
+  LEARNING_SECTION_META,
+  LEARNING_SECTIONS_ORDER,
+  normalizeBoardId,
+} from './src/data/subjectsSyllabus.ts';
+import {
+  generateAndSaveChapterSection,
+  generateChapterQuizWithAi,
+  getChapterLearningBundle,
+  getSubjectsModelAssignmentsList,
+  markInteractiveGenerationStart,
+  resolveChapterTarget,
+  startChapterBatchGeneration,
+  verifyChapterSectionWithAi,
+} from './server/subjectsAi.ts';
+import { subjectsAutopilot } from './server/subjectsAutoGenerator.ts';
+import { subjectsStore } from './server/subjectsStore.ts';
+import type {
+  ChapterAiContext,
+  ChapterProgressSummary,
+  ChapterQuizDifficulty,
+  ChapterQuizFocus,
+  ChapterSectionRecord,
+  LearningSectionType,
+  QuizExamMode,
+  ReviewRating,
+  SourceType,
+} from './src/types.ts';
+
+function sanitizeChapterAiContext(raw: unknown): ChapterAiContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const chapterName = typeof r.chapterName === 'string' ? r.chapterName.trim().slice(0, 140) : '';
+  if (!chapterName) return null;
+  return {
+    classId: typeof r.classId === 'string' ? r.classId.trim().slice(0, 64) : 'class-10',
+    classLabel: typeof r.classLabel === 'string' ? r.classLabel.trim().slice(0, 60) : 'Class 10',
+    boardId: normalizeBoardId(typeof r.boardId === 'string' ? r.boardId : 'bseb'),
+    boardName: typeof r.boardName === 'string' ? r.boardName.trim().slice(0, 80) : 'BSEB (Bihar Board)',
+    subjectId: typeof r.subjectId === 'string' ? r.subjectId.trim().slice(0, 64) : 'science',
+    subjectName: typeof r.subjectName === 'string' ? r.subjectName.trim().slice(0, 80) : 'Science',
+    partId: typeof r.partId === 'string' && r.partId.trim() ? r.partId.trim().slice(0, 64) : null,
+    partName: typeof r.partName === 'string' && r.partName.trim() ? r.partName.trim().slice(0, 80) : null,
+    chapterId: typeof r.chapterId === 'string' ? r.chapterId.trim().slice(0, 80) : '',
+    chapterNumber: Math.max(1, Math.min(99, Number(r.chapterNumber) || 1)),
+    chapterName,
+    textbookReference:
+      typeof r.textbookReference === 'string' ? r.textbookReference.trim().slice(0, 180) : '',
+    syllabusTopics: Array.isArray(r.syllabusTopics)
+      ? r.syllabusTopics
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          .map((t) => t.trim().slice(0, 180))
+          .slice(0, 24)
+      : [],
+    sectionsDigest: Array.isArray(r.sectionsDigest)
+      ? r.sectionsDigest
+          .filter(
+            (item): item is { sectionType: LearningSectionType; title: string; excerpt: string } =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              isValidLearningSectionType((item as { sectionType?: unknown }).sectionType) &&
+              typeof (item as { title?: unknown }).title === 'string' &&
+              typeof (item as { excerpt?: unknown }).excerpt === 'string'
+          )
+          .slice(0, 7)
+          .map((item) => ({
+            sectionType: item.sectionType,
+            title: item.title.trim().slice(0, 80),
+            excerpt: item.excerpt.trim().slice(0, 2200),
+          }))
+      : [],
+  };
+}
+
+function isValidLearningSectionType(val: unknown): val is LearningSectionType {
+  return (
+    typeof val === 'string' &&
+    (LEARNING_SECTIONS_ORDER as readonly string[]).includes(val)
+  );
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -80,7 +169,26 @@ const AUTO_CAPTURE_COOLDOWN_MS = 4_500;
 let lastAutoCaptureAtMs = 0;
 
 function formatApiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
+  let raw = err instanceof Error ? err.message : String(err);
+
+  // Unwrap raw JSON error strings from upstream Google GenAI SDK responses
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: string; status?: string; code?: number };
+        message?: string;
+      };
+      if (parsed?.error?.message && typeof parsed.error.message === 'string') {
+        raw = parsed.error.message;
+      } else if (parsed?.message && typeof parsed.message === 'string') {
+        raw = parsed.message;
+      }
+    } catch {
+      // keep raw message
+    }
+  }
+
   if (raw.includes('GEMINI_API_KEY')) {
     return { status: 503, message: raw };
   }
@@ -94,6 +202,12 @@ function formatApiError(err: unknown): { status: number; message: string } {
     return {
       status: 429,
       message: 'Free-tier AI rate limit reached briefly. Please wait a few seconds and try again.',
+    };
+  }
+  if (/invalid json payload|not valid json|unexpected token/i.test(raw)) {
+    return {
+      status: 502,
+      message: 'AI returned an unreadable response for this video. Please tap once more to retry.',
     };
   }
   return { status: 500, message: raw || 'Unexpected server error.' };
@@ -765,6 +879,67 @@ async function startServer() {
     res.json({ deleted: true, stats: getStudyProfileStats() });
   });
 
+  // --- Stage 1 Live API Vision Extractor (Batches of 1–6 compressed images, up to 20 per message) ---
+  app.post('/api/ai-chat/extract-images', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const rawImages = Array.isArray(body.images) ? body.images : [];
+      const isTranslateMode = body.isTranslateMode === true;
+
+      if (rawImages.length === 0) {
+        res.status(400).json({ error: 'No images provided for extraction.' });
+        return;
+      }
+      if (rawImages.length > 6) {
+        res.status(400).json({ error: 'Maximum 6 images allowed per extraction batch.' });
+        return;
+      }
+
+      const sanitized: ExtractImageInput[] = [];
+      for (let idx = 0; idx < rawImages.length; idx += 1) {
+        const item = rawImages[idx] as Record<string, unknown> | null;
+        if (!item || typeof item !== 'object') continue;
+        const data = typeof item.data === 'string' ? item.data.trim() : '';
+        if (typeof item.mimeType === 'string' && !ALLOWED_MIME_TYPES.has(item.mimeType)) {
+          continue;
+        }
+        const mimeType =
+          typeof item.mimeType === 'string' && ALLOWED_MIME_TYPES.has(item.mimeType)
+            ? (item.mimeType as ExtractImageInput['mimeType'])
+            : 'image/jpeg';
+        if (data.length < 20 || data.length > 6_000_000) continue;
+
+        sanitized.push({
+          index:
+            typeof item.index === 'number' && Number.isFinite(item.index)
+              ? Math.max(0, Math.min(100, Math.round(item.index)))
+              : idx,
+          label:
+            typeof item.label === 'string' && item.label.trim()
+              ? item.label.trim().slice(0, 120)
+              : `Image ${idx + 1}`,
+          mimeType,
+          data,
+        });
+      }
+
+      if (sanitized.length === 0) {
+        res.status(400).json({ error: 'Please provide valid compressed JPEG, PNG, or WebP image data.' });
+        return;
+      }
+
+      const results = await extractImagesBatchWithLiveAPI(sanitized, {
+        isTranslateMode,
+        concurrency: 3,
+      });
+
+      res.json({ results });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   // --- Full StudyQuiz AI Chatbot Route (Doubts, Photos & Instant Quiz Creation) ---
   app.post('/api/chat', aiRateLimiter, async (req, res) => {
     try {
@@ -803,7 +978,16 @@ async function startServer() {
         }
       }
 
-      if (sanitizedMessages.length === 0 && sanitizedImages.length === 0) {
+      const extractedImageContext =
+        typeof body.extractedImageContext === 'string'
+          ? body.extractedImageContext.trim().slice(0, 60_000)
+          : '';
+
+      if (
+        sanitizedMessages.length === 0 &&
+        sanitizedImages.length === 0 &&
+        extractedImageContext.length === 0
+      ) {
         res.status(400).json({ error: 'Please send a message or attach at least one image.' });
         return;
       }
@@ -822,14 +1006,25 @@ async function startServer() {
         typeof body.studentClass === 'string' && body.studentClass.trim()
           ? body.studentClass.trim().slice(0, 60)
           : null;
+      const avoidQuestions = Array.isArray(body.avoidQuestions)
+        ? body.avoidQuestions
+            .filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+            .map((q: string) => q.trim().slice(0, 180))
+            .slice(0, 60)
+        : undefined;
+
+      const chapterContext = sanitizeChapterAiContext(body.chapterContext);
 
       const chatResult = await chatWithStudyAiRouter({
         messages: sanitizedMessages,
         images: sanitizedImages,
+        extractedImageContext: extractedImageContext || undefined,
         forceQuiz,
         questionCount,
         userName: callerUserName,
         studentClass: callerStudentClass,
+        avoidQuestions,
+        chapterContext,
       });
 
       if (
@@ -839,7 +1034,8 @@ async function startServer() {
       ) {
         const nowIso = new Date().toISOString();
         const quizId = `quiz-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-        const sourceLabel = sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat';
+        const hasPhotoSource = sanitizedImages.length > 0 || extractedImageContext.length > 0;
+        const sourceLabel = hasPhotoSource ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat';
         const fullQuestions = chatResult.extracted.questions.map((cand, idx) => {
           const opts = Array.isArray(cand.options) ? cand.options : [];
           const normalizedOpts: [string, string, string, string] = [
@@ -859,7 +1055,7 @@ async function startServer() {
             importance: cand.importance === 'high' ? ('high' as const) : ('medium' as const),
             conceptTag: String(cand.conceptTag || chatResult.extracted?.detectedSubject || 'General'),
             sourceLabel,
-            sourceType: sanitizedImages.length > 0 ? ('photos' as const) : ('notes' as const),
+            sourceType: hasPhotoSource ? ('photos' as const) : ('notes' as const),
             flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
             flashcardBack: String(cand.flashcardBack || normalizedOpts[safeCorrect] || '').trim(),
             bookmarked: false,
@@ -901,6 +1097,8 @@ async function startServer() {
           reply: chatResult.reply,
           chatTitle: chatResult.chatTitle,
           createdQuiz,
+          sources: chatResult.sources,
+          webGrounded: chatResult.webGrounded,
           modelUsed: chatResult.modelUsed,
           modelLabel: chatResult.modelLabel,
           poolUsed: chatResult.poolUsed,
@@ -913,6 +1111,8 @@ async function startServer() {
         reply: chatResult.reply,
         chatTitle: chatResult.chatTitle,
         createdQuiz: null,
+        sources: chatResult.sources,
+        webGrounded: chatResult.webGrounded,
         modelUsed: chatResult.modelUsed,
         modelLabel: chatResult.modelLabel,
         poolUsed: chatResult.poolUsed,
@@ -984,6 +1184,8 @@ async function startServer() {
 
       res.json({
         reply: chatResult.reply,
+        sources: chatResult.sources,
+        webGrounded: chatResult.webGrounded,
         modelUsed: chatResult.modelUsed,
         modelLabel: chatResult.modelLabel,
         poolUsed: chatResult.poolUsed,
@@ -1119,6 +1321,18 @@ async function startServer() {
       const availableChapters = Array.isArray(body.availableChapters)
         ? body.availableChapters.map(String).slice(0, 30)
         : undefined;
+      const examMode: QuizExamMode =
+        body.examMode === 'board_prediction' || body.examMode === 'pyq_official'
+          ? body.examMode
+          : 'normal';
+      const boardName =
+        typeof body.boardName === 'string' ? body.boardName.trim().slice(0, 80) : undefined;
+      const avoidQuestions = Array.isArray(body.avoidQuestions)
+        ? body.avoidQuestions
+            .filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+            .map((q: string) => q.trim().slice(0, 180))
+            .slice(0, 60)
+        : undefined;
 
       if (!subject || !studentClass || !chapter) {
         res.status(400).json({
@@ -1134,6 +1348,9 @@ async function startServer() {
         questionCount,
         languageHint: language,
         availableChapters,
+        examMode,
+        boardName,
+        avoidQuestions,
       });
 
       const nowIso = new Date().toISOString();
@@ -1172,6 +1389,8 @@ async function startServer() {
         detectedSubject: generated.detectedSubject,
         detectedLanguage: generated.detectedLanguage || language,
         summary: generated.summary,
+        sources: generated.sources,
+        webGrounded: generated.webGrounded,
         modelUsed: generated.modelUsed,
         modelLabel: generated.modelLabel,
       });
@@ -1515,7 +1734,16 @@ async function startServer() {
                 });
               }
             }
-            if (sanitizedMessages.length === 0 && sanitizedImages.length === 0) {
+            const extractedImageContext =
+              typeof payload.extractedImageContext === 'string'
+                ? payload.extractedImageContext.trim().slice(0, 60_000)
+                : '';
+
+            if (
+              sanitizedMessages.length === 0 &&
+              sanitizedImages.length === 0 &&
+              extractedImageContext.length === 0
+            ) {
               throw new Error('Please send a message or attach at least one image.');
             }
             const settings = getAppSettings();
@@ -1532,15 +1760,26 @@ async function startServer() {
               typeof payload.studentClass === 'string' && payload.studentClass.trim()
                 ? payload.studentClass.trim().slice(0, 60)
                 : null;
+            const avoidQuestions = Array.isArray(payload.avoidQuestions)
+              ? payload.avoidQuestions
+                  .filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+                  .map((q: string) => q.trim().slice(0, 180))
+                  .slice(0, 60)
+              : undefined;
+
+            const chapterContext = sanitizeChapterAiContext(payload.chapterContext);
 
             return async () => {
               const chatResult = await chatWithStudyAiRouter({
                 messages: sanitizedMessages,
                 images: sanitizedImages,
+                extractedImageContext: extractedImageContext || undefined,
                 forceQuiz,
                 questionCount,
                 userName: callerUserName,
                 studentClass: callerStudentClass,
+                avoidQuestions,
+                chapterContext,
               });
               if (
                 chatResult.mode === 'quiz' &&
@@ -1549,8 +1788,11 @@ async function startServer() {
               ) {
                 const nowIso = new Date().toISOString();
                 const quizId = `quiz-chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-                const sourceLabel =
-                  sanitizedImages.length > 0 ? 'AI Chat · Photo Quiz' : 'StudyQuiz AI Chat';
+                const hasPhotoSource =
+                  sanitizedImages.length > 0 || extractedImageContext.length > 0;
+                const sourceLabel = hasPhotoSource
+                  ? 'AI Chat · Photo Quiz'
+                  : 'StudyQuiz AI Chat';
                 const fullQuestions = chatResult.extracted.questions.map((cand, idx) => {
                   const opts = Array.isArray(cand.options) ? cand.options : [];
                   const normalizedOpts: [string, string, string, string] = [
@@ -1574,7 +1816,7 @@ async function startServer() {
                       cand.conceptTag || chatResult.extracted?.detectedSubject || 'General'
                     ),
                     sourceLabel,
-                    sourceType: sanitizedImages.length > 0 ? ('photo' as const) : ('notes' as const),
+                    sourceType: hasPhotoSource ? ('photo' as const) : ('notes' as const),
                     flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
                     flashcardBack: String(
                       cand.flashcardBack || normalizedOpts[safeCorrect] || ''
@@ -1616,6 +1858,8 @@ async function startServer() {
                   reply: chatResult.reply,
                   chatTitle: chatResult.chatTitle,
                   createdQuiz,
+                  sources: chatResult.sources,
+                  webGrounded: chatResult.webGrounded,
                   modelUsed: chatResult.modelUsed,
                   modelLabel: chatResult.modelLabel,
                   poolUsed: chatResult.poolUsed,
@@ -1626,6 +1870,8 @@ async function startServer() {
                 reply: chatResult.reply,
                 chatTitle: chatResult.chatTitle,
                 createdQuiz: null,
+                sources: chatResult.sources,
+                webGrounded: chatResult.webGrounded,
                 modelUsed: chatResult.modelUsed,
                 modelLabel: chatResult.modelLabel,
                 poolUsed: chatResult.poolUsed,
@@ -1822,6 +2068,20 @@ async function startServer() {
             const availableChapters = Array.isArray(payload.availableChapters)
               ? payload.availableChapters.map(String).slice(0, 30)
               : undefined;
+            const examMode: QuizExamMode =
+              payload.examMode === 'board_prediction' || payload.examMode === 'pyq_official'
+                ? payload.examMode
+                : 'normal';
+            const boardName =
+              typeof payload.boardName === 'string'
+                ? payload.boardName.trim().slice(0, 80)
+                : undefined;
+            const avoidQuestions = Array.isArray(payload.avoidQuestions)
+              ? payload.avoidQuestions
+                  .filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+                  .map((q: string) => q.trim().slice(0, 180))
+                  .slice(0, 60)
+              : undefined;
 
             if (!subject || !studentClass || !chapter) {
               throw new Error('Please choose Subject, Class, and Chapter before generating a quiz.');
@@ -1835,6 +2095,9 @@ async function startServer() {
                 questionCount,
                 languageHint: language,
                 availableChapters,
+                examMode,
+                boardName,
+                avoidQuestions,
               });
               const nowIso = new Date().toISOString();
               const questions = generated.questions.map((d, idx) => ({
@@ -1871,6 +2134,8 @@ async function startServer() {
                 detectedSubject: generated.detectedSubject,
                 detectedLanguage: generated.detectedLanguage || language,
                 summary: generated.summary,
+                sources: generated.sources,
+                webGrounded: generated.webGrounded,
                 modelUsed: generated.modelUsed,
                 modelLabel: generated.modelLabel,
               };
@@ -2689,6 +2954,530 @@ async function startServer() {
     res.json({ challenge: entry });
   });
 
+  // =========================================================================
+  // SUBJECTS & AI LEARNING SYSTEM ROUTES (Persistent Disk + Multi-Model AI)
+  // =========================================================================
+
+  app.get('/api/subjects/config', (_req, res) => {
+    res.json({
+      boards: EDUCATION_BOARDS,
+      classes: CLASS_DEFINITIONS,
+      sectionsMeta: LEARNING_SECTION_META,
+      sectionsOrder: LEARNING_SECTIONS_ORDER,
+      modelAssignments: getSubjectsModelAssignmentsList(),
+      storageStats: subjectsStore.getStorageStats(),
+    });
+  });
+
+  app.get('/api/subjects/preferences', (req, res) => {
+    const clientKey = sanitizeClientKey(req.header('X-StudyQuiz-Client-Id')) || 'default-client';
+    const preference = subjectsStore.getUserPreference(clientKey);
+    res.json({ preference });
+  });
+
+  app.put('/api/subjects/preferences', (req, res) => {
+    const clientKey = sanitizeClientKey(req.header('X-StudyQuiz-Client-Id')) || 'default-client';
+    const body = req.body ?? {};
+    const classId = typeof body.classId === 'string' ? body.classId.trim().slice(0, 64) : '';
+    const classLabel = typeof body.classLabel === 'string' ? body.classLabel.trim().slice(0, 60) : '';
+    if (!classId || !classLabel) {
+      res.status(400).json({ error: 'classId and classLabel are required.' });
+      return;
+    }
+    const boardId = normalizeBoardId(typeof body.boardId === 'string' ? body.boardId : 'bseb');
+    const customClassLabel =
+      typeof body.customClassLabel === 'string' && body.customClassLabel.trim()
+        ? body.customClassLabel.trim().slice(0, 60)
+        : undefined;
+
+    const preference = subjectsStore.saveUserPreference(clientKey, {
+      classId,
+      classLabel,
+      boardId,
+      customClassLabel,
+    });
+    res.json({ preference });
+  });
+
+  app.get('/api/subjects/syllabus', (req, res) => {
+    const classId =
+      typeof req.query.classId === 'string' && req.query.classId.trim()
+        ? req.query.classId.trim().slice(0, 64)
+        : 'class-10';
+    const boardId = normalizeBoardId(
+      typeof req.query.boardId === 'string' ? req.query.boardId : 'bseb'
+    );
+    const classLabel =
+      typeof req.query.classLabel === 'string' && req.query.classLabel.trim()
+        ? req.query.classLabel.trim().slice(0, 60)
+        : CLASS_DEFINITIONS.find((c) => c.id === classId)?.label || 'Class 10';
+
+    const subjects = getSubjectsForClassAndBoard(classId, boardId, classLabel);
+    const chapterProgress: Record<string, ChapterProgressSummary> = {};
+
+    for (const subj of subjects) {
+      if (subj.hasParts && subj.parts) {
+        for (const part of subj.parts) {
+          for (const ch of part.chapters) {
+            chapterProgress[ch.id] = subjectsStore.getChapterProgress({
+              classId,
+              classLabel,
+              boardId,
+              subjectId: subj.id,
+              partId: part.id,
+              chapterId: ch.id,
+            });
+          }
+        }
+      } else if (subj.chapters) {
+        for (const ch of subj.chapters) {
+          chapterProgress[ch.id] = subjectsStore.getChapterProgress({
+            classId,
+            classLabel,
+            boardId,
+            subjectId: subj.id,
+            partId: null,
+            chapterId: ch.id,
+          });
+        }
+      }
+    }
+
+    res.json({
+      classId,
+      classLabel,
+      boardId,
+      subjects,
+      chapterProgress,
+    });
+  });
+
+  app.get('/api/subjects/chapter', (req, res) => {
+    try {
+      const classId = typeof req.query.classId === 'string' ? req.query.classId.trim() : 'class-10';
+      const classLabel = typeof req.query.classLabel === 'string' ? req.query.classLabel.trim() : undefined;
+      const boardId = normalizeBoardId(typeof req.query.boardId === 'string' ? req.query.boardId : 'bseb');
+      const subjectId = typeof req.query.subjectId === 'string' ? req.query.subjectId.trim() : '';
+      const partId =
+        typeof req.query.partId === 'string' && req.query.partId.trim() ? req.query.partId.trim() : null;
+      const chapterId = typeof req.query.chapterId === 'string' ? req.query.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+      const bundle = getChapterLearningBundle({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+      });
+      res.json({ bundle });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Chapter not found in syllabus.',
+      });
+    }
+  });
+
+  app.get('/api/subjects/chapter/export-data', (req, res) => {
+    try {
+      const classId = typeof req.query.classId === 'string' ? req.query.classId.trim() : 'class-10';
+      const classLabel = typeof req.query.classLabel === 'string' ? req.query.classLabel.trim() : undefined;
+      const boardId = normalizeBoardId(typeof req.query.boardId === 'string' ? req.query.boardId : 'bseb');
+      const subjectId = typeof req.query.subjectId === 'string' ? req.query.subjectId.trim() : '';
+      const partId =
+        typeof req.query.partId === 'string' && req.query.partId.trim() ? req.query.partId.trim() : null;
+      const chapterId = typeof req.query.chapterId === 'string' ? req.query.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+      const bundle = getChapterLearningBundle({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+      });
+      res.json({ bundle });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Chapter export data unavailable.',
+      });
+    }
+  });
+
+  app.post('/api/subjects/section/generate', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!isValidLearningSectionType(body.sectionType)) {
+        res.status(400).json({ error: 'Valid sectionType is required.' });
+        return;
+      }
+      const classId = typeof body.classId === 'string' ? body.classId.trim() : 'class-10';
+      const classLabel = typeof body.classLabel === 'string' ? body.classLabel.trim() : undefined;
+      const boardId = normalizeBoardId(typeof body.boardId === 'string' ? body.boardId : 'bseb');
+      const subjectId = typeof body.subjectId === 'string' ? body.subjectId.trim() : '';
+      const partId =
+        typeof body.partId === 'string' && body.partId.trim() ? body.partId.trim() : null;
+      const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+
+      const releaseInteractive = markInteractiveGenerationStart();
+      try {
+        const section = await generateAndSaveChapterSection({
+          classId,
+          classLabel,
+          boardId,
+          subjectId,
+          partId,
+          chapterId,
+          sectionType: body.sectionType,
+          forceRegenerate: body.forceRegenerate === true,
+          skipVerification: body.skipVerification === true,
+        });
+        subjectsAutopilot.scheduleSeedExport();
+
+        const bundle = getChapterLearningBundle({
+          classId,
+          classLabel,
+          boardId,
+          subjectId,
+          partId,
+          chapterId,
+        });
+
+        res.json({ section, bundle });
+      } finally {
+        releaseInteractive();
+      }
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate chapter section.',
+      });
+    }
+  });
+
+  app.post('/api/subjects/section/verify', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (!isValidLearningSectionType(body.sectionType)) {
+        res.status(400).json({ error: 'Valid sectionType is required.' });
+        return;
+      }
+      const classId = typeof body.classId === 'string' ? body.classId.trim() : 'class-10';
+      const classLabel = typeof body.classLabel === 'string' ? body.classLabel.trim() : undefined;
+      const boardId = normalizeBoardId(typeof body.boardId === 'string' ? body.boardId : 'bseb');
+      const subjectId = typeof body.subjectId === 'string' ? body.subjectId.trim() : '';
+      const partId =
+        typeof body.partId === 'string' && body.partId.trim() ? body.partId.trim() : null;
+      const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+
+      const target = resolveChapterTarget({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+      });
+      const existingSections = subjectsStore.getChapterSectionsMap({
+        classId: target.classId,
+        classLabel: target.classLabel,
+        boardId: target.board.id,
+        subjectId: target.subject.id,
+        partId: target.part?.id ?? null,
+        chapterId: target.chapter.id,
+      });
+      const sectionType: LearningSectionType = body.sectionType;
+      const existingSection = existingSections[sectionType];
+      if (!existingSection || !existingSection.content || existingSection.content.trim().length < 40) {
+        res.status(400).json({ error: 'Generate and save this section before running verification.' });
+        return;
+      }
+
+      const section = await verifyChapterSectionWithAi(target, existingSection);
+
+      const bundle = getChapterLearningBundle({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+      });
+
+      res.json({ section, bundle });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to verify chapter section.',
+      });
+    }
+  });
+
+  app.post('/api/subjects/chapter/generate', aiRateLimiter, (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const classId = typeof body.classId === 'string' ? body.classId.trim() : 'class-10';
+      const classLabel = typeof body.classLabel === 'string' ? body.classLabel.trim() : undefined;
+      const boardId = normalizeBoardId(typeof body.boardId === 'string' ? body.boardId : 'bseb');
+      const subjectId = typeof body.subjectId === 'string' ? body.subjectId.trim() : '';
+      const partId =
+        typeof body.partId === 'string' && body.partId.trim() ? body.partId.trim() : null;
+      const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+
+      const result = startChapterBatchGeneration({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+        retryFailedOnly: body.retryFailedOnly === true,
+        forceRegenerate: body.forceRegenerate === true,
+      });
+
+      const bundle = getChapterLearningBundle({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+      });
+
+      res.json({
+        ...result,
+        bundle,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to start chapter generation.',
+      });
+    }
+  });
+
+  app.post('/api/subjects/section/hydrate', (req, res) => {
+    const incoming = req.body?.section as ChapterSectionRecord | undefined;
+    if (
+      !incoming ||
+      typeof incoming.id !== 'string' ||
+      typeof incoming.content !== 'string' ||
+      incoming.content.trim().length < 20 ||
+      !isValidLearningSectionType(incoming.sectionType)
+    ) {
+      res.status(400).json({ error: 'Invalid section payload for hydration.' });
+      return;
+    }
+    const saved = subjectsStore.hydrateSectionFromCloudIfNewer(incoming);
+    subjectsAutopilot.scheduleSeedExport();
+    res.json({ hydrated: true, section: saved });
+  });
+
+  // Autonomous Continuous Curriculum Auto-Generator & Global Library Sync Endpoints
+  app.get('/api/subjects/autopilot/status', (_req, res) => {
+    res.json(subjectsAutopilot.getStatus());
+  });
+
+  app.post('/api/subjects/autopilot/start', (_req, res) => {
+    subjectsAutopilot.start();
+    res.json(subjectsAutopilot.getStatus());
+  });
+
+  app.post('/api/subjects/autopilot/pause', (_req, res) => {
+    subjectsAutopilot.pause();
+    res.json(subjectsAutopilot.getStatus());
+  });
+
+  app.get('/api/subjects/library-snapshot', (req, res) => {
+    const boardIdRaw = typeof req.query.boardId === 'string' ? req.query.boardId.trim() : '';
+    const classId = typeof req.query.classId === 'string' ? req.query.classId.trim() : undefined;
+    const sinceUpdatedAt =
+      typeof req.query.sinceUpdatedAt === 'string' ? req.query.sinceUpdatedAt.trim() : undefined;
+    const limitNum = Math.min(
+      800,
+      Math.max(1, Number(req.query.limit) || 200)
+    );
+    const sections = subjectsStore.listSavedSections({
+      boardId: boardIdRaw ? normalizeBoardId(boardIdRaw) : undefined,
+      classId,
+      sinceUpdatedAt,
+      limit: limitNum,
+    });
+    res.json({
+      totalSavedSections: sections.length,
+      storage: subjectsStore.getStorageStats(),
+      autopilot: subjectsAutopilot.getStatus(),
+      sections,
+    });
+  });
+
+  // Global 50+ Question Shared Community Quizzes (Cross-Device & Guest Fallback)
+  app.get('/api/shared-quizzes', (_req, res) => {
+    res.json({ quizzes: listPublicSharedQuizzes() });
+  });
+
+  app.post('/api/shared-quizzes', (req, res) => {
+    const incoming = req.body?.quiz;
+    if (!incoming || !Array.isArray(incoming.questions) || incoming.questions.length < 50) {
+      res.status(400).json({ error: 'Shared quizzes require at least 50 questions.' });
+      return;
+    }
+    const published = publishPublicSharedQuiz(incoming);
+    if (!published) {
+      res.status(400).json({ error: 'Unable to publish shared quiz.' });
+      return;
+    }
+    res.json({ published: true, quiz: published });
+  });
+
+  app.delete('/api/shared-quizzes/:id', (req, res) => {
+    const removed = unpublishPublicSharedQuiz(String(req.params.id || ''));
+    res.json({ removed });
+  });
+
+  app.post('/api/subjects/chapter/quiz', aiRateLimiter, async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const classId = typeof body.classId === 'string' ? body.classId.trim() : 'class-10';
+      const classLabel =
+        typeof body.classLabel === 'string' && body.classLabel.trim()
+          ? body.classLabel.trim().slice(0, 60)
+          : 'Class 10';
+      const boardId = normalizeBoardId(typeof body.boardId === 'string' ? body.boardId : 'bseb');
+      const subjectId = typeof body.subjectId === 'string' ? body.subjectId.trim() : '';
+      const partId =
+        typeof body.partId === 'string' && body.partId.trim() ? body.partId.trim() : null;
+      const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : '';
+      if (!subjectId || !chapterId) {
+        res.status(400).json({ error: 'subjectId and chapterId are required.' });
+        return;
+      }
+
+      const validFocus: ChapterQuizFocus[] = ['important', 'conceptual', 'numerical', 'mixed'];
+      const focus: ChapterQuizFocus = validFocus.includes(body.focus) ? body.focus : 'mixed';
+      const validDiff: ChapterQuizDifficulty[] = ['easy', 'medium', 'hard', 'board_exam'];
+      const difficulty: ChapterQuizDifficulty = validDiff.includes(body.difficulty)
+        ? body.difficulty
+        : 'board_exam';
+      const questionCount = Math.min(40, Math.max(5, Math.round(Number(body.questionCount) || 10)));
+      const language = typeof body.language === 'string' ? body.language.trim().slice(0, 40) : 'auto';
+      const userName =
+        typeof body.userName === 'string' && body.userName.trim()
+          ? body.userName.trim().slice(0, 60)
+          : null;
+      const avoidQuestions = Array.isArray(body.avoidQuestions)
+        ? body.avoidQuestions
+            .filter((q: unknown): q is string => typeof q === 'string' && q.trim().length > 0)
+            .map((q: string) => q.trim().slice(0, 180))
+            .slice(0, 60)
+        : [];
+
+      const generated = await generateChapterQuizWithAi({
+        classId,
+        classLabel,
+        boardId,
+        subjectId,
+        partId,
+        chapterId,
+        focus,
+        difficulty,
+        questionCount,
+        language,
+        avoidQuestions,
+        userName,
+      });
+
+      const settings = getAppSettings();
+      const nowIso = new Date().toISOString();
+      const quizId = `quiz-subj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      const sourceLabel = `Subjects · ${classLabel} (${boardId.toUpperCase()})`;
+
+      const fullQuestions = generated.questions.map((cand, idx) => {
+        const opts = Array.isArray(cand.options) ? cand.options : [];
+        const normalizedOpts: [string, string, string, string] = [
+          String(opts[0] ?? 'Option A'),
+          String(opts[1] ?? 'Option B'),
+          String(opts[2] ?? 'Option C'),
+          String(opts[3] ?? 'Option D'),
+        ];
+        const safeCorrect = Math.min(3, Math.max(0, Number(cand.correctIndex) || 0));
+        return {
+          id: `q-subj-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          question: String(cand.question || '').trim(),
+          options: normalizedOpts,
+          correctIndex: safeCorrect,
+          explanation: String(cand.explanation || '').trim(),
+          hint: String(cand.hint || '').trim(),
+          importance: cand.importance === 'high' ? ('high' as const) : ('medium' as const),
+          conceptTag: String(cand.conceptTag || generated.detectedSubject || 'Chapter'),
+          sourceLabel,
+          sourceType: 'notes' as const,
+          flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
+          flashcardBack: String(cand.flashcardBack || normalizedOpts[safeCorrect] || '').trim(),
+          bookmarked: false,
+          attempts: 0,
+          wrongCount: 0,
+          skippedCount: 0,
+          lastAnsweredCorrect: null,
+          spacedRepetition: {
+            intervalDays: 1,
+            easeFactor: 2.5,
+            repetitions: 0,
+            nextReviewAt: nowIso,
+          },
+          createdAt: nowIso,
+        };
+      });
+
+      const quiz = {
+        id: quizId,
+        title: generated.suggestedTitle,
+        subject: generated.detectedSubject,
+        language: generated.detectedLanguage || 'auto',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        pinned: false,
+        captureCount: 1,
+        bestScorePercent: null,
+        isShared: settings.autoShareQuizzes,
+        sharedAt: null,
+        authorName: userName || 'Student',
+        authorClass: `${classLabel} (${boardId.toUpperCase()})`,
+        isCommunity: false,
+        sourceSummary: sourceLabel,
+        questions: fullQuestions,
+        attemptHistory: [],
+      };
+
+      res.json({
+        quiz,
+        summary: generated.summary,
+        modelUsed: generated.modelUsed,
+        modelLabel: generated.modelLabel,
+        usedSavedSectionsCount: generated.usedSavedSectionsCount,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate chapter quiz.',
+      });
+    }
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
@@ -2714,6 +3503,8 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live API WS ready at /ws/live-assistant)`);
+    // Automatically start continuous multi-model fallback curriculum generation on boot (Bihar Board Class 10 first)
+    subjectsAutopilot.start();
   });
 }
 

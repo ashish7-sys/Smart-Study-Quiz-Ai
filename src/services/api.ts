@@ -2,11 +2,13 @@ import type {
   AdminStatusResponse,
   AppSettings,
   QuizAttemptSummary,
+  QuizExamMode,
   QuizFile,
   QuizQuestion,
   ReviewRating,
   SourceType,
   StudyProfileStats,
+  VerifiedWebSource,
 } from '../types';
 import { isNativeCapacitorApp } from '../firebase';
 import { DEFAULT_PRODUCTION_API_URL } from '../config/appVersion';
@@ -235,11 +237,34 @@ async function fetchJsonWithTimeout<T>(
     });
 
     const contentType = res.headers.get('content-type') || '';
+    const rawBody = await res.text().catch(() => '');
     if (!contentType.includes('application/json')) {
-      throw new ApiHttpError(`Non-JSON response (${res.status})`, res.status, true);
+      if (res.status === 404 && /cannot post|not found/i.test(rawBody)) {
+        throw new ApiHttpError(
+          'Your deployed StudyQuiz AI backend server is running an older version without this route (HTTP 404). Please redeploy the latest backend to Render and try again.',
+          404,
+          true
+        );
+      }
+      throw new ApiHttpError(
+        `StudyQuiz AI server returned an unexpected response (${res.status}).`,
+        res.status,
+        true
+      );
     }
 
-    const data = await res.json().catch(() => ({}));
+    let data: Record<string, unknown> = {};
+    if (rawBody.trim()) {
+      try {
+        data = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        throw new ApiHttpError(
+          'StudyQuiz AI server returned an incomplete response. Please tap once more to retry.',
+          res.status || 502,
+          true
+        );
+      }
+    }
     if (!res.ok) {
       const message =
         typeof data?.error === 'string' && data.error.trim()
@@ -658,6 +683,25 @@ export const api = {
     });
   },
 
+  async extractChatImages(payload: {
+    images: Array<{
+      index: number;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+      data: string;
+      label?: string;
+    }>;
+    isTranslateMode?: boolean;
+  }): Promise<{ results: import('./liveVisionClient').LiveVisionExtractResponseItem[] }> {
+    return requestAiJson(
+      '/api/ai-chat/extract-images',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      65_000
+    );
+  },
+
   async sendAiChat(payload: {
     messages: Array<{ role: 'user' | 'assistant'; text: string }>;
     images?: Array<{
@@ -665,25 +709,46 @@ export const api = {
       data: string;
       label?: string;
     }>;
+    extractedImageContext?: string;
     forceQuiz?: boolean;
     questionCount?: number;
+    chapterContext?: import('../types').ChapterAiContext | null;
   }): Promise<{
     mode: 'chat' | 'quiz';
     reply: string;
     chatTitle?: string;
     createdQuiz: QuizFile | null;
+    sources?: VerifiedWebSource[];
+    webGrounded?: boolean;
     stats?: StudyProfileStats;
     modelUsed: string;
     modelLabel: string;
     poolUsed: string;
   }> {
-    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const localSnapshot = localOfflineStore.listQuizzes();
+    const currentProfile = localSnapshot.stats;
     const latestPrompt =
       [...payload.messages].reverse().find((m) => m.role === 'user')?.text ?? 'AI Study Chat';
+
+    // Automatically pass recent saved question stems on quiz/prediction prompts so repeated quizzes never clone identical questions
+    const likelyQuizPrompt =
+      Boolean(payload.forceQuiz) ||
+      /\b(quiz|mcq|test|predict|model\s*paper|sample\s*paper|pyq|previous\s*year|questions?|banao|क्विज़|प्रश्न|सवाल)\b/i.test(
+        latestPrompt
+      );
+    const avoidQuestions = likelyQuizPrompt
+      ? localSnapshot.quizzes
+          .slice(0, 8)
+          .flatMap((q) => q.questions.map((item) => item.question))
+          .filter((q) => typeof q === 'string' && q.trim().length >= 12)
+          .slice(0, 45)
+      : undefined;
+
     const requestBody = {
       ...payload,
       userName: currentProfile.userName ?? undefined,
       studentClass: currentProfile.studentClass ?? undefined,
+      avoidQuestions: avoidQuestions && avoidQuestions.length > 0 ? avoidQuestions : undefined,
     };
 
     const { data: res } = await submitAndAwaitBackgroundJob<{
@@ -691,6 +756,8 @@ export const api = {
       reply: string;
       chatTitle?: string;
       createdQuiz: QuizFile | null;
+      sources?: VerifiedWebSource[];
+      webGrounded?: boolean;
       stats?: StudyProfileStats;
       modelUsed: string;
       modelLabel: string;
@@ -832,49 +899,92 @@ export const api = {
     questionCount: number;
     language?: string;
     availableChapters?: string[];
+    examMode?: QuizExamMode;
+    boardName?: string;
   }): Promise<{
     questions: QuizQuestion[];
     suggestedTitle: string;
     detectedSubject: string;
     detectedLanguage: string;
     summary: string;
+    sources?: VerifiedWebSource[];
+    webGrounded?: boolean;
     modelUsed: string;
     modelLabel: string;
   }> {
+    const localSnapshot = localOfflineStore.listQuizzes();
+    const subjLower = payload.subject.trim().toLowerCase();
+    // Prioritize existing saved questions from the same subject so consecutive generated quizzes stay 100% fresh!
+    const matchingQuizzes = localSnapshot.quizzes.filter(
+      (q) =>
+        q.subject.toLowerCase().includes(subjLower) ||
+        subjLower.includes(q.subject.toLowerCase()) ||
+        q.title.toLowerCase().includes(subjLower)
+    );
+    const sourcePool = matchingQuizzes.length > 0 ? matchingQuizzes : localSnapshot.quizzes.slice(0, 4);
+    const avoidQuestions = sourcePool
+      .slice(0, 6)
+      .flatMap((q) => q.questions.map((item) => item.question))
+      .filter((q) => typeof q === 'string' && q.trim().length >= 12)
+      .slice(0, 50);
+
+    const requestBody = {
+      ...payload,
+      avoidQuestions: avoidQuestions.length > 0 ? avoidQuestions : undefined,
+    };
+
+    const modeBadge =
+      payload.examMode === 'board_prediction'
+        ? 'VVI Predictor'
+        : payload.examMode === 'pyq_official'
+          ? 'Official PYQ'
+          : 'Quiz';
+
     const { data } = await submitAndAwaitBackgroundJob<{
       questions: QuizQuestion[];
       suggestedTitle: string;
       detectedSubject: string;
       detectedLanguage: string;
       summary: string;
+      sources?: VerifiedWebSource[];
+      webGrounded?: boolean;
       modelUsed: string;
       modelLabel: string;
     }>({
       kind: 'generate_quiz',
-      label: `Quiz · ${payload.subject} (${payload.chapter.slice(0, 28)})`,
-      payload: payload as unknown as Record<string, unknown>,
+      label: `${modeBadge} · ${payload.subject} (${payload.chapter.slice(0, 26)})`,
+      payload: requestBody as unknown as Record<string, unknown>,
       meta: {
         subject: payload.subject,
         studentClass: payload.studentClass,
         chapter: payload.chapter,
         language: payload.language || 'Hindi',
+        examMode: payload.examMode || 'normal',
       },
       fallbackDirect: async () => {
         try {
           return await requestAiJson('/api/study/generate-quiz', {
             method: 'POST',
-            body: JSON.stringify(payload),
+            body: JSON.stringify(requestBody),
           });
         } catch (err) {
           const is404 = err instanceof ApiHttpError && err.status === 404;
           if (!is404) throw err;
 
-          const currentProfile = localOfflineStore.listQuizzes().stats;
+          const currentProfile = localSnapshot.stats;
           const targetLang = (payload.language || 'Hindi').trim();
-          const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. Language: Write ALL questions, options, answers, and explanations strictly in ${targetLang}. Avoid duplicate questions and include verified answers and explanations.`;
+          const modeHint =
+            payload.examMode === 'board_prediction'
+              ? `Focus strictly on ${payload.boardName || 'Board'} most important VVI predicted exam questions based on 5-year PYQ & official model paper trends.`
+              : payload.examMode === 'pyq_official'
+                ? `Focus strictly on ${payload.boardName || 'Board'} official previous year questions (PYQs) and official sample paper style.`
+                : 'Include balanced syllabus questions.';
+          const prompt = `Create a ${payload.questionCount}-question MCQ quiz for ${payload.studentClass}, Subject: ${payload.subject}, Chapter: ${payload.chapter}. ${modeHint} Language: Write ALL questions, options, answers, and explanations strictly in ${targetLang}. Avoid duplicate questions and include verified answers and explanations.`;
           const chatRes = await requestAiJson<{
             createdQuiz: QuizFile | null;
             reply: string;
+            sources?: VerifiedWebSource[];
+            webGrounded?: boolean;
             modelUsed: string;
             modelLabel: string;
           }>('/api/chat', {
@@ -885,6 +995,7 @@ export const api = {
               questionCount: payload.questionCount,
               userName: currentProfile.userName ?? undefined,
               studentClass: payload.studentClass,
+              avoidQuestions: avoidQuestions.length > 0 ? avoidQuestions : undefined,
             }),
           });
           const quiz = chatRes.createdQuiz;
@@ -900,6 +1011,8 @@ export const api = {
             detectedSubject: payload.subject,
             detectedLanguage: quiz.language || targetLang,
             summary: chatRes.reply || `Generated ${quiz.questions.length} questions.`,
+            sources: chatRes.sources,
+            webGrounded: chatRes.webGrounded,
             modelUsed: chatRes.modelUsed,
             modelLabel: chatRes.modelLabel,
           };
@@ -1335,4 +1448,411 @@ export const api = {
       return null;
     }
   },
+
+  // =========================================================================
+  // SUBJECTS & AI LEARNING SYSTEM API METHODS
+  // =========================================================================
+
+  async getSubjectsConfig(): Promise<{
+    classes: import('../types').ClassDefinition[];
+    boards: import('../types').BoardDefinition[];
+    sectionsOrder: import('../types').LearningSectionType[];
+    sectionsMeta: Record<
+      import('../types').LearningSectionType,
+      import('../types').LearningSectionMeta
+    >;
+    modelAssignments: import('../types').SubjectsModelTaskAssignment[];
+    storageStats: {
+      totalSavedSections: number;
+      totalVerifiedSections: number;
+      totalChapterBriefs: number;
+      dbSizeBytes: number;
+      updatedAt: string;
+    };
+  }> {
+    return requestAiJson('/api/subjects/config', { method: 'GET' }, 12_000);
+  },
+
+  async getSubjectsPreference(): Promise<import('../types').SubjectsPreference | null> {
+    const localPref = localOfflineStore.getSubjectsPreference();
+    if (!canReachExpressBackend()) return localPref;
+    const clientId = (() => {
+      try {
+        const key = 'studyquiz_subjects_client_id';
+        const existing = localStorage.getItem(key);
+        if (existing && existing.length >= 6) return existing;
+        const next = `sqc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        localStorage.setItem(key, next);
+        return next;
+      } catch {
+        return 'sqc_guest_browser';
+      }
+    })();
+    try {
+      const res = await fetchJsonWithTimeout<{
+        preference: import('../types').SubjectsPreference | null;
+      }>('/api/subjects/preferences', {
+        method: 'GET',
+        headers: { 'X-StudyQuiz-Client-Id': clientId },
+      });
+      if (res.preference) {
+        localOfflineStore.saveSubjectsPreference(res.preference);
+        return res.preference;
+      }
+      return localPref;
+    } catch {
+      return localPref;
+    }
+  },
+
+  async saveSubjectsPreference(payload: {
+    classId: string;
+    classLabel: string;
+    boardId: import('../types').BoardId;
+    customClassLabel?: string;
+  }): Promise<import('../types').SubjectsPreference> {
+    const localSaved: import('../types').SubjectsPreference = {
+      ...payload,
+      updatedAt: new Date().toISOString(),
+    };
+    localOfflineStore.saveSubjectsPreference(localSaved);
+    if (!canReachExpressBackend()) return localSaved;
+    const clientId = (() => {
+      try {
+        const key = 'studyquiz_subjects_client_id';
+        const existing = localStorage.getItem(key);
+        if (existing && existing.length >= 6) return existing;
+        const next = `sqc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        localStorage.setItem(key, next);
+        return next;
+      } catch {
+        return 'sqc_guest_browser';
+      }
+    })();
+    try {
+      const res = await fetchJsonWithTimeout<{
+        preference: import('../types').SubjectsPreference;
+      }>('/api/subjects/preferences', {
+        method: 'PUT',
+        headers: { 'X-StudyQuiz-Client-Id': clientId },
+        body: JSON.stringify(payload),
+      });
+      if (res.preference) {
+        localOfflineStore.saveSubjectsPreference(res.preference);
+        return res.preference;
+      }
+    } catch {
+      // Keep local preference seamlessly
+    }
+    return localSaved;
+  },
+
+  async getSubjectsSyllabus(params: {
+    classId: string;
+    boardId: import('../types').BoardId;
+    classLabel?: string;
+  }): Promise<{
+    classId: string;
+    classLabel: string;
+    boardId: import('../types').BoardId;
+    subjects: import('../types').SubjectDefinition[];
+    chapterProgress: Record<string, import('../types').ChapterProgressSummary>;
+  }> {
+    const qs = new URLSearchParams({
+      classId: params.classId,
+      boardId: params.boardId,
+      ...(params.classLabel ? { classLabel: params.classLabel } : {}),
+    });
+    return requestAiJson(`/api/subjects/syllabus?${qs.toString()}`, { method: 'GET' }, 15_000);
+  },
+
+  async getChapterLearningBundle(params: {
+    classId: string;
+    classLabel?: string;
+    boardId: import('../types').BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+  }): Promise<import('../types').ChapterLearningBundle> {
+    const qs = new URLSearchParams({
+      classId: params.classId,
+      boardId: params.boardId,
+      subjectId: params.subjectId,
+      chapterId: params.chapterId,
+      ...(params.partId ? { partId: params.partId } : {}),
+      ...(params.classLabel ? { classLabel: params.classLabel } : {}),
+    });
+    const res = await requestAiJson<{ bundle: import('../types').ChapterLearningBundle }>(
+      `/api/subjects/chapter?${qs.toString()}`,
+      { method: 'GET' },
+      18_000
+    );
+    localOfflineStore.saveCachedChapterBundle(res.bundle);
+    return res.bundle;
+  },
+
+  async generateChapterSection(payload: {
+    classId: string;
+    classLabel?: string;
+    boardId: import('../types').BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+    sectionType: import('../types').LearningSectionType;
+    forceRegenerate?: boolean;
+    skipVerification?: boolean;
+  }): Promise<{
+    section: import('../types').ChapterSectionRecord;
+    bundle: import('../types').ChapterLearningBundle;
+  }> {
+    const res = await requestAiJson<{
+      section: import('../types').ChapterSectionRecord;
+      bundle: import('../types').ChapterLearningBundle;
+    }>(
+      '/api/subjects/section/generate',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      120_000
+    );
+    localOfflineStore.saveCachedChapterBundle(res.bundle);
+    return res;
+  },
+
+  async verifyChapterSection(payload: {
+    classId: string;
+    classLabel?: string;
+    boardId: import('../types').BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+    sectionType: import('../types').LearningSectionType;
+  }): Promise<{
+    section: import('../types').ChapterSectionRecord;
+    bundle: import('../types').ChapterLearningBundle;
+  }> {
+    const res = await requestAiJson<{
+      section: import('../types').ChapterSectionRecord;
+      bundle: import('../types').ChapterLearningBundle;
+    }>(
+      '/api/subjects/section/verify',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      60_000
+    );
+    localOfflineStore.saveCachedChapterBundle(res.bundle);
+    return res;
+  },
+
+  async startChapterBatchGeneration(payload: {
+    classId: string;
+    classLabel?: string;
+    boardId: import('../types').BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+    retryFailedOnly?: boolean;
+    forceRegenerate?: boolean;
+  }): Promise<{
+    chapterKey: string;
+    alreadyRunning: boolean;
+    queuedSections: import('../types').LearningSectionType[];
+    bundle: import('../types').ChapterLearningBundle;
+  }> {
+    const res = await requestAiJson<{
+      chapterKey: string;
+      alreadyRunning: boolean;
+      queuedSections: import('../types').LearningSectionType[];
+      bundle: import('../types').ChapterLearningBundle;
+    }>(
+      '/api/subjects/chapter/generate',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      25_000
+    );
+    localOfflineStore.saveCachedChapterBundle(res.bundle);
+    return res;
+  },
+
+  async hydrateChapterSectionToBackend(
+    section: import('../types').ChapterSectionRecord
+  ): Promise<void> {
+    if (!canReachExpressBackend()) return;
+    try {
+      await fetchJsonWithTimeout('/api/subjects/section/hydrate', {
+        method: 'POST',
+        body: JSON.stringify({ section }),
+      });
+    } catch {
+      // Non-blocking best-effort hydration
+    }
+  },
+
+  async generateChapterQuiz(
+    options: import('../types').SubjectChapterQuizOptions
+  ): Promise<{
+    quiz: QuizFile;
+    summary: string;
+    modelUsed: string;
+    modelLabel: string;
+    usedSavedSectionsCount: number;
+  }> {
+    const localSnapshot = localOfflineStore.listQuizzes();
+    const currentProfile = localSnapshot.stats;
+    const avoidQuestions =
+      options.avoidQuestions && options.avoidQuestions.length > 0
+        ? options.avoidQuestions
+        : localSnapshot.quizzes
+            .slice(0, 6)
+            .flatMap((q) => q.questions.map((item) => item.question))
+            .filter((q) => typeof q === 'string' && q.trim().length >= 12)
+            .slice(0, 45);
+
+    const res = await requestAiJson<{
+      quiz: QuizFile;
+      summary: string;
+      modelUsed: string;
+      modelLabel: string;
+      usedSavedSectionsCount: number;
+    }>(
+      '/api/subjects/chapter/quiz',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...options,
+          userName: options.userName ?? currentProfile.userName ?? undefined,
+          avoidQuestions,
+        }),
+      },
+      120_000
+    );
+
+    const normalizedQuiz = normalizeQuizFile(res.quiz);
+    syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
+    return {
+      ...res,
+      quiz: normalizedQuiz,
+    };
+  },
+
+  async getSubjectsAutopilotStatus(): Promise<import('../types').SubjectsAutopilotStatus | null> {
+    if (!canReachExpressBackend()) return null;
+    try {
+      const res = await fetchJsonWithTimeout<
+        import('../types').SubjectsAutopilotStatus & {
+          status?: import('../types').SubjectsAutopilotStatus;
+        }
+      >('/api/subjects/autopilot/status', { method: 'GET' }, 10_000);
+      if (res && typeof res.state === 'string') return res;
+      return res?.status ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  async startSubjectsAutopilot(): Promise<import('../types').SubjectsAutopilotStatus | null> {
+    if (!canReachExpressBackend()) return null;
+    try {
+      const res = await fetchJsonWithTimeout<
+        import('../types').SubjectsAutopilotStatus & {
+          status?: import('../types').SubjectsAutopilotStatus;
+        }
+      >('/api/subjects/autopilot/start', { method: 'POST' }, 10_000);
+      if (res && typeof res.state === 'string') return res;
+      return res?.status ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  async getSubjectsLibrarySnapshot(params?: {
+    boardId?: import('../types').BoardId;
+    classId?: string;
+    sinceUpdatedAt?: string;
+    limit?: number;
+  }): Promise<{
+    totalReturned: number;
+    sections: import('../types').ChapterSectionRecord[];
+  }> {
+    if (!canReachExpressBackend()) return { totalReturned: 0, sections: [] };
+    try {
+      const qs = new URLSearchParams();
+      if (params?.boardId) qs.set('boardId', params.boardId);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.sinceUpdatedAt) qs.set('sinceUpdatedAt', params.sinceUpdatedAt);
+      if (params?.limit) qs.set('limit', String(params.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const res = await fetchJsonWithTimeout<{
+        totalReturned: number;
+        sections: import('../types').ChapterSectionRecord[];
+      }>(`/api/subjects/library-snapshot${suffix}`, { method: 'GET' }, 15_000);
+      if (Array.isArray(res.sections) && res.sections.length > 0) {
+        localOfflineStore.saveCachedChapterSections(res.sections);
+      }
+      return {
+        totalReturned: res.totalReturned ?? 0,
+        sections: Array.isArray(res.sections) ? res.sections : [],
+      };
+    } catch {
+      return { totalReturned: 0, sections: [] };
+    }
+  },
+
+  async listServerSharedQuizzes(): Promise<QuizFile[]> {
+    if (!canReachExpressBackend()) return [];
+    try {
+      const res = await fetchJsonWithTimeout<{ quizzes: QuizFile[] }>(
+        '/api/shared-quizzes',
+        { method: 'GET' },
+        12_000
+      );
+      if (!Array.isArray(res.quizzes)) return [];
+      return res.quizzes.map((q) => ({
+        ...normalizeQuizFile(q),
+        isCommunity: true,
+        isShared: true,
+      }));
+    } catch {
+      return [];
+    }
+  },
+
+  async publishServerSharedQuiz(quiz: QuizFile): Promise<QuizFile | null> {
+    if (!canReachExpressBackend()) return null;
+    if (!quiz || !Array.isArray(quiz.questions) || quiz.questions.length < 50) return null;
+    try {
+      const res = await fetchJsonWithTimeout<{ published: boolean; quiz?: QuizFile }>(
+        '/api/shared-quizzes',
+        {
+          method: 'POST',
+          body: JSON.stringify({ quiz }),
+        },
+        15_000
+      );
+      return res.quiz ? normalizeQuizFile(res.quiz) : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async unpublishServerSharedQuiz(idOrFingerprint: string): Promise<boolean> {
+    if (!canReachExpressBackend() || !idOrFingerprint.trim()) return false;
+    try {
+      const res = await fetchJsonWithTimeout<{ removed: boolean }>(
+        `/api/shared-quizzes/${encodeURIComponent(idOrFingerprint.trim())}`,
+        { method: 'DELETE' },
+        10_000
+      );
+      return Boolean(res.removed);
+    } catch {
+      return false;
+    }
+  },
 };
+
+

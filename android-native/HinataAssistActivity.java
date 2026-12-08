@@ -47,9 +47,11 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -64,11 +66,19 @@ import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
@@ -78,6 +88,7 @@ import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -120,10 +131,21 @@ public class HinataAssistActivity extends Activity {
     private static final List<SessionTurn> sSessionTurns = new ArrayList<>();
     private static String sStagedCropBase64 = null;
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+    // Use HTTP/1.1 + generous timeouts + retryOnConnectionFailure to prevent Cloudflare/Render
+    // HTTP/2 GOAWAY/RST_STREAM EOFExceptions & cold-start SocketTimeoutExceptions on mobile networks.
     private static final OkHttpClient sHttpClient = new OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .callTimeout(150, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .protocols(Collections.singletonList(Protocol.HTTP_1_1))
+        .build();
+    private static final OkHttpClient sHealthClient = new OkHttpClient.Builder()
+        .connectTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .protocols(Collections.singletonList(Protocol.HTTP_1_1))
         .build();
     private static volatile boolean sRequestInFlight = false;
     private static volatile boolean sRequestCancelled = false;
@@ -183,20 +205,32 @@ public class HinataAssistActivity extends Activity {
     private int currentImeBottomInset = 0;
     private int currentSystemBottomInset = 0;
 
+    // Action pill selected state (turns selected pill vibrant Neon Purple!)
+    private static final int ACTION_MODE_NONE = 0;
+    private static final int ACTION_MODE_SELECT_SCREEN = 1;
+    private static final int ACTION_MODE_SUMMARISE = 2;
+    private static volatile int sSelectedActionMode = ACTION_MODE_NONE;
+
     // UI views
     private FrameLayout rootLayout;
+    private View entranceGlowView;
     private ImageView frozenBgImageView;
     private CircleOrRectCropView cropOverlayView;
     private LinearLayout bottomColumn;
     private LinearLayout floatingPillsRow;
     private LinearLayout topBarRow;
     private LinearLayout selectAgainPillBtn;
+    private LinearLayout selectScreenPillBtn;
+    private LinearLayout summarisePillBtn;
+    private LinearLayout talkLivePillBtn;
     private LinearLayout minimisePillBtn;
     private FrameLayout answerCardContainer;
     private ScrollView answerScrollView;
     private LinearLayout answerMessagesList;
     private FrameLayout ttsSpeakerBtn;
     private SpeakerIconView ttsSpeakerIcon;
+    private int lastKnownKeyboardInsetPx = 0;
+    private ViewTreeObserver.OnGlobalLayoutListener keyboardGlobalLayoutListener;
 
     // Thinking bar ("Just a sec...")
     private LinearLayout thinkingBar;
@@ -229,6 +263,7 @@ public class HinataAssistActivity extends Activity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         getWindow().setSoftInputMode(
             WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -266,9 +301,10 @@ public class HinataAssistActivity extends Activity {
             try {
                 Request req = new Request.Builder()
                     .url(apiBase + "/api/health")
+                    .header("Accept", "application/json")
                     .get()
                     .build();
-                try (Response ignored = sHttpClient.newCall(req).execute()) {
+                try (Response ignored = sHealthClient.newCall(req).execute()) {
                     // Warmed up silently
                 }
             } catch (Throwable ignored) {}
@@ -288,6 +324,12 @@ public class HinataAssistActivity extends Activity {
     protected void onDestroy() {
         if (sActiveActivityRef.get() == this) {
             sActiveActivityRef = new WeakReference<>(null);
+        }
+        if (rootLayout != null && keyboardGlobalLayoutListener != null) {
+            try {
+                rootLayout.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardGlobalLayoutListener);
+            } catch (Throwable ignored) {}
+            keyboardGlobalLayoutListener = null;
         }
         stopLiveVoice();
         // CRITICAL: Only cancel an in-flight AI request on FULL CLOSE — NEVER when minimizing to sticker!
@@ -445,6 +487,7 @@ public class HinataAssistActivity extends Activity {
         } else {
             exitScreenSelectionMode();
         }
+        playPopupEntranceAnimation();
     }
 
     private void buildOverlayUi() {
@@ -522,7 +565,10 @@ public class HinataAssistActivity extends Activity {
 
         selectAgainPillBtn = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
         // Always capture the CURRENT live screen when user taps Select from Screen above the Answer Card!
-        selectAgainPillBtn.setOnClickListener(v -> triggerSelectFromScreen(true));
+        selectAgainPillBtn.setOnClickListener(v -> {
+            setSelectedActionMode(ACTION_MODE_SELECT_SCREEN);
+            triggerSelectFromScreen(true);
+        });
         topBarRow.addView(selectAgainPillBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -619,34 +665,40 @@ public class HinataAssistActivity extends Activity {
         pillsLp.bottomMargin = dp(10);
         floatingPillsRow.setLayoutParams(pillsLp);
 
-        LinearLayout selectScreenPill = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
+        selectScreenPillBtn = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
         LinearLayout.LayoutParams p1Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         p1Lp.bottomMargin = dp(8);
-        selectScreenPill.setLayoutParams(p1Lp);
-        selectScreenPill.setOnClickListener(v -> triggerSelectFromScreen(false));
-        floatingPillsRow.addView(selectScreenPill);
+        selectScreenPillBtn.setLayoutParams(p1Lp);
+        selectScreenPillBtn.setOnClickListener(v -> {
+            setSelectedActionMode(ACTION_MODE_SELECT_SCREEN);
+            triggerSelectFromScreen(false);
+        });
+        floatingPillsRow.addView(selectScreenPillBtn);
 
         LinearLayout secondPillRow = new LinearLayout(this);
         secondPillRow.setOrientation(LinearLayout.HORIZONTAL);
         secondPillRow.setClipChildren(false);
         secondPillRow.setClipToPadding(false);
 
-        LinearLayout summarisePill = buildNeonPillButton(new SparkleIconView(this, Color.WHITE), "Summarise screen");
+        summarisePillBtn = buildNeonPillButton(new SparkleIconView(this, Color.WHITE), "Summarise screen");
         LinearLayout.LayoutParams p2Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         p2Lp.rightMargin = dp(8);
-        summarisePill.setLayoutParams(p2Lp);
-        summarisePill.setOnClickListener(v -> summariseCurrentScreen());
-        secondPillRow.addView(summarisePill);
+        summarisePillBtn.setLayoutParams(p2Lp);
+        summarisePillBtn.setOnClickListener(v -> {
+            setSelectedActionMode(ACTION_MODE_SUMMARISE);
+            summariseCurrentScreen();
+        });
+        secondPillRow.addView(summarisePillBtn);
 
-        LinearLayout talkLivePill = buildNeonPillButton(new MicIconView(this), "Talk Live");
-        talkLivePill.setOnClickListener(v -> toggleLiveVoice());
-        secondPillRow.addView(talkLivePill);
+        talkLivePillBtn = buildNeonPillButton(new MicIconView(this), "Talk Live");
+        talkLivePillBtn.setOnClickListener(v -> toggleLiveVoice());
+        secondPillRow.addView(talkLivePillBtn);
 
         floatingPillsRow.addView(secondPillRow);
         bottomColumn.addView(floatingPillsRow);
@@ -787,25 +839,193 @@ public class HinataAssistActivity extends Activity {
         promptCard.addView(inputRow);
         bottomColumn.addView(promptCard);
 
-        // Smooth edge-to-edge IME & system-bar inset handling (Android 13/14/15/16 Samsung One UI safe!)
+        // Bottom neon aura sweep overlay (plays smoothly during the ~1.25s bottom-to-top launch animation)
+        entranceGlowView = new View(this);
+        GradientDrawable entranceGlowBg = new GradientDrawable(
+            GradientDrawable.Orientation.BOTTOM_TOP,
+            new int[] { 0xB8A855F7, 0x66FF1E6E, 0x00000000 }
+        );
+        entranceGlowView.setBackground(entranceGlowBg);
+        entranceGlowView.setAlpha(0f);
+        entranceGlowView.setVisibility(View.GONE);
+        entranceGlowView.setClickable(false);
+        entranceGlowView.setFocusable(false);
+        rootLayout.addView(entranceGlowView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(190),
+            Gravity.BOTTOM
+        ));
+
+        // Dual edge-to-edge IME + visible-frame keyboard lift listener so "Ask Hinata" message box
+        // ALWAYS rises cleanly ABOVE Samsung Keyboard / Gboard / Desh Keyboard on Android 10-16!
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (view, windowInsets) -> {
             Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
             Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
             currentSystemBottomInset = sysBars.bottom;
             currentImeBottomInset = ime.bottom;
-            int bottomPad = Math.max(sysBars.bottom, ime.bottom) + dp(12);
-            bottomColumn.setPadding(dp(10), dp(8), dp(10), bottomPad);
-            updateSheetHeightForCurrentViewport();
+            applyKeyboardAndSystemInsets();
             return windowInsets;
         });
+
+        keyboardGlobalLayoutListener = () -> applyKeyboardAndSystemInsets();
+        rootLayout.getViewTreeObserver().addOnGlobalLayoutListener(keyboardGlobalLayoutListener);
+
         rootLayout.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
             if ((b - t) != (ob - ot)) {
-                updateSheetHeightForCurrentViewport();
+                applyKeyboardAndSystemInsets();
             }
         });
 
         setContentView(rootLayout);
         ViewCompat.requestApplyInsets(rootLayout);
+    }
+
+    /**
+     * Computes exact keyboard lift using BOTH WindowInsetsCompat.Type.ime() and visible display frame
+     * fallback (fixes translucent Samsung One UI / Android 13-16 windows where IME insets can report 0).
+     * Never double-pads if the OS already shrank rootLayout via ADJUST_RESIZE.
+     */
+    private void applyKeyboardAndSystemInsets() {
+        if (rootLayout == null || bottomColumn == null) return;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int rootH = rootLayout.getHeight();
+
+        // Fallback visible frame check in case translucent window did not propagate IME inset
+        int visibleFrameGap = 0;
+        try {
+            Rect visibleRect = new Rect();
+            rootLayout.getWindowVisibleDisplayFrame(visibleRect);
+            if (visibleRect.bottom > 0 && screenH > visibleRect.bottom) {
+                int gap = screenH - visibleRect.bottom;
+                if (gap > dp(100)) {
+                    visibleFrameGap = gap;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        int detectedImePx = Math.max(currentImeBottomInset, visibleFrameGap);
+        // Check if OS already shrunk rootLayout to fit above keyboard (avoid double padding!)
+        int osShrinkPx = (rootH > 0 && screenH > rootH) ? (screenH - rootH) : 0;
+        int effectiveKeyboardPad;
+        if (detectedImePx > dp(80)) {
+            if (osShrinkPx > dp(80)) {
+                // Window already resized above keyboard; only add remaining delta if any
+                effectiveKeyboardPad = Math.max(0, detectedImePx - osShrinkPx);
+            } else {
+                effectiveKeyboardPad = detectedImePx;
+            }
+        } else {
+            effectiveKeyboardPad = currentSystemBottomInset;
+        }
+
+        int finalBottomPad = Math.max(currentSystemBottomInset, effectiveKeyboardPad) + dp(12);
+        if (bottomColumn.getPaddingBottom() != finalBottomPad) {
+            bottomColumn.setPadding(dp(10), dp(8), dp(10), finalBottomPad);
+        }
+
+        // Keep effective IME height synced for sheet height calculation
+        if (detectedImePx != lastKnownKeyboardInsetPx) {
+            boolean justOpened = detectedImePx > dp(80) && lastKnownKeyboardInsetPx <= dp(80);
+            lastKnownKeyboardInsetPx = detectedImePx;
+            currentImeBottomInset = Math.max(currentImeBottomInset, detectedImePx);
+            updateSheetHeightForCurrentViewport();
+            if (justOpened && answerScrollView != null && answerCardContainer != null
+                && answerCardContainer.getVisibility() == View.VISIBLE) {
+                answerScrollView.post(() -> answerScrollView.fullScroll(View.FOCUS_DOWN));
+            }
+        } else {
+            updateSheetHeightForCurrentViewport();
+        }
+    }
+
+    /**
+     * Smooth ~1.25s code-driven bottom-to-top entrance animation when long-pressing Home button
+     * (within 1-3s target: snappy, fluid, silky rise from bottom without blocking taps!).
+     */
+    private void playPopupEntranceAnimation() {
+        if (bottomColumn == null) return;
+        float risePx = Math.max(dp(220), getResources().getDisplayMetrics().heightPixels * 0.28f);
+
+        // 1. Subtle neon bottom-edge aura pulse rising & fading cleanly over 1.2s
+        if (entranceGlowView != null) {
+            entranceGlowView.animate().cancel();
+            entranceGlowView.setVisibility(View.VISIBLE);
+            entranceGlowView.setTranslationY(dp(90));
+            entranceGlowView.setAlpha(0f);
+            entranceGlowView.animate()
+                .translationY(0f)
+                .alpha(0.85f)
+                .setDuration(480L)
+                .setInterpolator(new DecelerateInterpolator(2.0f))
+                .withEndAction(() -> {
+                    if (entranceGlowView != null) {
+                        entranceGlowView.animate()
+                            .alpha(0f)
+                            .setDuration(720L)
+                            .setInterpolator(new DecelerateInterpolator(1.5f))
+                            .withEndAction(() -> {
+                                if (entranceGlowView != null) {
+                                    entranceGlowView.setVisibility(View.GONE);
+                                }
+                            })
+                            .start();
+                    }
+                })
+                .start();
+        }
+
+        // 2. Smooth upward slide + subtle pop of the main Ask Hinata bottom bar
+        if (promptCard != null && promptCard.getVisibility() == View.VISIBLE) {
+            promptCard.animate().cancel();
+            promptCard.setTranslationY(risePx);
+            promptCard.setAlpha(0f);
+            promptCard.setScaleX(0.93f);
+            promptCard.setScaleY(0.93f);
+            promptCard.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(820L)
+                .setInterpolator(new OvershootInterpolator(0.65f))
+                .start();
+        }
+
+        // 3. Staggered upward glide for floating neon action pills (total choreography ~1.25s)
+        animatePillRiseUp(selectScreenPillBtn, risePx * 0.85f, 180L, 760L);
+        animatePillRiseUp(summarisePillBtn, risePx * 0.78f, 320L, 760L);
+        animatePillRiseUp(talkLivePillBtn, risePx * 0.78f, 430L, 760L);
+
+        // If answer sheet is already open (e.g., resuming from sticker), glide the entire bottomColumn smoothly
+        if (answerCardContainer != null && answerCardContainer.getVisibility() == View.VISIBLE) {
+            bottomColumn.animate().cancel();
+            bottomColumn.setTranslationY(risePx * 0.75f);
+            bottomColumn.setAlpha(0f);
+            bottomColumn.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(850L)
+                .setInterpolator(new DecelerateInterpolator(2.2f))
+                .start();
+        }
+    }
+
+    private void animatePillRiseUp(@Nullable View pill, float startOffsetY, long delayMs, long durationMs) {
+        if (pill == null) return;
+        pill.animate().cancel();
+        pill.setTranslationY(startOffsetY);
+        pill.setAlpha(0f);
+        pill.setScaleX(0.92f);
+        pill.setScaleY(0.92f);
+        pill.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setStartDelay(delayMs)
+            .setDuration(durationMs)
+            .setInterpolator(new OvershootInterpolator(0.75f))
+            .start();
     }
 
     private LinearLayout buildNeonPillButton(View iconView, String label) {
@@ -828,6 +1048,29 @@ public class HinataAssistActivity extends Activity {
         tv.setSingleLine(true);
         pill.addView(tv);
         return pill;
+    }
+
+    private void setSelectedActionMode(int mode) {
+        sSelectedActionMode = mode;
+        applySelectedActionPillStyles();
+    }
+
+    private void applySelectedActionPillStyles() {
+        boolean selectActive = sSelectedActionMode == ACTION_MODE_SELECT_SCREEN;
+        boolean summariseActive = sSelectedActionMode == ACTION_MODE_SUMMARISE;
+
+        setPillPurpleState(selectScreenPillBtn, selectActive);
+        setPillPurpleState(selectAgainPillBtn, selectActive);
+        setPillPurpleState(summarisePillBtn, summariseActive);
+    }
+
+    private void setPillPurpleState(@Nullable LinearLayout pill, boolean selected) {
+        if (pill == null) return;
+        Drawable bg = pill.getBackground();
+        if (bg instanceof NeonCrimsonGlassDrawable) {
+            ((NeonCrimsonGlassDrawable) bg).setSelectedPurple(selected);
+        }
+        pill.invalidate();
     }
 
     private void setupDragDownToMinimise(View handle) {
@@ -968,11 +1211,14 @@ public class HinataAssistActivity extends Activity {
         }
         if (HinataAssistantService.hasActiveProjection()) {
             isMinimizing = true;
-            Intent svc = new Intent(this, HinataAssistantService.class);
-            svc.setAction(HinataAssistantService.ACTION_START_SELECT_LIVE);
-            startService(svc);
-            finish();
-            overridePendingTransition(0, 0);
+            // Brief 110ms beat so user clearly sees the button glow Neon Purple before live crop launches
+            mainHandler.postDelayed(() -> {
+                Intent svc = new Intent(HinataAssistActivity.this, HinataAssistantService.class);
+                svc.setAction(HinataAssistantService.ACTION_START_SELECT_LIVE);
+                startService(svc);
+                finish();
+                overridePendingTransition(0, 0);
+            }, 110L);
             return;
         }
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -1032,7 +1278,7 @@ public class HinataAssistActivity extends Activity {
                 Uri uri = data.getData();
                 Bitmap picked = decodeSampledUriBitmap(uri, 1280);
                 if (picked != null) {
-                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 1080, 78);
+                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 960, 74);
                     if (!picked.isRecycled()) {
                         picked.recycle();
                     }
@@ -1080,12 +1326,17 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void summariseCurrentScreen() {
+        setSelectedActionMode(ACTION_MODE_SUMMARISE);
         if (isInitialFreshScreenStillCurrent && localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
-            String fullB64 = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 1080, 78);
+            String fullB64 = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 960, 74);
             if (fullB64 != null) {
                 sStagedCropBase64 = fullB64;
                 refreshCroppedChipFromState();
-                submitPrompt("Summarize this screen clearly with key points highlighted and underlined.");
+                // Brief 110ms beat so user clearly sees "Summarise screen" glow Neon Purple before thinking bar appears
+                mainHandler.postDelayed(
+                    () -> submitPrompt("Summarize this screen clearly with key points highlighted and underlined."),
+                    110L
+                );
                 return;
             }
         }
@@ -1142,7 +1393,7 @@ public class HinataAssistActivity extends Activity {
         final Context appCtx = getApplicationContext();
         final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
         new Thread(() -> {
-            String finalReply = executeAskWithFallbackStatic(apiBase, prompt, imageBase64, priorTurns);
+            String finalReply = executeAskWithFallbackStatic(appCtx, apiBase, prompt, imageBase64, priorTurns);
             if (sRequestCancelled) return;
 
             sRequestInFlight = false;
@@ -1171,15 +1422,59 @@ public class HinataAssistActivity extends Activity {
         }, "HinataScreenAsk").start();
     }
 
+    private static boolean isDeviceOnline(@Nullable Context context) {
+        if (context == null) return true;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            } else {
+                @SuppressWarnings("deprecation")
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static void updateThinkingStatusUi(String text) {
+        sThinkingStatusText = text;
+        sMainHandler.post(() -> {
+            HinataAssistActivity active = sActiveActivityRef.get();
+            if (active != null && active.thinkLabelView != null && sRequestInFlight) {
+                active.thinkLabelView.setText(sThinkingStatusText);
+            }
+        });
+    }
+
     @NonNull
     private static String executeAskWithFallbackStatic(
+        Context appCtx,
         String apiBase,
         String prompt,
         @Nullable String imageBase64,
         List<SessionTurn> priorTurns
     ) {
+        if (!isDeviceOnline(appCtx)) {
+            return "No internet connection detected. Please turn on Mobile Data or Wi-Fi and tap Send again.";
+        }
+
+        List<String> candidateBases = new ArrayList<>();
+        if (HinataAssistantPlugin.isValidPublicHttpsUrl(apiBase)) {
+            candidateBases.add(apiBase.trim().replaceAll("/+$", ""));
+        }
+        if (!candidateBases.contains(HinataAssistantPlugin.DEFAULT_API_BASE_URL)) {
+            candidateBases.add(HinataAssistantPlugin.DEFAULT_API_BASE_URL);
+        }
+
+        String lastError = null;
+
         try {
-            // 1. Primary endpoint: POST /api/assistant/screen-ask (send BOTH question & prompt keys!)
             JSONObject screenAskBody = new JSONObject();
             screenAskBody.put("question", prompt);
             screenAskBody.put("prompt", prompt);
@@ -1196,59 +1491,78 @@ public class HinataAssistActivity extends Activity {
             }
             screenAskBody.put("history", hist);
 
-            HttpAttempt primary = executePostWithWarmupRetry(apiBase, "/api/assistant/screen-ask", screenAskBody);
-            if (primary.reply != null && !primary.reply.isEmpty()) {
-                return primary.reply;
+            JSONObject chatBody = new JSONObject();
+            JSONArray messages = new JSONArray();
+            for (SessionTurn t : priorTurns) {
+                JSONObject m = new JSONObject();
+                m.put("role", t.role);
+                m.put("text", t.text);
+                messages.put(m);
+            }
+            JSONObject userMsg = new JSONObject();
+            userMsg.put("role", "user");
+            userMsg.put("text", prompt);
+            messages.put(userMsg);
+            chatBody.put("messages", messages);
+            chatBody.put("forceQuiz", false);
+
+            if (imageBase64 != null && !imageBase64.isEmpty()) {
+                JSONArray imgs = new JSONArray();
+                JSONObject imgObj = new JSONObject();
+                imgObj.put("mimeType", "image/jpeg");
+                imgObj.put("data", imageBase64);
+                imgObj.put("label", "Selected Screen Region");
+                imgs.put(imgObj);
+                chatBody.put("images", imgs);
             }
 
-            // 2. Fallback endpoint: POST /api/chat (if older backend returns 404 or non-JSON on /api/assistant/screen-ask)
-            if (primary.statusCode == 404 || primary.nonJson) {
-                JSONObject chatBody = new JSONObject();
-                JSONArray messages = new JSONArray();
-                for (SessionTurn t : priorTurns) {
-                    JSONObject m = new JSONObject();
-                    m.put("role", t.role);
-                    m.put("text", t.text);
-                    messages.put(m);
-                }
-                JSONObject userMsg = new JSONObject();
-                userMsg.put("role", "user");
-                userMsg.put("text", prompt);
-                messages.put(userMsg);
-                chatBody.put("messages", messages);
-                chatBody.put("forceQuiz", false);
+            for (String candidateBase : candidateBases) {
+                if (sRequestCancelled) return "";
 
-                if (imageBase64 != null && !imageBase64.isEmpty()) {
-                    JSONArray imgs = new JSONArray();
-                    JSONObject imgObj = new JSONObject();
-                    imgObj.put("mimeType", "image/jpeg");
-                    imgObj.put("data", imageBase64);
-                    imgObj.put("label", "Selected Screen Region");
-                    imgs.put(imgObj);
-                    chatBody.put("images", imgs);
+                // 1. Primary endpoint: POST /api/assistant/screen-ask
+                HttpAttempt primary = executePostWithWarmupRetry(candidateBase, "/api/assistant/screen-ask", screenAskBody);
+                if (primary.reply != null && !primary.reply.isEmpty()) {
+                    if (!candidateBase.equals(apiBase)) {
+                        HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidateBase);
+                    }
+                    return primary.reply;
+                }
+                if (primary.errorMessage != null && !primary.errorMessage.isEmpty()) {
+                    lastError = primary.errorMessage;
                 }
 
-                HttpAttempt fallback = executePostWithWarmupRetry(apiBase, "/api/chat", chatBody);
-                if (fallback.reply != null && !fallback.reply.isEmpty()) {
-                    return fallback.reply;
-                }
-                if (fallback.errorMessage != null && !fallback.errorMessage.isEmpty()) {
-                    return fallback.errorMessage;
+                // 2. Fallback endpoint: POST /api/chat (supports older Render deployments returning 404 or transient drops)
+                if (
+                    !sRequestCancelled
+                        && (primary.statusCode == 404 || primary.nonJson || primary.networkFailed || primary.statusCode >= 500)
+                ) {
+                    updateThinkingStatusUi("Connecting to StudyQuiz AI...");
+                    HttpAttempt fallback = executePostWithWarmupRetry(candidateBase, "/api/chat", chatBody);
+                    if (fallback.reply != null && !fallback.reply.isEmpty()) {
+                        if (!candidateBase.equals(apiBase)) {
+                            HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidateBase);
+                        }
+                        return fallback.reply;
+                    }
+                    if (fallback.errorMessage != null && !fallback.errorMessage.isEmpty()) {
+                        lastError = fallback.errorMessage;
+                    }
                 }
             }
 
-            if (primary.errorMessage != null && !primary.errorMessage.isEmpty()) {
-                return primary.errorMessage;
+            if (lastError != null && !lastError.isEmpty()) {
+                return lastError;
             }
             return "StudyQuiz AI server is waking up or temporarily busy. Please tap Send once more.";
         } catch (Throwable e) {
-            return "Could not reach StudyQuiz AI server right now. Please check your internet connection and try again.";
+            return "Could not reach StudyQuiz AI server right now. Please check your internet connection and tap Send again.";
         }
     }
 
     private static final class HttpAttempt {
         int statusCode = 0;
         boolean nonJson = false;
+        boolean networkFailed = false;
         @Nullable String reply = null;
         @Nullable String errorMessage = null;
     }
@@ -1262,12 +1576,15 @@ public class HinataAssistActivity extends Activity {
             if (sRequestCancelled) return last;
             HttpAttempt current = new HttpAttempt();
             try {
-                Request req = new Request.Builder()
+                Request.Builder reqBuilder = new Request.Builder()
                     .url(url)
                     .header("Accept", "application/json")
-                    .post(RequestBody.create(payloadStr, JSON_MEDIA))
-                    .build();
-                Call call = sHttpClient.newCall(req);
+                    .post(RequestBody.create(payloadStr, JSON_MEDIA));
+                if (attempt > 0) {
+                    // Force a fresh socket on retry so stale pooled connections never fail twice
+                    reqBuilder.header("Connection", "close");
+                }
+                Call call = sHttpClient.newCall(reqBuilder.build());
                 sActiveHttpCall = call;
 
                 try (Response response = call.execute()) {
@@ -1297,25 +1614,28 @@ public class HinataAssistActivity extends Activity {
                         current.nonJson = true;
                     }
                 }
+            } catch (SocketTimeoutException timeoutEx) {
+                if (sRequestCancelled) return current;
+                current.networkFailed = true;
+                current.errorMessage = "StudyQuiz AI server is waking up from sleep and took a little too long. Please tap Send once more (it should reply fast now!).";
+            } catch (UnknownHostException hostEx) {
+                if (sRequestCancelled) return current;
+                current.networkFailed = true;
+                current.errorMessage = "Cannot reach StudyQuiz AI server right now. Please check your Mobile Data / Wi-Fi connection and try again.";
             } catch (IOException ioEx) {
                 if (sRequestCancelled) return current;
-                current.errorMessage = "Network error while contacting StudyQuiz AI server. Please check your connection and try again.";
+                current.networkFailed = true;
+                current.errorMessage = "Connection to StudyQuiz AI server was interrupted while waking up. Please tap Send once more.";
             }
 
             last = current;
-            // On 404 let caller immediately fall back to /api/chat
+            // On 404 let caller immediately fall back to /api/chat without wasting a warmup cycle
             if (current.statusCode == 404) {
                 return current;
             }
-            // Retry once after waking up sleeping cloud server (502/503/504/HTML cold start)
+            // Retry once after properly waking up sleeping Render server (timeout / IOException / 502 / 503 / 504 / HTML cold start)
             if (attempt == 0 && !sRequestCancelled) {
-                sThinkingStatusText = "Waking AI server... just a sec...";
-                sMainHandler.post(() -> {
-                    HinataAssistActivity active = sActiveActivityRef.get();
-                    if (active != null && active.thinkLabelView != null && sRequestInFlight) {
-                        active.thinkLabelView.setText(sThinkingStatusText);
-                    }
-                });
+                updateThinkingStatusUi("Waking AI server... just a sec...");
                 wakeUpServerHealth(apiBase);
             }
         }
@@ -1333,19 +1653,29 @@ public class HinataAssistActivity extends Activity {
         return null;
     }
 
-    private static void wakeUpServerHealth(String apiBase) {
-        try {
-            Request healthReq = new Request.Builder()
-                .url(apiBase + "/api/health")
-                .get()
-                .build();
-            try (Response ignored = sHttpClient.newCall(healthReq).execute()) {
-                // Warmed up
+    private static boolean wakeUpServerHealth(String apiBase) {
+        for (int i = 0; i < 2; i++) {
+            if (sRequestCancelled) return false;
+            try {
+                Request healthReq = new Request.Builder()
+                    .url(apiBase + "/api/health")
+                    .header("Accept", "application/json")
+                    .header("Connection", "close")
+                    .get()
+                    .build();
+                try (Response resp = sHealthClient.newCall(healthReq).execute()) {
+                    if (resp.isSuccessful()) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                Thread.sleep(1500L);
+            } catch (InterruptedException ignored) {
+                return false;
             }
-        } catch (Throwable ignored) {}
-        try {
-            Thread.sleep(1400L);
-        } catch (InterruptedException ignored) {}
+        }
+        return false;
     }
 
     private void cancelActiveRequest() {
@@ -1538,6 +1868,7 @@ public class HinataAssistActivity extends Activity {
         selectAgainPillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         minimisePillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         floatingPillsRow.setVisibility(!showAnswerCard ? View.VISIBLE : View.GONE);
+        applySelectedActionPillStyles();
     }
 
     private void minimiseToHinataSticker() {
@@ -1716,7 +2047,16 @@ public class HinataAssistActivity extends Activity {
 
             @Override
             public void onFailure(@NonNull WebSocket webSocket, @NonNull Throwable t, @Nullable Response response) {
-                mainHandler.post(() -> stopLiveVoice());
+                mainHandler.post(() -> {
+                    if (liveActive) {
+                        Toast.makeText(
+                            HinataAssistActivity.this,
+                            "Live voice server is waking up or unavailable right now. Please try again in a moment.",
+                            Toast.LENGTH_SHORT
+                        ).show();
+                    }
+                    stopLiveVoice();
+                });
             }
 
             @Override
@@ -2000,6 +2340,7 @@ public class HinataAssistActivity extends Activity {
         private final RectF rect = new RectF();
         private int lastW = -1;
         private int lastH = -1;
+        private boolean selectedPurple = false;
 
         NeonCrimsonGlassDrawable(Context ctx, float cornerRadiusDp, boolean isCircle, boolean richCardGlow) {
             this.density = ctx.getResources().getDisplayMetrics().density;
@@ -2019,10 +2360,59 @@ public class HinataAssistActivity extends Activity {
             borderPaint.setStrokeWidth(1.45f * density);
         }
 
+        void setSelectedPurple(boolean selected) {
+            if (this.selectedPurple == selected) return;
+            this.selectedPurple = selected;
+            if (selected) {
+                outerHaloPaint.setColor(0x48A855F7);
+                midGlowPaint.setColor(0x88C084FC);
+                borderPaint.setStrokeWidth(1.85f * density);
+            } else {
+                outerHaloPaint.setColor(0x28FF1E6E);
+                midGlowPaint.setColor(0x5EFF2E7E);
+                borderPaint.setStrokeWidth(1.45f * density);
+            }
+            lastW = -1;
+            lastH = -1;
+            invalidateSelf();
+        }
+
         private void rebuildShaders(int w, int h) {
             lastW = w;
             lastH = h;
             if (w <= 0 || h <= 0) return;
+
+            if (selectedPurple) {
+                // Vibrant Neon Purple frosted glass fill for selected action pill!
+                fillPaint.setShader(new LinearGradient(
+                    0f, 0f, w, h,
+                    new int[] { 0xF56D28D9, 0xF54C1D95, 0xF57E22CE },
+                    new float[] { 0f, 0.52f, 1f },
+                    Shader.TileMode.CLAMP
+                ));
+
+                borderPaint.setShader(new LinearGradient(
+                    0f, 0f, w, h,
+                    new int[] { 0xFFF0ABFC, 0xFFC084FC, 0xFFA855F7, 0xFFF0ABFC },
+                    new float[] { 0f, 0.35f, 0.70f, 1f },
+                    Shader.TileMode.CLAMP
+                ));
+
+                float rad1 = Math.max(w, h) * 0.58f;
+                sheenPaint.setShader(new RadialGradient(
+                    w * 0.14f, h * 0.16f, Math.max(1f, rad1),
+                    new int[] { 0x5CE879F9, 0x00A855F7 },
+                    new float[] { 0f, 1f },
+                    Shader.TileMode.CLAMP
+                ));
+                sheenPaint2.setShader(new RadialGradient(
+                    w * 0.88f, h * 0.86f, Math.max(1f, rad1),
+                    new int[] { 0x529333EA, 0x007E22CE },
+                    new float[] { 0f, 1f },
+                    Shader.TileMode.CLAMP
+                ));
+                return;
+            }
 
             // Rich dark crimson-obsidian glass gradient
             fillPaint.setShader(new LinearGradient(

@@ -794,4 +794,154 @@ export const localOfflineStore = {
       settings: restored.settings,
     };
   },
+
+  getSubjectsPreference(): import('../types').SubjectsPreference | null {
+    try {
+      const raw = window.localStorage.getItem('studyquiz_subjects_pref_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as import('../types').SubjectsPreference;
+      if (parsed && typeof parsed.classId === 'string' && typeof parsed.boardId === 'string') {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  saveSubjectsPreference(pref: import('../types').SubjectsPreference): void {
+    try {
+      window.localStorage.setItem('studyquiz_subjects_pref_v1', JSON.stringify(pref));
+    } catch {
+      // Ignore storage quota issues
+    }
+  },
+
+  getCachedChapterBundle(chapterKey: string): import('../types').ChapterLearningBundle | null {
+    try {
+      const raw = window.localStorage.getItem(`studyquiz_subj_ch_${chapterKey}`);
+      if (!raw) return null;
+      return JSON.parse(raw) as import('../types').ChapterLearningBundle;
+    } catch {
+      return null;
+    }
+  },
+
+  saveCachedChapterBundle(bundle: import('../types').ChapterLearningBundle): void {
+    try {
+      window.localStorage.setItem(`studyquiz_subj_ch_${bundle.chapterKey}`, JSON.stringify(bundle));
+      const validSections = Object.values(bundle.sections ?? {}).filter(
+        (s) => s && typeof s.content === 'string' && s.content.trim().length >= 20
+      );
+      if (validSections.length > 0) {
+        this.saveCachedChapterSections(validSections);
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  },
+
+  getCachedChapterSection(
+    sectionId: string
+  ): import('../types').ChapterSectionRecord | null {
+    try {
+      const raw = window.localStorage.getItem(`studyquiz_subj_sec_${sectionId}`);
+      if (!raw) return null;
+      return JSON.parse(raw) as import('../types').ChapterSectionRecord;
+    } catch {
+      return null;
+    }
+  },
+
+  saveCachedChapterSections(
+    sections: import('../types').ChapterSectionRecord[]
+  ): number {
+    let saved = 0;
+    for (const sec of sections) {
+      if (!sec || !sec.id || !sec.content || sec.content.trim().length < 20) continue;
+      try {
+        const existing = this.getCachedChapterSection(sec.id);
+        if (
+          existing &&
+          existing.content.trim().length >= 20 &&
+          (existing.status === 'VERIFIED' || existing.version > sec.version)
+        ) {
+          continue;
+        }
+        window.localStorage.setItem(
+          `studyquiz_subj_sec_${sec.id}`,
+          JSON.stringify({ ...sec, versionHistory: [] })
+        );
+        saved += 1;
+      } catch {
+        // Stop cleanly if localStorage quota is full
+        break;
+      }
+    }
+    return saved;
+  },
+
+  getCachedChapterSectionsMap(params: {
+    classId: string;
+    boardId: import('../types').BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+  }): Partial<Record<import('../types').LearningSectionType, import('../types').ChapterSectionRecord>> {
+    const out: Partial<
+      Record<import('../types').LearningSectionType, import('../types').ChapterSectionRecord>
+    > = {};
+    const sectionTypes: import('../types').LearningSectionType[] = [
+      'full_explanation',
+      'key_points',
+      'main_topic',
+      'important_questions',
+      'predicted_questions',
+      'less_important_recognisable',
+      'short_notes_quick_revision',
+    ];
+    const partPart = params.partId ? params.partId : 'core';
+    for (const secType of sectionTypes) {
+      const secId = `${params.classId}__${params.boardId}__${params.subjectId}__${partPart}__${params.chapterId}__${secType}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 124);
+      const hit = this.getCachedChapterSection(secId);
+      if (hit && hit.content.trim().length >= 20) {
+        out[secType] = hit;
+      }
+    }
+    return out;
+  },
+
+  async hydrateSubjectsSeedFromPublicJson(): Promise<number> {
+    try {
+      const resp = await fetch('/subjects-seed.json', { cache: 'no-cache' });
+      if (!resp.ok) return 0;
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('json')) return 0;
+      const parsed = (await resp.json()) as {
+        exportedAt?: string;
+        sections?: import('../types').ChapterSectionRecord[];
+      };
+      if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) return 0;
+      const lastStamp = window.localStorage.getItem('studyquiz_subj_seed_stamp_v1');
+      if (parsed.exportedAt && lastStamp === parsed.exportedAt) {
+        return 0;
+      }
+      const count = this.saveCachedChapterSections(parsed.sections);
+      if (parsed.exportedAt) {
+        try {
+          window.localStorage.setItem('studyquiz_subj_seed_stamp_v1', parsed.exportedAt);
+        } catch {
+          // Ignore
+        }
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  },
 };
+
+

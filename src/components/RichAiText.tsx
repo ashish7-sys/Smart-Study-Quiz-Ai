@@ -1,5 +1,11 @@
 import React from 'react';
 import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
+import {
+  parseSvgViewBox,
+  sanitizeInlineSvg,
+  splitContentWithSvgBlocks,
+  stripSvgBlocks,
+} from '../utils/svgDiagramUtils';
 
 /**
  * Strict allowlist of semantic rich-text style tokens that AI can use via {{token:text}}.
@@ -23,26 +29,66 @@ const SEMANTIC_STYLE_MAP: Record<string, string> = {
     'font-serif italic font-semibold text-indigo-800 dark:text-amber-200/95 tracking-normal',
 };
 
+function toSafeExternalUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function formatLinkLabel(label: string, safeUrl: string): string {
+  const cleanLabel = label.trim();
+  const normalizedLabel = cleanLabel.replace(/\/+$/, '');
+  const normalizedUrl = safeUrl.replace(/\/+$/, '');
+  if (!cleanLabel || normalizedLabel === normalizedUrl || /^https?:\/\//i.test(cleanLabel)) {
+    try {
+      const parsed = new URL(safeUrl);
+      const host = parsed.hostname.replace(/^www\./i, '');
+      const path = parsed.pathname.replace(/\/+$/, '');
+      if (!path || path === '/') return host;
+      const shortPath = path.length > 28 ? `${path.slice(0, 26)}…` : path;
+      return `${host}${shortPath}`;
+    } catch {
+      return cleanLabel || safeUrl;
+    }
+  }
+  return cleanLabel;
+}
+
 /**
  * Removes rich semantic markers so TTS audio read-aloud and plain-text copy sound completely natural.
  */
 export function stripRichAiMarkup(raw: string): string {
   if (!raw) return '';
-  let text = formatMathAndChemistry(raw);
+  let text = formatMathAndChemistry(stripSvgBlocks(raw, ' '));
   // Iteratively unwrap {{tag:content}} safely up to 3 nesting levels
   for (let pass = 0; pass < 3; pass += 1) {
     text = text.replace(/\{\{([a-zA-Z]+):([\s\S]*?)\}\}/g, '$2');
+    text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
+      const cleanLabel = label.trim().replace(/\/+$/, '');
+      const cleanUrl = url.trim().replace(/\/+$/, '');
+      return cleanLabel === cleanUrl ? url : `${label} (${url})`;
+    });
     text = text.replace(/==([\s\S]*?)==/g, '$1');
     text = text.replace(/__([\s\S]*?)__/g, '$1');
     text = text.replace(/\*\*([\s\S]*?)\*\*/g, '$1');
     text = text.replace(/`([^`]+)`/g, '$1');
   }
-  return text.replace(/^#{1,4}\s+/gm, '').replace(/^>\s?/gm, '').trim();
+  return text
+    .replace(/^([-*_])\1{2,}$/gm, '')
+    .replace(/^#{1,4}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 /**
  * Parses inline semantic formatting safely into React elements (supports nesting up to depth 3):
  * - {{gold:text}} / {{cyan:text}} / {{green:text}} / {{pink:text}} / {{purple:text}} / {{formula:text}} / {{quote:text}}
+ * - [label](https://...) Markdown links & bare https:// URLs
  * - ==highlighted text==
  * - __underlined text__
  * - **bold text**
@@ -52,9 +98,9 @@ function parseInlineNodes(text: string, depth = 0, keyPrefix = 'n'): React.React
   if (!text) return [];
   if (depth > 3) return [text];
 
-  // Match the earliest valid token among our allowlisted semantic markers
+  // Match the earliest valid token among our allowlisted semantic markers & safe http/https links
   const tokenRegex =
-    /\{\{(gold|amber|cyan|blue|green|emerald|pink|rose|red|purple|violet|formula|quote):([^}]+)\}\}|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`/g;
+    /\{\{(gold|amber|cyan|blue|green|emerald|pink|rose|red|purple|violet|formula|quote):([^}]+)\}\}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()[\]]+)/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -81,43 +127,86 @@ function parseInlineNodes(text: string, depth = 0, keyPrefix = 'n'): React.React
       } else {
         nodes.push(<React.Fragment key={key}>{inner}</React.Fragment>);
       }
-    } else if (match[3] !== undefined) {
+    } else if (match[3] !== undefined && match[4] !== undefined) {
+      // [Label](https://...)
+      const safeUrl = toSafeExternalUrl(match[4]);
+      if (safeUrl) {
+        const displayLabel = formatLinkLabel(match[3], safeUrl);
+        nodes.push(
+          <a
+            key={key}
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline font-semibold text-cyan-700 underline decoration-cyan-500/60 underline-offset-2 transition-colors hover:text-cyan-500 dark:text-cyan-300 dark:decoration-cyan-400/60 dark:hover:text-cyan-200 break-words"
+          >
+            {displayLabel}
+          </a>
+        );
+      } else {
+        nodes.push(match[3]);
+      }
+    } else if (match[5] !== undefined) {
       // ==Highlight==
       nodes.push(
         <mark
           key={key}
           className="rounded-md bg-amber-300/45 px-1.5 py-0.5 font-semibold text-slate-950 ring-1 ring-amber-400/40 dark:bg-amber-400/25 dark:text-amber-100 dark:ring-amber-300/35"
         >
-          {parseInlineNodes(match[3], depth + 1, key)}
+          {parseInlineNodes(match[5], depth + 1, key)}
         </mark>
       );
-    } else if (match[4] !== undefined) {
+    } else if (match[6] !== undefined) {
       // __Underline__
       nodes.push(
         <span
           key={key}
           className="font-medium underline decoration-fuchsia-500 decoration-2 underline-offset-4 dark:decoration-cyan-400"
         >
-          {parseInlineNodes(match[4], depth + 1, key)}
+          {parseInlineNodes(match[6], depth + 1, key)}
         </span>
       );
-    } else if (match[5] !== undefined) {
+    } else if (match[7] !== undefined) {
       // **Bold**
       nodes.push(
         <strong key={key} className="font-display font-bold text-slate-950 dark:text-white">
-          {parseInlineNodes(match[5], depth + 1, key)}
+          {parseInlineNodes(match[7], depth + 1, key)}
         </strong>
       );
-    } else if (match[6] !== undefined) {
+    } else if (match[8] !== undefined) {
       // `Code / Formula`
       nodes.push(
         <code
           key={key}
           className="rounded-md bg-slate-200/85 px-1.5 py-0.5 font-mono text-[0.9em] font-semibold text-purple-800 dark:bg-purple-950/85 dark:text-cyan-300"
         >
-          {match[6]}
+          {match[8]}
         </code>
       );
+    } else if (match[9] !== undefined) {
+      // Bare https://... URL (preserve trailing sentence punctuation outside the anchor)
+      const rawMatched = match[9];
+      const trailingMatch = rawMatched.match(/[.,;:!?]+$/);
+      const trailing = trailingMatch ? trailingMatch[0] : '';
+      const cleanRaw = trailing ? rawMatched.slice(0, -trailing.length) : rawMatched;
+      const safeUrl = toSafeExternalUrl(cleanRaw);
+      if (safeUrl) {
+        nodes.push(
+          <React.Fragment key={key}>
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline font-semibold text-cyan-700 underline decoration-cyan-500/60 underline-offset-2 transition-colors hover:text-cyan-500 dark:text-cyan-300 dark:decoration-cyan-400/60 dark:hover:text-cyan-200 break-words"
+            >
+              {formatLinkLabel(cleanRaw, safeUrl)}
+            </a>
+            {trailing}
+          </React.Fragment>
+        );
+      } else {
+        nodes.push(rawMatched);
+      }
     }
 
     lastIndex = tokenRegex.lastIndex;
@@ -136,89 +225,246 @@ interface RichAiTextProps {
   compact?: boolean;
 }
 
-export function RichAiText({ content, className = '', compact = false }: RichAiTextProps) {
-  const formatted = formatMathAndChemistry(content || '');
+/**
+ * Responsive dark-theme card wrapper for a sanitized inline <svg> diagram.
+ * Renders via a Blob object URL inside <img> OR strictly allowlist-sanitized SVG DOM so
+ * scripts/event handlers can never execute in the page context while scaling crisply on mobile.
+ */
+function InlineSvgDiagramCard({ rawSvg }: { rawSvg: string }) {
+  const { safeSvg, ariaLabel, width, height, imgDataUri } = React.useMemo(() => {
+    const cleaned = sanitizeInlineSvg(rawSvg);
+    if (!cleaned) {
+      return { safeSvg: '', ariaLabel: 'Chapter diagram', width: 600, height: 350, imgDataUri: '' };
+    }
+    const vb = parseSvgViewBox(cleaned);
+    const labelMatch = cleaned.match(/\baria-label\s*=\s*["']([^"']+)["']/i);
+    const label = labelMatch?.[1]?.trim() || 'Chapter diagram';
+
+    // Explicit numeric width/height on root <svg> guarantees exact intrinsic aspect ratio in <img>
+    // across Chromium, Safari, and Android WebView (unlike height="auto" which can collapse to 0px).
+    const sizedSvg = cleaned.replace(/<svg\b([^>]*)>/i, (_full, attrsRaw: string) => {
+      const stripped = attrsRaw
+        .replace(/\s*\bwidth\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/\s*\bheight\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+      return `<svg${stripped} width="${vb.width}" height="${vb.height}">`;
+    });
+
+    const uri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sizedSvg)}`;
+    return {
+      safeSvg: cleaned,
+      ariaLabel: label,
+      width: vb.width,
+      height: vb.height,
+      imgDataUri: uri,
+    };
+  }, [rawSvg]);
+
+  if (!safeSvg || !imgDataUri) return null;
+
+  return (
+    <figure className="my-3 w-full overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0f172a] p-2.5 shadow-lg shadow-purple-950/30 dark:border-cyan-400/25">
+      <img
+        src={imgDataUri}
+        alt={ariaLabel}
+        width={width}
+        height={height}
+        decoding="async"
+        className="block h-auto max-h-[440px] w-full max-w-full rounded-xl object-contain"
+      />
+    </figure>
+  );
+}
+
+function renderMarkdownChunk(
+  chunk: string,
+  segmentKey: string,
+  compact: boolean
+): React.ReactNode[] {
+  const formatted = formatMathAndChemistry(chunk || '');
   const lines = formatted.split(/\r?\n/);
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    const key = `${segmentKey}-${i}`;
+
+    if (!trimmed) {
+      nodes.push(<div key={key} className={compact ? 'h-1' : 'h-1.5'} />);
+      i += 1;
+      continue;
+    }
+
+    // Horizontal divider (--- / *** / ___)
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      nodes.push(
+        <hr
+          key={key}
+          className="my-2.5 border-slate-200/80 dark:border-purple-500/25"
+        />
+      );
+      i += 1;
+      continue;
+    }
+
+    // Markdown table block (header | separator | rows)
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
+    ) {
+      const parseCells = (rowStr: string): string[] =>
+        rowStr
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+
+      const headers = parseCells(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim().length > 1) {
+        rows.push(parseCells(lines[i]));
+        i += 1;
+      }
+
+      nodes.push(
+        <div
+          key={key}
+          className="my-2.5 w-full overflow-x-auto rounded-xl border border-purple-400/25 bg-[#0f0a28]/70"
+        >
+          <table className="w-full min-w-[320px] border-collapse text-left text-xs sm:text-sm">
+            <thead>
+              <tr className="border-b border-purple-400/25 bg-purple-900/45 text-cyan-200">
+                {headers.map((h, hIdx) => (
+                  <th key={`${key}-th-${hIdx}`} className="px-3 py-2 font-display font-bold">
+                    {parseInlineNodes(h, 0, `${key}-th-${hIdx}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-purple-400/15">
+              {rows.map((row, rIdx) => (
+                <tr key={`${key}-tr-${rIdx}`} className="odd:bg-white/[0.02]">
+                  {headers.map((_h, cIdx) => (
+                    <td
+                      key={`${key}-td-${rIdx}-${cIdx}`}
+                      className="px-3 py-2 align-top leading-relaxed text-indigo-100/90"
+                    >
+                      {parseInlineNodes(row[cIdx] ?? '', 0, `${key}-td-${rIdx}-${cIdx}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Heading 3 (###)
+    if (trimmed.startsWith('### ')) {
+      nodes.push(
+        <h4
+          key={key}
+          className="pt-1.5 font-display text-[0.95rem] font-bold tracking-tight text-purple-700 dark:text-fuchsia-300"
+        >
+          {parseInlineNodes(trimmed.slice(4), 0, `h3-${key}`)}
+        </h4>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Heading 1 & 2 (# / ##)
+    if (trimmed.startsWith('## ') || trimmed.startsWith('# ')) {
+      const text = trimmed.replace(/^#{1,2}\s+/, '');
+      nodes.push(
+        <h3
+          key={key}
+          className="mt-2.5 border-b border-purple-500/20 pb-1 font-display text-base font-extrabold tracking-tight text-slate-950 dark:border-cyan-400/25 dark:text-cyan-200"
+        >
+          {parseInlineNodes(text, 0, `h2-${key}`)}
+        </h3>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Callout / Tip blockquote (> ...)
+    if (trimmed.startsWith('> ')) {
+      nodes.push(
+        <div
+          key={key}
+          className="my-1.5 rounded-r-xl border-l-3 border-amber-500 bg-amber-500/10 px-3 py-2 text-[0.94em] leading-relaxed text-slate-800 dark:border-amber-400 dark:bg-amber-400/10 dark:text-amber-100"
+        >
+          {parseInlineNodes(trimmed.slice(2), 0, `bq-${key}`)}
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Bullet list (- / * / •)
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const body = trimmed.replace(/^[-*•]\s+/, '');
+      nodes.push(
+        <div key={key} className="flex items-start gap-2 pl-1">
+          <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-purple-500 dark:bg-fuchsia-400" />
+          <p className="min-w-0 flex-1 leading-relaxed">
+            {parseInlineNodes(body, 0, `ul-${key}`)}
+          </p>
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Numbered list (1. / 1))
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const m = trimmed.match(/^(\d+[.)])\s+(.*)$/);
+      nodes.push(
+        <div key={key} className="flex items-start gap-2 pl-1">
+          <span className="mt-0.5 shrink-0 font-mono text-xs font-bold text-purple-700 dark:text-cyan-300">
+            {m?.[1]}
+          </span>
+          <p className="min-w-0 flex-1 leading-relaxed">
+            {parseInlineNodes(m?.[2] ?? trimmed, 0, `ol-${key}`)}
+          </p>
+        </div>
+      );
+      i += 1;
+      continue;
+    }
+
+    nodes.push(
+      <p key={key} className="leading-relaxed">
+        {parseInlineNodes(rawLine, 0, `p-${key}`)}
+      </p>
+    );
+    i += 1;
+  }
+
+  return nodes;
+}
+
+export function RichAiText({ content, className = '', compact = false }: RichAiTextProps) {
+  const segments = React.useMemo(() => splitContentWithSvgBlocks(content || ''), [content]);
 
   return (
     <div className={`${compact ? 'space-y-1.5' : 'space-y-2'} ${className}`}>
-      {lines.map((rawLine, lineIdx) => {
-        const trimmed = rawLine.trim();
-        if (!trimmed) {
-          return <div key={lineIdx} className={compact ? 'h-1' : 'h-1.5'} />;
-        }
-
-        // Heading 3 (###)
-        if (trimmed.startsWith('### ')) {
-          return (
-            <h4
-              key={lineIdx}
-              className="pt-1.5 font-display text-[0.95rem] font-bold tracking-tight text-purple-700 dark:text-fuchsia-300"
-            >
-              {parseInlineNodes(trimmed.slice(4), 0, `h3-${lineIdx}`)}
-            </h4>
-          );
-        }
-
-        // Heading 1 & 2 (# / ##)
-        if (trimmed.startsWith('## ') || trimmed.startsWith('# ')) {
-          const text = trimmed.replace(/^#{1,2}\s+/, '');
-          return (
-            <h3
-              key={lineIdx}
-              className="mt-2.5 border-b border-purple-500/20 pb-1 font-display text-base font-extrabold tracking-tight text-slate-950 dark:border-cyan-400/25 dark:text-cyan-200"
-            >
-              {parseInlineNodes(text, 0, `h2-${lineIdx}`)}
-            </h3>
-          );
-        }
-
-        // Callout / Tip blockquote (> ...)
-        if (trimmed.startsWith('> ')) {
-          return (
-            <div
-              key={lineIdx}
-              className="my-1.5 rounded-r-xl border-l-3 border-amber-500 bg-amber-500/10 px-3 py-2 text-[0.94em] leading-relaxed text-slate-800 dark:border-amber-400 dark:bg-amber-400/10 dark:text-amber-100"
-            >
-              {parseInlineNodes(trimmed.slice(2), 0, `bq-${lineIdx}`)}
-            </div>
-          );
-        }
-
-        // Bullet list (- / * / •)
-        if (/^[-*•]\s+/.test(trimmed)) {
-          const body = trimmed.replace(/^[-*•]\s+/, '');
-          return (
-            <div key={lineIdx} className="flex items-start gap-2 pl-1">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-purple-500 dark:bg-fuchsia-400" />
-              <p className="min-w-0 flex-1 leading-relaxed">
-                {parseInlineNodes(body, 0, `ul-${lineIdx}`)}
-              </p>
-            </div>
-          );
-        }
-
-        // Numbered list (1. / 1))
-        if (/^\d+[.)]\s+/.test(trimmed)) {
-          const m = trimmed.match(/^(\d+[.)])\s+(.*)$/);
-          return (
-            <div key={lineIdx} className="flex items-start gap-2 pl-1">
-              <span className="mt-0.5 shrink-0 font-mono text-xs font-bold text-purple-700 dark:text-cyan-300">
-                {m?.[1]}
-              </span>
-              <p className="min-w-0 flex-1 leading-relaxed">
-                {parseInlineNodes(m?.[2] ?? trimmed, 0, `ol-${lineIdx}`)}
-              </p>
-            </div>
-          );
-        }
-
-        return (
-          <p key={lineIdx} className="leading-relaxed">
-            {parseInlineNodes(rawLine, 0, `p-${lineIdx}`)}
-          </p>
-        );
-      })}
+      {segments.map((seg, idx) =>
+        seg.kind === 'svg' ? (
+          <InlineSvgDiagramCard key={`svg-${idx}`} rawSvg={seg.content} />
+        ) : (
+          <React.Fragment key={`md-${idx}`}>
+            {renderMarkdownChunk(seg.content, `seg-${idx}`, compact)}
+          </React.Fragment>
+        )
+      )}
     </div>
   );
 }

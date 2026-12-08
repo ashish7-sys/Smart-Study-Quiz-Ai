@@ -50,6 +50,7 @@ import {
   extractYouTubeVideoId,
   isValidVideoHttpUrl,
   normalizeCanonicalVideoUrl,
+  resolveManualVideoInputChange,
 } from '../utils/videoUrl';
 import {
   isNativeHinataAssistantAvailable,
@@ -185,7 +186,9 @@ export function VideoLinkStudyView({
 }: VideoLinkStudyViewProps) {
   const initialSaved = loadLastVideoStudyResult();
   const [videoUrl, setVideoUrl] = useState(() => initialSaved?.videoUrl ?? '');
+  const videoUrlRef = useRef<string>(initialSaved?.videoUrl ?? '');
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const [isUrlInputFocused, setIsUrlInputFocused] = useState(false);
   const [additionalComment, setAdditionalComment] = useState('');
   const [questionMode, setQuestionMode] = useState<VideoQuestionCountMode>('20');
   const [customCountInput, setCustomCountInput] = useState<string>('200');
@@ -325,9 +328,38 @@ export function VideoLinkStudyView({
     [effectiveQuizParts]
   );
 
+  useEffect(() => {
+    videoUrlRef.current = videoUrl;
+  }, [videoUrl]);
+
+  const applyManualInputChange = (rawVal: string) => {
+    const resolved = resolveManualVideoInputChange(rawVal, videoUrlRef.current);
+    if (resolved !== videoUrlRef.current) {
+      videoUrlRef.current = resolved;
+      setVideoUrl(resolved);
+    }
+    setErrorMsg(null);
+    setPasteNotice(null);
+  };
+
+  // Android WebView / Samsung Keyboard / Gboard / Desh Keyboard clipboard chips sometimes
+  // insert text via InputConnection.commitText without firing React's onChange immediately.
+  // Sync DOM input value while focused so lecture preview appears immediately on manual paste!
+  useEffect(() => {
+    if (!isUrlInputFocused) return;
+    const id = window.setInterval(() => {
+      const domVal = urlInputRef.current?.value;
+      if (typeof domVal === 'string' && domVal !== videoUrlRef.current) {
+        applyManualInputChange(domVal);
+      }
+    }, 220);
+    return () => window.clearInterval(id);
+  }, [isUrlInputFocused]);
+
   const applyPastedOrTypedUrl = (rawText: string) => {
     const extracted = extractVideoUrlFromText(rawText);
     const nextValue = extracted || rawText.trim();
+    videoUrlRef.current = nextValue;
     setVideoUrl(nextValue);
     setErrorMsg(null);
     setPasteNotice(null);
@@ -510,11 +542,14 @@ export function VideoLinkStudyView({
         });
       }
     } catch (err) {
-      const msg =
+      const rawMsg =
         err instanceof Error
           ? err.message
           : 'Could not analyze this video link right now. Please try again.';
-      setErrorMsg(msg);
+      const cleanMsg = /not valid json|unexpected token|json at position|non-json response/i.test(rawMsg)
+        ? 'StudyQuiz AI server returned an invalid response while reading this video (the cloud server may be waking up or updating). Please tap the button once more in 5 seconds.'
+        : rawMsg;
+      setErrorMsg(cleanMsg);
     } finally {
       setLoadingAction(null);
       setLiveProgressMsg(null);
@@ -750,25 +785,57 @@ export function VideoLinkStudyView({
             autoCorrect="off"
             spellCheck={false}
             value={videoUrl}
+            onFocus={() => setIsUrlInputFocused(true)}
+            onBlur={(e) => {
+              setIsUrlInputFocused(false);
+              const val = e.target.value;
+              if (val.trim()) {
+                const extracted = extractVideoUrlFromText(val);
+                if (extracted && isValidVideoHttpUrl(extracted) && extracted !== videoUrlRef.current) {
+                  applyPastedOrTypedUrl(extracted);
+                  return;
+                }
+              }
+              applyManualInputChange(val);
+            }}
             onChange={(e) => {
-              setVideoUrl(e.target.value);
-              setErrorMsg(null);
-              setPasteNotice(null);
+              applyManualInputChange(e.target.value);
             }}
             onInput={(e) => {
               const val = (e.target as HTMLInputElement).value;
-              if (val !== videoUrl) {
-                setVideoUrl(val);
-                setErrorMsg(null);
-                setPasteNotice(null);
+              if (val !== videoUrlRef.current) {
+                applyManualInputChange(val);
+              }
+            }}
+            onCompositionEnd={(e) => {
+              const val = (e.target as HTMLInputElement).value;
+              applyManualInputChange(val);
+            }}
+            onKeyUp={(e) => {
+              const val = (e.target as HTMLInputElement).value;
+              if (val !== videoUrlRef.current) {
+                applyManualInputChange(val);
               }
             }}
             onPaste={(e) => {
-              const pasted = e.clipboardData?.getData('text');
+              const pasted =
+                e.clipboardData?.getData('text/plain') ||
+                e.clipboardData?.getData('text') ||
+                e.clipboardData?.getData('text/uri-list') ||
+                '';
               if (pasted && pasted.trim()) {
-                e.preventDefault();
-                applyPastedOrTypedUrl(pasted);
+                const extracted = extractVideoUrlFromText(pasted);
+                if (extracted && isValidVideoHttpUrl(extracted)) {
+                  e.preventDefault();
+                  applyPastedOrTypedUrl(extracted);
+                  return;
+                }
               }
+              // Let native Android WebView / browser paste complete, then sync & extract on next frame
+              window.requestAnimationFrame(() => {
+                const domVal = urlInputRef.current?.value ?? '';
+                applyManualInputChange(domVal);
+              });
             }}
             placeholder="https://youtu.be/... or https://www.youtube.com/watch?v=..."
             className="w-full min-w-0 flex-1 rounded-2xl border border-slate-300/90 bg-white px-4 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:outline-none dark:border-purple-400/30 dark:bg-[#1b1445] dark:text-white dark:placeholder:text-purple-300/50 dark:focus:border-fuchsia-400 dark:focus:bg-[#221a56] dark:focus:text-white"

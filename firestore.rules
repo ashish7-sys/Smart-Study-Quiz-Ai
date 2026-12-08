@@ -80,6 +80,92 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSubjectChapterSection(data, sectionId) {
+      return data.keys().hasAll([
+          'id',
+          'classId',
+          'classLabel',
+          'boardId',
+          'subjectId',
+          'partId',
+          'chapterId',
+          'sectionType',
+          'content',
+          'sourceReferences',
+          'sourceLimitationNote',
+          'modelUsed',
+          'modelLabel',
+          'modelTaskRole',
+          'status',
+          'verificationStatus',
+          'verificationSummary',
+          'verificationScore',
+          'verifierModelLabel',
+          'version',
+          'contributorId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'classId',
+          'classLabel',
+          'boardId',
+          'subjectId',
+          'partId',
+          'chapterId',
+          'sectionType',
+          'content',
+          'sourceReferences',
+          'sourceLimitationNote',
+          'modelUsed',
+          'modelLabel',
+          'modelTaskRole',
+          'status',
+          'verificationStatus',
+          'verificationSummary',
+          'verificationScore',
+          'verifierModelLabel',
+          'version',
+          'contributorId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string && data.id == sectionId && isValidId(data.id) && data.id.size() >= 5
+        && data.classId is string && data.classId.size() >= 1 && data.classId.size() <= 64
+        && data.classLabel is string && data.classLabel.size() >= 1 && data.classLabel.size() <= 60
+        && data.boardId is string && (data.boardId == 'cbse' || data.boardId == 'bseb' || data.boardId == 'icse' || data.boardId == 'other')
+        && data.subjectId is string && data.subjectId.size() >= 1 && data.subjectId.size() <= 64
+        && data.partId is string && data.partId.size() <= 64
+        && data.chapterId is string && data.chapterId.size() >= 1 && data.chapterId.size() <= 80
+        && data.sectionType is string && (
+          data.sectionType == 'full_explanation' ||
+          data.sectionType == 'key_points' ||
+          data.sectionType == 'main_topic' ||
+          data.sectionType == 'important_questions' ||
+          data.sectionType == 'predicted_questions' ||
+          data.sectionType == 'less_important_recognisable' ||
+          data.sectionType == 'short_notes_quick_revision'
+        )
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 180000
+        && data.sourceReferences is list
+        && data.sourceReferences.size() <= 10
+        && (data.sourceReferences.size() == 0 || data.sourceReferences[0] is string)
+        && data.sourceLimitationNote is string && data.sourceLimitationNote.size() <= 500
+        && data.modelUsed is string && data.modelUsed.size() <= 100
+        && data.modelLabel is string && data.modelLabel.size() <= 100
+        && data.modelTaskRole is string && data.modelTaskRole.size() <= 60
+        && data.status is string && (data.status == 'SAVED' || data.status == 'VERIFIED' || data.status == 'NEEDS_REVIEW')
+        && data.verificationStatus is string && (data.verificationStatus == 'pending' || data.verificationStatus == 'verified' || data.verificationStatus == 'needs_review' || data.verificationStatus == 'failed')
+        && data.verificationSummary is string && data.verificationSummary.size() <= 500
+        && data.verificationScore is number && data.verificationScore >= 0 && data.verificationScore <= 100
+        && data.verifierModelLabel is string && data.verifierModelLabel.size() <= 100
+        && data.version is number && data.version >= 1 && data.version <= 1000
+        && data.contributorId is string && isValidId(data.contributorId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidUserQuiz(data, userId, quizId) {
       return data.keys().hasAll([
           'id',
@@ -396,11 +482,10 @@ service cloud.firestore {
     // =========================================================================
 
     match /sharedQuizzes/{fingerprintId} {
-      allow get: if isSignedIn()
-        && isValidId(fingerprintId)
-        && (resource == null || existing().visibility == 'public' || existing().authorId == request.auth.uid || isAdmin());
+      allow get: if isValidId(fingerprintId)
+        && (resource == null || existing().visibility == 'public' || (isSignedIn() && existing().authorId == request.auth.uid) || isAdmin());
 
-      allow list: if isSignedIn() && resource.data.visibility == 'public';
+      allow list: if resource.data.visibility == 'public';
 
       allow create: if isVerified()
         && isValidId(fingerprintId)
@@ -518,6 +603,88 @@ service cloud.firestore {
       allow get: if isVerified() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
       allow list: if false;
       allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // Collection 6: /subjectChapterSections/{sectionId} — Shared Chapter Notes
+    // Deterministic class/board/subject/chapter/section storage (zero PII)
+    // =========================================================================
+
+    match /subjectChapterSections/{sectionId} {
+      allow get: if isValidId(sectionId)
+        && (resource == null || existing().status == 'SAVED' || existing().status == 'VERIFIED' || existing().status == 'NEEDS_REVIEW');
+
+      allow list: if resource.data.status == 'SAVED'
+        || resource.data.status == 'VERIFIED'
+        || resource.data.status == 'NEEDS_REVIEW';
+
+      allow create: if isVerified()
+        && isValidId(sectionId)
+        && isValidSubjectChapterSection(incoming(), sectionId)
+        && incoming().contributorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isVerified()
+        && isValidId(sectionId)
+        && isValidSubjectChapterSection(incoming(), sectionId)
+        && incoming().id == existing().id
+        && incoming().classId == existing().classId
+        && incoming().boardId == existing().boardId
+        && incoming().subjectId == existing().subjectId
+        && incoming().partId == existing().partId
+        && incoming().chapterId == existing().chapterId
+        && incoming().sectionType == existing().sectionType
+        && incoming().contributorId == existing().contributorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          isAdmin() ||
+          (
+            existing().contributorId == request.auth.uid
+            && incoming().version >= existing().version
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'content',
+              'sourceReferences',
+              'sourceLimitationNote',
+              'modelUsed',
+              'modelLabel',
+              'modelTaskRole',
+              'status',
+              'verificationStatus',
+              'verificationSummary',
+              'verificationScore',
+              'verifierModelLabel',
+              'version',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            existing().status != 'VERIFIED'
+            && incoming().version >= existing().version
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'content',
+              'sourceReferences',
+              'sourceLimitationNote',
+              'modelUsed',
+              'modelLabel',
+              'modelTaskRole',
+              'status',
+              'verificationStatus',
+              'verificationSummary',
+              'verificationScore',
+              'verifierModelLabel',
+              'version',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(sectionId)
+        && (existing().contributorId == request.auth.uid || isAdmin());
     }
   }
 }

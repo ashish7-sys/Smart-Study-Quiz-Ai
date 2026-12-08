@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Bookmark,
   Check,
   CheckCircle2,
@@ -36,6 +37,7 @@ interface SidebarProps {
   onSelectQuiz: (quizId: string) => void;
   onViewPerformance: (quizId: string) => void;
   onOpenMyQuizzes: () => void;
+  onOpenSubjects?: () => void;
   onOpenAnalytics: () => void;
   onOpenWeakBank: () => void;
   onOpenFlashcards: () => void;
@@ -71,6 +73,7 @@ export function Sidebar({
   onSelectQuiz,
   onViewPerformance,
   onOpenMyQuizzes,
+  onOpenSubjects,
   onOpenAnalytics,
   onOpenWeakBank,
   onOpenFlashcards,
@@ -239,6 +242,26 @@ export function Sidebar({
             <span>Home Dashboard</span>
           </span>
         </button>
+
+        {onOpenSubjects && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSubjects();
+              onCloseMobile();
+            }}
+            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-semibold transition-all ${
+              activeTab === 'subjects'
+                ? 'btn-selected-red-glow'
+                : 'text-slate-700 hover:bg-slate-200/60 dark:text-fuchsia-100/90 dark:hover:bg-purple-900/30'
+            }`}
+          >
+            <span className="flex items-center gap-2 whitespace-nowrap">
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-fuchsia-400" aria-hidden="true" />
+              <span>Subjects & Chapters</span>
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

@@ -1,18 +1,59 @@
 /**
  * Robust video link extraction & canonicalization utilities for both Web browsers
- * and Android WebView (handles YouTube mobile Share text with titles, protocol-less
- * URLs, shorts/live/embed/m.youtube links, and invisible clipboard characters).
+ * and Android WebView (handles manual pastes, keyboard clipboard chips, YouTube
+ * mobile Share text with titles/stripped newlines, glued URLs when pasting into a
+ * non-empty box, protocol-less URLs, shorts/live/embed/attribution links, and
+ * invisible clipboard characters).
  */
 
 const YOUTUBE_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 
+function cleanTrailingPunctuation(url: string): string {
+  return url.replace(/[),.;\]}'"`]+$/, '').trim();
+}
+
 /**
- * Extracts the first http(s) or YouTube URL from arbitrary pasted/shared text.
- * Examples handled:
- * - "https://youtu.be/abc123def45?si=xyz"
- * - "Class 12 Physics One Shot 🔥 https://youtu.be/abc123def45?si=xyz"
- * - "youtu.be/abc123def45"
- * - "m.youtube.com/watch?v=abc123def45&feature=shared"
+ * Splits a string so glued URLs like "Titlehttps://youtu.be/AAAhttps://youtu.be/BBB"
+ * become separate candidate tokens cleanly.
+ */
+function findAllHttpUrls(text: string): string[] {
+  const normalized = text
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .replace(/(https?:\/\/)/gi, ' $1')
+    .trim();
+  if (!normalized) return [];
+
+  const matches = normalized.match(/https?:\/\/[^\s<>"'`]+/gi) ?? [];
+  const results: string[] = [];
+  for (const m of matches) {
+    const cleaned = cleanTrailingPunctuation(m);
+    if (cleaned) results.push(cleaned);
+  }
+  return results;
+}
+
+function findAllBareYouTubeUrls(text: string): string[] {
+  const normalized = text
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .replace(/(https?:\/\/)/gi, ' $1')
+    .replace(/https?:\/\/[^\s<>"'`]+/gi, ' ')
+    .replace(/((?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\/)/gi, ' $1')
+    .trim();
+  if (!normalized) return [];
+
+  const matches =
+    normalized.match(
+      /(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\/[^\s<>"'`]+/gi
+    ) ?? [];
+  return matches.map((m) => `https://${cleanTrailingPunctuation(m)}`).filter(Boolean);
+}
+
+/**
+ * Extracts a clean http(s) or YouTube URL from arbitrary pasted/shared/typed text.
+ * When multiple URLs exist (for example, a user manually pasted a new link into an
+ * input box that already had an old link), prefers the LAST valid YouTube / http(s) URL.
  */
 export function extractVideoUrlFromText(raw: string): string {
   if (!raw) return '';
@@ -22,22 +63,31 @@ export function extractVideoUrlFromText(raw: string): string {
     .trim();
   if (!cleaned) return '';
 
-  // 1. Direct http(s) URL anywhere inside shared text
-  const httpMatch = cleaned.match(/https?:\/\/[^\s<>"'`]+/i);
-  if (httpMatch && httpMatch[0]) {
-    return httpMatch[0].replace(/[),.;\]}'"]+$/, '');
+  // 1. Direct http(s) URLs anywhere inside pasted/shared text (handles glued URLs!)
+  const httpUrls = findAllHttpUrls(cleaned);
+  if (httpUrls.length > 0) {
+    // Prefer the LAST YouTube URL if multiple exist (newly pasted link)
+    for (let i = httpUrls.length - 1; i >= 0; i -= 1) {
+      if (extractYouTubeIdFromSingleCandidate(httpUrls[i])) {
+        return httpUrls[i];
+      }
+    }
+    return httpUrls[httpUrls.length - 1];
   }
 
-  // 2. Protocol-less YouTube or www link anywhere inside shared text
-  const bareMatch = cleaned.match(
-    /(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\/[^\s<>"'`]+|www\.[^\s<>"'`]+\.[a-z]{2,}[^\s<>"'`]*/i
-  );
-  if (bareMatch && bareMatch[0]) {
-    const bare = bareMatch[0].replace(/[),.;\]}'"]+$/, '');
-    return `https://${bare}`;
+  // 2. Protocol-less YouTube links anywhere inside shared text
+  const bareYtUrls = findAllBareYouTubeUrls(cleaned);
+  if (bareYtUrls.length > 0) {
+    return bareYtUrls[bareYtUrls.length - 1];
   }
 
-  // 3. Bare single-token domain/path like "lecture.example.com/video"
+  // 3. Protocol-less www. link
+  const wwwMatch = cleaned.match(/www\.[^\s<>"'`]+\.[a-z]{2,}[^\s<>"'`]*/i);
+  if (wwwMatch && wwwMatch[0]) {
+    return `https://${cleanTrailingPunctuation(wwwMatch[0])}`;
+  }
+
+  // 4. Bare single-token domain/path like "lecture.example.com/video"
   if (!/\s/.test(cleaned) && /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(cleaned)) {
     return `https://${cleaned}`;
   }
@@ -45,8 +95,65 @@ export function extractVideoUrlFromText(raw: string): string {
   return cleaned;
 }
 
-export function extractYouTubeVideoId(rawInput: string): string | null {
-  const candidate = extractVideoUrlFromText(rawInput);
+/**
+ * Resolves manual paste / IME commit / typing inside the video link input box.
+ * - If the user manually pastes a new link while an old link was already in the box
+ *   (causing glued text like "oldUrlnewUrl" or "newUrloldUrl"), automatically isolates
+ *   and returns ONLY the newly pasted link!
+ * - If the user pastes YouTube mobile Share text ("Title https://youtu.be/..."),
+ *   automatically extracts the clean URL so the lecture preview appears immediately!
+ * - If the user is simply typing or deleting characters, preserves their exact edit.
+ */
+export function resolveManualVideoInputChange(nextRaw: string, prevRaw: string): string {
+  if (!nextRaw) return '';
+  const prevClean = (prevRaw || '').trim();
+  const nextClean = nextRaw.trim();
+  if (!nextClean) return nextRaw;
+
+  const httpUrls = findAllHttpUrls(nextClean);
+  const bareYtUrls = findAllBareYouTubeUrls(nextClean);
+  const allUrls = [...httpUrls, ...bareYtUrls];
+
+  // Case 1: Multiple URLs present (user pasted a new link without clearing the old one!)
+  if (allUrls.length >= 2) {
+    const prevExtracted = extractVideoUrlFromText(prevClean);
+    const prevYtId = prevExtracted ? extractYouTubeIdFromSingleCandidate(prevExtracted) : null;
+
+    // Pick the URL that is DIFFERENT from the previous one
+    for (let i = allUrls.length - 1; i >= 0; i -= 1) {
+      const candidate = allUrls[i];
+      const candYtId = extractYouTubeIdFromSingleCandidate(candidate);
+      if (prevYtId && candYtId && candYtId !== prevYtId) {
+        return candidate;
+      }
+      if (prevExtracted && candidate.toLowerCase() !== prevExtracted.toLowerCase()) {
+        return candidate;
+      }
+    }
+    return allUrls[allUrls.length - 1];
+  }
+
+  // Case 2: Pasted YouTube Share text with extra title/emojis/text around a valid URL
+  const charJump = nextRaw.length - (prevRaw || '').length;
+  if (allUrls.length === 1 && charJump >= 6) {
+    const onlyUrl = allUrls[0];
+    if (onlyUrl !== nextClean && isValidVideoHttpUrl(onlyUrl)) {
+      return onlyUrl;
+    }
+  }
+
+  // Case 3: Single URL pasted with leading/trailing spaces or invisible characters
+  if (charJump >= 8) {
+    const extracted = extractVideoUrlFromText(nextRaw);
+    if (extracted && isValidVideoHttpUrl(extracted) && extracted !== nextRaw) {
+      return extracted;
+    }
+  }
+
+  return nextRaw;
+}
+
+function extractYouTubeIdFromSingleCandidate(candidate: string): string | null {
   if (!candidate) return null;
 
   try {
@@ -65,6 +172,19 @@ export function extractYouTubeVideoId(rawInput: string): string | null {
       const v = parsed.searchParams.get('v')?.trim() ?? '';
       if (YOUTUBE_ID_REGEX.test(v)) return v;
 
+      // Handle youtube.com/attribution_link?u=%2Fwatch%3Fv%3DVIDEO_ID...
+      const uParam = parsed.searchParams.get('u');
+      if (uParam) {
+        try {
+          const decoded = decodeURIComponent(uParam);
+          const nested = new URL(decoded, 'https://www.youtube.com');
+          const nestedV = nested.searchParams.get('v')?.trim() ?? '';
+          if (YOUTUBE_ID_REGEX.test(nestedV)) return nestedV;
+        } catch {
+          // ignore malformed attribution param
+        }
+      }
+
       const segs = parsed.pathname.split('/').filter(Boolean);
       if (
         segs.length >= 2 &&
@@ -78,13 +198,20 @@ export function extractYouTubeVideoId(rawInput: string): string | null {
     // Fallback regex checks below
   }
 
-  const regexFallback =
-    candidate.match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/|v\/))([a-zA-Z0-9_-]{11})/i);
+  const regexFallback = candidate.match(
+    /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/|v\/))([a-zA-Z0-9_-]{11})/i
+  );
   if (regexFallback && regexFallback[1] && YOUTUBE_ID_REGEX.test(regexFallback[1])) {
     return regexFallback[1];
   }
 
   return null;
+}
+
+export function extractYouTubeVideoId(rawInput: string): string | null {
+  const candidate = extractVideoUrlFromText(rawInput);
+  if (!candidate) return null;
+  return extractYouTubeIdFromSingleCandidate(candidate);
 }
 
 export function isValidVideoHttpUrl(rawInput: string): boolean {

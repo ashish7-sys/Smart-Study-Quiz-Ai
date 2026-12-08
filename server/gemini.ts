@@ -10,12 +10,22 @@ import type {
   AiModelRuntimeInfo,
   AiPoolRuntimeInfo,
   AiRouterSettings,
+  ChapterAiContext,
   ModelPoolId,
   SourceType,
 } from '../src/types.ts';
 import { getAppSettings, type IncomingQuestionDraft } from './store.ts';
 import { deduplicateQuestions } from '../src/utils/quizLogic.ts';
 import { formatMathAndChemistry } from '../src/utils/mathChemistryFormat.ts';
+import {
+  buildAntiRepetitionBlock,
+  detectWebAndExamIntent,
+  extractVerifiedWebSourcesFromResponse,
+  pickPredictionVariationAngle,
+  type QuizExamMode,
+  type VerifiedWebSource,
+} from '../src/utils/examIntelligence.ts';
+import { fetchLegalLiveWebContext } from './webSearch.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Extensible Multi-Model Registry (22 Free-Tier Models across 5 Pools)
@@ -81,45 +91,13 @@ export function isDisallowedModelId(modelId: string): boolean {
 }
 
 const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
-  // POOL A: VISION & QUIZ EXTRACTION (Universally reliable GA & public preview models FIRST)
-  {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: '10 RPM · 250K TPM · GA',
-    role: 'Primary fast & ultra-reliable vision/PDF/quiz model',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash Lite',
-    pool: 'vision_quiz',
-    quotaLabel: '15 RPM · 250K TPM · High Quota',
-    role: 'High-quota fast backup extractor',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-3-flash-preview',
-    label: 'Gemini 3 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: '10 RPM · 250K TPM · Preview',
-    role: 'Balanced Gemini 3 backup',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-3.1-flash-lite-preview',
-    label: 'Gemini 3.1 Flash Lite Preview',
-    pool: 'vision_quiz',
-    quotaLabel: '15 RPM · 250K TPM · Preview',
-    role: 'Fast Gemini 3.1 backup',
-    supportsJsonSchema: true,
-  },
+  // POOL A: VISION & QUIZ EXTRACTION (Active high-quota Gemini 3.5 / 3.1 / 3 / 4 models FIRST!)
   {
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash Lite',
     pool: 'vision_quiz',
     quotaLabel: '15 RPM · 250K TPM · 500 RPD',
-    role: 'Extended fast extractor',
+    role: 'Primary ultra-fast & reliable vision/PDF/quiz model',
     supportsJsonSchema: true,
   },
   {
@@ -127,16 +105,16 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     label: 'Gemini 3.1 Flash Lite',
     pool: 'vision_quiz',
     quotaLabel: '15 RPM · 250K TPM · 500 RPD',
-    role: 'Secondary extended extractor',
+    role: 'High-quota fast backup extractor',
     supportsJsonSchema: true,
     thinkingLevel: ThinkingLevel.MINIMAL,
   },
   {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
+    id: 'gemini-3-flash-preview',
+    label: 'Gemini 3 Flash',
     pool: 'vision_quiz',
-    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'High-accuracy / complex diagrams',
+    quotaLabel: '10 RPM · 250K TPM · Preview',
+    role: 'Balanced high-accuracy vision & quiz model',
     supportsJsonSchema: true,
   },
   {
@@ -144,7 +122,7 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     label: 'Gemini 3.6 Flash',
     pool: 'vision_quiz',
     quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'Accurate backup',
+    role: 'High-accuracy reasoning & diagrams',
     supportsJsonSchema: true,
   },
   {
@@ -152,9 +130,41 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     label: 'Gemini 4 Hydrogen',
     pool: 'vision_quiz',
     quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'Deep reasoning backup',
+    role: 'Deep reasoning & complex exam predictor',
     supportsJsonSchema: true,
     thinkingLevel: ThinkingLevel.LOW,
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    pool: 'vision_quiz',
+    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
+    role: 'High-accuracy / complex diagrams backup',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-3.1-flash-lite-preview',
+    label: 'Gemini 3.1 Flash Lite Preview',
+    pool: 'vision_quiz',
+    quotaLabel: '15 RPM · 250K TPM · Preview',
+    role: 'Fast Gemini 3.1 preview backup',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    pool: 'vision_quiz',
+    quotaLabel: 'Legacy GA Backup',
+    role: 'Legacy key fallback model',
+    supportsJsonSchema: true,
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash Lite',
+    pool: 'vision_quiz',
+    quotaLabel: 'Legacy High-Quota Backup',
+    role: 'Legacy key fast fallback',
+    supportsJsonSchema: true,
   },
 
   // POOL B: HIGH-QUOTA TEXT POOL (2 models, keep prompts compact <16K TPM)
@@ -289,28 +299,28 @@ const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 
 // Fast sub-2s multi-model order for quick questions, definitions & everyday chat
 const CHAT_FAST_MODEL_IDS = [
-  'gemini-2.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite-preview',
   'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
   'gemini-3.6-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.8-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
 ];
 
 // High-accuracy multi-model order for screen images, diagrams, math/science & board exam MCQs
 const CHAT_PREFERRED_MODEL_IDS = [
   'gemini-3-flash-preview',
-  'gemini-2.5-flash',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash-lite',
-  'gemini-3.6-flash',
-  'gemini-3.1-flash-lite-preview',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
 ];
 
 interface CooldownRecord {
@@ -713,6 +723,8 @@ export interface ExtractionResult {
   modelLabel: string;
   poolUsed: ModelPoolId;
   semanticDuplicatesRemoved?: number;
+  sources?: VerifiedWebSource[];
+  webGrounded?: boolean;
 }
 
 function buildStudentAcademicContext(studentClass?: string | null): string {
@@ -2163,11 +2175,40 @@ export interface AiChatHistoryTurn {
 export interface StudyAiChatInput {
   messages: AiChatHistoryTurn[];
   images?: StudyImageInput[];
+  extractedImageContext?: string;
   forceQuiz?: boolean;
   questionCount?: number;
   userName?: string | null;
   studentClass?: string | null;
   fastAssistantMode?: boolean;
+  avoidQuestions?: string[];
+  chapterContext?: ChapterAiContext | null;
+}
+
+function buildChapterStudyContextDirective(ctx?: ChapterAiContext | null): string {
+  if (!ctx || !ctx.chapterName?.trim()) return '';
+  const digestText = Array.isArray(ctx.sectionsDigest) && ctx.sectionsDigest.length > 0
+    ? ctx.sectionsDigest
+        .map((item) => `### ${item.title}\n${item.excerpt}`)
+        .join('\n\n')
+        .slice(0, 11_000)
+    : '';
+  const lines: string[] = [
+    'ACTIVE SUBJECTS CHAPTER CONTEXT (PRIORITIZE THIS EXACT CHAPTER):',
+    `- Class: ${ctx.classLabel}`,
+    `- Education Board: ${ctx.boardName}`,
+    `- Subject: ${ctx.subjectName}${ctx.partName ? ` · ${ctx.partName}` : ''}`,
+    `- Chapter ${ctx.chapterNumber}: ${ctx.chapterName}`,
+    ctx.textbookReference ? `- Textbook / Syllabus Reference: ${ctx.textbookReference}` : '',
+    ctx.syllabusTopics && ctx.syllabusTopics.length > 0
+      ? `- Official Syllabus Topics: ${ctx.syllabusTopics.join('; ')}`
+      : '',
+    digestText
+      ? `- Generated & Saved Chapter Learning Sections Digest:\n${digestText}`
+      : '',
+    '- CHAPTER TUTOR INSTRUCTIONS: Ground your answers specifically in this chapter and board syllabus. Explain tough concepts step by step, give relatable examples, derivations, or formulas where appropriate, and reply in the exact language/script the student uses (Hindi Devanagari, Hinglish, or English).',
+  ];
+  return lines.filter(Boolean).join('\n');
 }
 
 export interface StudyAiChatResult {
@@ -2175,9 +2216,144 @@ export interface StudyAiChatResult {
   reply: string;
   chatTitle?: string;
   extracted?: ExtractionResult;
+  sources?: VerifiedWebSource[];
+  webGrounded?: boolean;
   modelUsed: string;
   modelLabel: string;
   poolUsed: ModelPoolId;
+}
+
+const WEB_GROUNDING_MODEL_IDS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+];
+
+// Tracks temporary 429 quota block specifically for Gemini's paid googleSearch tool
+// so free-tier keys skip native search tool retries and use our legal live public web engine cleanly!
+let nativeGoogleSearchBlockedUntilMs = 0;
+
+function isNativeGoogleSearchToolAvailable(): boolean {
+  return Date.now() >= nativeGoogleSearchBlockedUntilMs;
+}
+
+function mergeVerifiedSources(
+  primary: VerifiedWebSource[],
+  secondary: VerifiedWebSource[]
+): VerifiedWebSource[] {
+  const seen = new Set<string>();
+  const merged: VerifiedWebSource[] = [];
+  for (const s of [...primary, ...secondary]) {
+    if (!s?.url) continue;
+    const key = s.url.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ title: s.title, url: key });
+    if (merged.length >= 6) break;
+  }
+  return merged;
+}
+
+/**
+ * Stage 1 of our 2-Stage Legal Web-Grounded Board Exam Predictor:
+ * Combines our zero-cost legal live public web engine (Official Indian Board Portals +
+ * Google News India Education RSS + Wikipedia OpenSearch) AND Gemini's native Google Search
+ * grounding (when available on the active API key). Never fails the caller on search 429!
+ */
+async function researchBoardExamTrendsWithGoogleSearch(params: {
+  queryContext: string;
+  boardName?: string | null;
+  studentClass?: string | null;
+  subject?: string | null;
+  chapter?: string | null;
+  examMode: QuizExamMode;
+  hasDirectUrl?: boolean;
+}): Promise<{ researchBrief: string; sources: VerifiedWebSource[]; webGrounded: boolean }> {
+  // Always gather fast, legal, zero-quota live web context & verified official portals first
+  const publicWeb = await fetchLegalLiveWebContext({
+    query: params.queryContext,
+    boardName: params.boardName,
+    studentClass: params.studentClass,
+    subject: params.subject,
+  });
+
+  if (isNativeGoogleSearchToolAvailable()) {
+    try {
+      const ai = getGeminiClient();
+      const boardLabel = params.boardName?.trim() || 'Indian Board / NCERT';
+      const modeObjective =
+        params.examMode === 'pyq_official'
+          ? 'Search official previous year question papers (last 5 years PYQs), official sample papers, and official board model sets.'
+          : 'Search official board model papers, latest exam blueprint/chapter weightage, and highest-frequency 5-year repeated VVI question trends to predict the most probable upcoming board exam questions.';
+
+      const researchPrompt = [
+        `You are an official Indian Board & Competitive Exam trend researcher with live Google Search access.`,
+        `Board / Exam: ${boardLabel}`,
+        params.studentClass ? `Class / Level: ${params.studentClass}` : '',
+        params.subject ? `Subject: ${params.subject}` : '',
+        params.chapter ? `Chapter / Scope: ${params.chapter}` : '',
+        `Student Request: ${params.queryContext.slice(0, 600)}`,
+        modeObjective,
+        `Output a compact, strictly factual bullet brief (max 220 words) listing:`,
+        `1. Exact official exam pattern & highest-weightage subtopics/chapters for this board/subject.`,
+        `2. Specific high-frequency PYQ / official model paper concepts, formulas, authors, reactions, or laws repeatedly asked in recent official papers.`,
+        `3. Official board portal name (only verified real facts — NEVER fabricate fake news or unverified dates).`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const tools = params.hasDirectUrl
+        ? [{ googleSearch: {} }, { urlContext: {} }]
+        : [{ googleSearch: {} }];
+
+      const candidates = orderEligibleModels('vision_quiz', undefined, WEB_GROUNDING_MODEL_IDS).slice(
+        0,
+        2
+      );
+
+      for (const spec of candidates) {
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: spec.id,
+              contents: researchPrompt,
+              config: { tools },
+            }),
+            10_000,
+            `${spec.id}-web-research`
+          );
+          const brief = (response.text ?? '').trim();
+          const geminiSources = extractVerifiedWebSourcesFromResponse(response);
+          if (brief.length > 40 || geminiSources.length > 0) {
+            return {
+              researchBrief: [brief, publicWeb.brief].filter(Boolean).join('\n\n').slice(0, 2600),
+              sources: mergeVerifiedSources(geminiSources, publicWeb.sources),
+              webGrounded: true,
+            };
+          }
+        } catch (err) {
+          if (isFatalAuthError(err)) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/429|resource_exhausted|quota/i.test(msg)) {
+            nativeGoogleSearchBlockedUntilMs = Date.now() + 10 * 60_000;
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      if (isFatalAuthError(err)) throw err;
+    }
+  }
+
+  return {
+    researchBrief: publicWeb.brief,
+    sources: publicWeb.sources,
+    webGrounded: publicWeb.webGrounded,
+  };
 }
 
 function sanitizeAiChatTitle(raw: string | undefined | null): string | undefined {
@@ -2277,9 +2453,10 @@ function detectQuizCreationIntent(latestText: string, forceQuiz?: boolean): {
   return { wantsQuiz, requestedCount };
 }
 
-function buildStructuredMultiTurnContents(
+export function buildStructuredMultiTurnContents(
   messages: AiChatHistoryTurn[],
-  images?: StudyImageInput[]
+  images?: StudyImageInput[],
+  extractedImageContext?: string
 ): Array<{
   role: 'user' | 'model';
   parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
@@ -2317,16 +2494,30 @@ function buildStructuredMultiTurnContents(
     },
   }));
 
+  const cleanExtractedContext =
+    typeof extractedImageContext === 'string' ? extractedImageContext.trim().slice(0, 60_000) : '';
+
   if (turns.length === 0 || turns[turns.length - 1].role !== 'user') {
+    const basePrompt = cleanExtractedContext
+      ? `Please analyze the attached image(s) and explain clearly.\n\n${cleanExtractedContext}`
+      : 'Please analyze the attached image(s) and explain clearly.';
     turns.push({
       role: 'user',
-      parts: [
-        ...imageParts,
-        { text: 'Please analyze the attached image(s) and explain clearly.' },
-      ],
+      parts: [...imageParts, { text: basePrompt }],
     });
-  } else if (imageParts.length > 0) {
-    turns[turns.length - 1].parts = [...imageParts, ...turns[turns.length - 1].parts];
+  } else {
+    if (imageParts.length > 0) {
+      turns[turns.length - 1].parts = [...imageParts, ...turns[turns.length - 1].parts];
+    }
+    if (cleanExtractedContext) {
+      const lastTurn = turns[turns.length - 1];
+      const lastPart = lastTurn.parts[lastTurn.parts.length - 1];
+      if (lastPart && 'text' in lastPart) {
+        lastPart.text = `${lastPart.text}\n\n${cleanExtractedContext}`;
+      } else {
+        lastTurn.parts.push({ text: cleanExtractedContext });
+      }
+    }
   }
 
   return turns;
@@ -2340,88 +2531,237 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
   const latestUserMessage = [...cleanMessages].reverse().find((m) => m.role === 'user');
   const latestText = latestUserMessage?.text.trim() ?? '';
   const hasImages = Boolean(input.images && input.images.length > 0);
+  const cleanExtractedImageContext =
+    typeof input.extractedImageContext === 'string'
+      ? input.extractedImageContext.trim().slice(0, 60_000)
+      : '';
+  const hasExtractedImageContext = cleanExtractedImageContext.length > 0;
 
-  if (!latestText && !hasImages) {
+  if (!latestText && !hasImages && !hasExtractedImageContext) {
     throw new Error('Please type a message or attach a photo to chat with StudyQuiz AI.');
   }
 
   const { wantsQuiz, requestedCount } = detectQuizCreationIntent(latestText, input.forceQuiz);
+  const webIntent = detectWebAndExamIntent(latestText);
   const effectiveCount =
     typeof input.questionCount === 'number' && Number.isFinite(input.questionCount)
       ? Math.min(MAX_QUIZ_QUESTIONS_PER_REQUEST, Math.max(1, Math.round(input.questionCount)))
       : requestedCount;
 
-  // Path 1: Student asked AI to create a quiz (supports any size from 1 up to 200 questions via chunked batching!)
+  // Path 1: Student asked AI to create a quiz (supports Normal Syllabus, Official PYQ, and Web-Grounded Board VVI Predictor up to 200 Qs!)
   if (wantsQuiz) {
     const contextSummary = cleanMessages
       .slice(-4)
       .map((m) => `${m.role === 'user' ? 'Student' : 'AI'}: ${m.text}`)
       .join('\n');
+    const avoidList = Array.isArray(input.avoidQuestions)
+      ? input.avoidQuestions.filter((q) => typeof q === 'string' && q.trim().length > 0).slice(0, 60)
+      : [];
+
+    let researchBrief = '';
+    let webSources: VerifiedWebSource[] = [];
+    let webGrounded = false;
+
+    // Stage 1: If Board Model / Prediction / Official PYQ / Web URL requested, run live Google Search research first!
+    if (webIntent.examMode !== 'normal' || webIntent.hasDirectUrl) {
+      const research = await researchBoardExamTrendsWithGoogleSearch({
+        queryContext: latestText,
+        boardName: webIntent.detectedBoard,
+        studentClass: input.studentClass,
+        examMode: webIntent.examMode === 'normal' ? 'board_prediction' : webIntent.examMode,
+        hasDirectUrl: webIntent.hasDirectUrl,
+      });
+      researchBrief = research.researchBrief;
+      webSources = research.sources;
+      webGrounded = research.webGrounded;
+    }
+
+    const predictionDirective =
+      webIntent.examMode === 'board_prediction'
+        ? [
+            `ADVANCED BOARD EXAM QUESTION PREDICTION MODE (${webIntent.detectedBoard || 'Board Exam'}):`,
+            `- Analyze official board blueprint, chapter weightage, official model sets, and 5-year PYQ repeat patterns to generate ONLY the highest-probability VVI predicted exam questions.`,
+            `- Prioritize questions with maximum real-exam match probability (exact textbook formulas, recurring MCQs, named authors/laws/reactions, official model-paper traps).`,
+            `- Mark genuinely high-probability predicted questions with importance: "high".`,
+            `- ${pickPredictionVariationAngle(avoidList.length)}`,
+          ].join('\n')
+        : webIntent.examMode === 'pyq_official'
+          ? [
+              `OFFICIAL PREVIOUS YEAR QUESTIONS (PYQ) & SAMPLE PAPER MODE (${webIntent.detectedBoard || 'Board Exam'}):`,
+              `- Generate authentic exam-level MCQs modeled closely on real official Previous Year Questions and Official Board Sample/Model Papers for this exact board & class.`,
+              `- Focus strictly on real syllabus-verified board exam questions (never invent fake facts or out-of-syllabus trivia).`,
+              `- ${pickPredictionVariationAngle(avoidList.length)}`,
+            ].join('\n')
+          : 'NORMAL SYLLABUS QUIZ MODE: Generate a well-balanced, clear, factually verified quiz across the requested topic/chapter.';
+
+    const antiRepetitionBlock = buildAntiRepetitionBlock(avoidList);
+
+    const chapterDirective = buildChapterStudyContextDirective(input.chapterContext);
 
     const extracted = await extractQuestionsWithGemini({
-      subject: 'General',
-      topicHint: latestText.slice(0, 100) || 'AI Chat Study Quiz',
-      sourceType: hasImages ? 'photo' : 'notes',
-      sourceLabel: hasImages ? 'AI Chat Photo' : 'StudyQuiz AI Chat',
-      studentClass: input.studentClass,
-      studyText: `Student quiz request:\n${latestText || 'Create exam-focused MCQs from the attached study image(s) in the exact same language as the image.'}\n\nRecent chat context:\n${contextSummary}\n\nIMPORTANT: Generate ${effectiveCount} high-quality, factually accurate multiple-choice questions on the requested subject/class/board/topic in the EXACT language of the source image/request (for example, write all questions and options in Hindi Devanagari when asked for Hindi subject or Bihar Board Hindi!).`,
+      subject: input.chapterContext?.subjectName
+        ? input.chapterContext.partName
+          ? `${input.chapterContext.subjectName} · ${input.chapterContext.partName}`
+          : input.chapterContext.subjectName
+        : 'General',
+      topicHint: input.chapterContext?.chapterName
+        ? `Ch ${input.chapterContext.chapterNumber}: ${input.chapterContext.chapterName} (${input.chapterContext.classLabel} ${input.chapterContext.boardName})`
+        : latestText.slice(0, 100) || 'AI Chat Study Quiz',
+      sourceType: hasImages || hasExtractedImageContext ? 'photo' : 'notes',
+      sourceLabel: input.chapterContext?.chapterName
+        ? `Subjects AI Chat · Ch ${input.chapterContext.chapterNumber}`
+        : webIntent.examMode === 'board_prediction'
+          ? `${webIntent.detectedBoard || 'Board'} VVI Predictor`
+          : webIntent.examMode === 'pyq_official'
+            ? `${webIntent.detectedBoard || 'Board'} Official PYQ`
+            : hasImages || hasExtractedImageContext
+              ? 'AI Chat Photo'
+              : 'StudyQuiz AI Chat',
+      studentClass: input.chapterContext
+        ? `${input.chapterContext.classLabel} (${input.chapterContext.boardName})`
+        : input.studentClass,
+      existingQuestions: avoidList,
+      studyText: [
+        `Student quiz request:\n${latestText || 'Create exam-focused MCQs from the attached study image(s) in the exact same language as the image.'}`,
+        cleanExtractedImageContext,
+        chapterDirective,
+        predictionDirective,
+        researchBrief ? `LIVE GOOGLE SEARCH BOARD/PYQ RESEARCH BRIEF:\n${researchBrief}` : '',
+        antiRepetitionBlock,
+        `Recent chat context:\n${contextSummary}`,
+        `IMPORTANT: Generate ${effectiveCount} high-quality, factually accurate, 100% FRESH multiple-choice questions on the requested subject/class/board/topic in the EXACT language of the source image/request (for example, write all questions and options in Hindi Devanagari when asked for Hindi subject or Bihar Board Hindi!).`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
       images: input.images,
       questionCount: effectiveCount,
     });
 
     const isHindiPrompt = /[\u0900-\u097F]/.test(latestText);
+    const modeTagEn =
+      webIntent.examMode === 'board_prediction'
+        ? `high-probability VVI predicted (${webIntent.detectedBoard || 'Board Model'}) `
+        : webIntent.examMode === 'pyq_official'
+          ? `official PYQ & sample-paper style (${webIntent.detectedBoard || 'Board Exam'}) `
+          : '';
+    const modeTagHi =
+      webIntent.examMode === 'board_prediction'
+        ? `अति-संभावित VVI Predicted (${webIntent.detectedBoard || 'बोर्ड मॉडल'}) `
+        : webIntent.examMode === 'pyq_official'
+          ? `आधिकारिक PYQ एवं सैंपल पेपर आधारित (${webIntent.detectedBoard || 'बोर्ड परीक्षा'}) `
+          : '';
+
     const reply = isHindiPrompt
-      ? `मैंने "${extracted.suggestedTitle}" (${extracted.detectedSubject}) विषय पर ${extracted.questions.length} प्रश्नों का क्विज़ तैयार कर दिया है और इसे आपके My Quizzes तथा Others' Quizzes में सेव कर दिया है। आप नीचे "Start CBT Quiz" बटन दबाकर अभी अभ्यास शुरू कर सकते हैं!`
-      : `I've created a ${extracted.questions.length}-question quiz on "${extracted.suggestedTitle}" (${extracted.detectedSubject}) and saved it to your My Quizzes library (and shared it for Others' Quizzes). Tap "Start CBT Quiz" below to begin right away!`;
+      ? `मैंने "${extracted.suggestedTitle}" (${extracted.detectedSubject}) पर ${extracted.questions.length} ${modeTagHi}प्रश्नों का नया क्विज़ तैयार कर दिया है और इसे आपके My Quizzes में सेव कर दिया है।${webSources.length > 0 ? ' नीचे Verified Official Sources भी दिए गए हैं।' : ''} आप "Start CBT Quiz" दबाकर अभी अभ्यास शुरू कर सकते हैं!`
+      : `I've created a fresh ${extracted.questions.length}-question ${modeTagEn}quiz on "${extracted.suggestedTitle}" (${extracted.detectedSubject}) and saved it to your My Quizzes library.${webSources.length > 0 ? ' Verified official web sources are attached below.' : ''} Tap "Start CBT Quiz" below to begin right away!`;
 
     return {
       mode: 'quiz',
       reply,
       chatTitle: sanitizeAiChatTitle(extracted.suggestedTitle) || `${extracted.detectedSubject} Quiz`,
       extracted,
+      sources: webSources.length > 0 ? webSources : undefined,
+      webGrounded: webGrounded || undefined,
       modelUsed: extracted.modelUsed,
       modelLabel: extracted.modelLabel,
       poolUsed: extracted.poolUsed,
     };
   }
 
-  // Path 2: Fast Multi-Model Hedged AI Chat (Complexity-Aware Routing + Staggered Parallel Racing!)
+  // Path 2: Fast Multi-Model Hedged AI Chat (with Dual-Tier Legal Live Web Grounding!)
   const studentLabel = input.userName?.trim() || 'Student';
   const fastAssistantMode = Boolean(input.fastAssistantMode);
+  const useWebGrounding = webIntent.needsWebSearch;
 
-  // Classify query complexity so simple prompts answer in ~1-2s while vision/STEM/exam doubts use strongest models
+  // Fetch legal live web context (Official Board Portals + Live Google News India RSS + Wikipedia + direct URL)
+  // in parallel-friendly <1.5s whenever the student asks for PYQs, links, official sample papers, dates, or board predictions!
+  const publicLiveWeb = useWebGrounding
+    ? await fetchLegalLiveWebContext({
+        query: latestText,
+        boardName: webIntent.detectedBoard,
+        studentClass: input.studentClass,
+      })
+    : { brief: '', sources: [], webGrounded: false };
+
+  const tryNativeGoogleSearchTool = useWebGrounding && isNativeGoogleSearchToolAvailable();
+
+  // Classify query complexity so simple prompts answer in ~1-2s while vision/STEM/web/exam doubts use strongest models
   const isComplexQuery =
     hasImages ||
+    hasExtractedImageContext ||
+    useWebGrounding ||
     latestText.length > 130 ||
     /\b(solve|prove|derive|calculate|equation|numerical|integral|differentiate|reaction|mechanism|mcq|option|explain in detail|step by step|diagram|physics|chemistry|biology|maths?|board|ncert|jee|neet|theorem|poem|chapter|author|summarize|summarise)\b|[=+\-*/^√∫∑πθ]|[\u0900-\u097F]{28,}/i.test(
       latestText
     );
 
+  const webGroundingDirective = useWebGrounding
+    ? [
+        'LEGAL LIVE INTERNET ACCESS (WEB GROUNDING ENABLED):',
+        '- You have real-time live internet verification for official Indian education board portals, official sample/model papers, PYQs, syllabus updates, and exam notices.',
+        '- ZERO FAKE NEWS / ZERO FAKE LINKS RULE: NEVER guess, hallucinate, or invent any unverified URL, fake exam date, or fake news. Only cite real verified URLs provided in the live web context or Google Search results below. If a direct individual PDF URL is not verified, clearly share the verified official board portal URL and exact navigation steps.',
+        publicLiveWeb.brief
+          ? `LIVE VERIFIED WEB & OFFICIAL PORTAL CONTEXT (USE THESE EXACT VERIFIED LINKS & FACTS):\n${publicLiveWeb.brief}`
+          : '',
+        webIntent.examMode === 'board_prediction'
+          ? '- ADVANCED EXAM PREDICTION ANALYSIS: Analyze 5-year board PYQ frequency, official model paper trends, and NCERT/State Board chapter weightage. Organize predicted questions cleanly into high-probability VVI tiers with short reasons why examiners repeatedly ask them.'
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
+  const chapterContextDirective = buildChapterStudyContextDirective(input.chapterContext);
+
   const systemInstruction = fastAssistantMode
     ? [
         `You are Hinata AI inside StudyQuiz AI, a fast, ultra-accurate, friendly study assistant helping ${studentLabel}.`,
         buildStudentAcademicContext(input.studentClass),
+        chapterContextDirective,
+        webGroundingDirective,
         RICH_FORMATTING_DIRECTIVE,
         'ANSWER STYLE: Reply directly in the exact same language/style as the student (English, Hindi Devanagari, or Hinglish). Keep answers clear, accurate, and well-structured without filler.',
         'If a screen capture or photo is attached, read all visible text/formulas/diagrams carefully and give the exact verified answer with crisp key steps.',
-      ].join('\n')
+      ]
+        .filter(Boolean)
+        .join('\n')
     : [
         `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
         buildStudentAcademicContext(input.studentClass),
+        chapterContextDirective,
+        webGroundingDirective,
         RICH_FORMATTING_DIRECTIVE,
-        'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, solve MCQs accurately with exact textbook/chapter/author citations when applicable, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
-        'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You CAN create quizzes of ANY size up to 200 questions (e.g., 5, 10, 25, 50, or 100 questions) in a single saved CBT quiz using automatic multi-batch generation, and save them directly to My Quizzes and Others\' Quizzes. Never claim you are limited to only 5 questions.',
+        'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, verify official board PYQs/sample papers/links via live web search when needed, predict high-yield board exam questions using PYQ trend analysis, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
+        'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You HAVE legal live internet grounding for verifying official PYQs, board sample papers, exam portals, and real-time study information. You CAN create quizzes of ANY size up to 200 questions (normal syllabus OR VVI Board Predictor / Official PYQ mode) and save them directly to My Quizzes.',
         'CONVERSATION RULE (CRITICAL): Always directly answer the user\'s LATEST question naturally in the SAME language/style they used (English, Hindi Devanagari, or Hinglish). NEVER simply repeat or translate your previous assistant message.',
-        'If the student uploads a photo of a textbook page, diagram, or handwritten question, read it carefully and answer directly.',
+        'If the student uploads photos (either directly or via an ATTACHED IMAGES CONTEXT block), read every extracted image item carefully in order and answer directly without echoing the raw context delimiters.',
         'CRITICAL ACCURACY CHECK: When given an MCQ or a poetic/literary line (like Hindi or English textbook poems/chapters), carefully check whether it comes from an NCERT or State Board textbook chapter (e.g. Bihar Board Godhuli, CBSE Kshitij/Kritika/Sparsh, UP Board, etc.) BEFORE answering. Never misclassify a textbook poem line as a generic proverb/idiom and never guess a wrong option with false confidence.',
-        'CHAT TITLE REQUIREMENT (MANDATORY): On the VERY FIRST LINE of your response, output a smart, specific 2-5 word topic title for this entire conversation wrapped strictly as [[CHAT_TITLE: Your Specific Topic Title]] (same language/script as the chat, e.g. [[CHAT_TITLE: Newton\'s Laws of Motion]] or [[CHAT_TITLE: प्रकाश संश्लेषण की प्रक्रिया]]). Do NOT simply copy the user\'s raw prompt words — summarize the actual topic concisely. Then put a blank line and write your normal helpful answer.',
-      ].join('\n');
+        'CHAT TITLE REQUIREMENT (MANDATORY): On the VERY FIRST LINE of your response, output a smart, specific 2-5 word topic title for this entire conversation wrapped strictly as [[CHAT_TITLE: Your Specific Topic Title]] (same language/script as the chat, e.g. [[CHAT_TITLE: Newton\'s Laws of Motion]] or [[CHAT_TITLE: बिहार बोर्ड मॉडल पेपर]]). Do NOT simply copy the user\'s raw prompt words — summarize the actual topic concisely. Then put a blank line and write your normal helpful answer.',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
-  const multiTurnContents = buildStructuredMultiTurnContents(cleanMessages, input.images);
-  const preferredOrder = isComplexQuery ? CHAT_PREFERRED_MODEL_IDS : CHAT_FAST_MODEL_IDS;
+  const multiTurnContents = buildStructuredMultiTurnContents(
+    cleanMessages,
+    input.images,
+    cleanExtractedImageContext
+  );
+  const preferredOrder = useWebGrounding
+    ? WEB_GROUNDING_MODEL_IDS
+    : isComplexQuery
+      ? CHAT_PREFERRED_MODEL_IDS
+      : CHAT_FAST_MODEL_IDS;
 
-  const buildChatModelConfig = (spec: RegisteredModelSpec): Record<string, unknown> => {
+  const buildChatModelConfig = (
+    spec: RegisteredModelSpec,
+    includeNativeSearchTools: boolean
+  ): Record<string, unknown> => {
     const config: Record<string, unknown> = { systemInstruction };
+    if (includeNativeSearchTools) {
+      config.tools = webIntent.hasDirectUrl
+        ? [{ googleSearch: {} }, { urlContext: {} }]
+        : [{ googleSearch: {} }];
+    }
     if (/^gemini-4-/i.test(spec.id)) {
       // Gemini 4 models strictly require thinkingLevel (LOW/MEDIUM/HIGH/XHIGH), never MINIMAL or thinkingBudget
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -2432,24 +2772,32 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     } else if (/^gemini-3/i.test(spec.id)) {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     } else if (/^gemini-2\.5-flash/i.test(spec.id)) {
-      // Cap/disable hidden thinking tokens on 2.5 Flash so replies return in ~1-2.5s instead of 8-12s
-      config.thinkingConfig = { thinkingBudget: isComplexQuery ? 384 : 0 };
+      config.thinkingConfig = { thinkingBudget: isComplexQuery && !useWebGrounding ? 384 : 0 };
     } else if (spec.thinkingLevel) {
       config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
     }
     return config;
   };
 
+  interface ChatModelReplyPayload {
+    text: string;
+    sources: VerifiedWebSource[];
+    webGrounded: boolean;
+  }
+
+  const chatTimeoutMs = useWebGrounding ? 20_000 : CHAT_TIMEOUT_MS;
+
   const routingSteps: Array<{
     pool: ModelPoolId;
     priorityIds?: string[];
-    execute: (spec: RegisteredModelSpec) => Promise<string>;
+    execute: (spec: RegisteredModelSpec) => Promise<ChatModelReplyPayload>;
   }> = [
     {
       pool: 'vision_quiz',
       priorityIds: preferredOrder,
       execute: async (spec) => {
-        const config = buildChatModelConfig(spec);
+        const useToolsNow = tryNativeGoogleSearchTool && isNativeGoogleSearchToolAvailable();
+        const config = buildChatModelConfig(spec, useToolsNow);
         try {
           const response = await withTimeout(
             ai.models.generateContent({
@@ -2457,14 +2805,48 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
               contents: multiTurnContents,
               config,
             }),
-            CHAT_TIMEOUT_MS,
+            chatTimeoutMs,
             spec.id
           );
           const text = (response.text ?? '').trim();
           if (!text) throw new Error(`${spec.id} returned an empty chat reply.`);
-          return text;
+          const geminiSources = useToolsNow ? extractVerifiedWebSourcesFromResponse(response) : [];
+          const mergedSources = mergeVerifiedSources(geminiSources, publicLiveWeb.sources);
+          return {
+            text,
+            sources: mergedSources,
+            webGrounded: Boolean(useToolsNow || publicLiveWeb.webGrounded),
+          };
         } catch (primaryErr) {
           const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          const isSearchQuotaOrToolErr =
+            useToolsNow && /429|resource_exhausted|quota|url_context|tool|search|400/i.test(msg);
+
+          if (isSearchQuotaOrToolErr) {
+            // Do NOT blame/cooldown the Gemini model when only Google Search tool quota is 0!
+            // Cache tool block for 10 min and immediately answer using our verified live public web context!
+            if (/429|resource_exhausted|quota/i.test(msg)) {
+              nativeGoogleSearchBlockedUntilMs = Date.now() + 10 * 60_000;
+            }
+            const cleanConfig = buildChatModelConfig(spec, false);
+            const fallbackResp = await withTimeout(
+              ai.models.generateContent({
+                model: spec.id,
+                contents: multiTurnContents,
+                config: cleanConfig,
+              }),
+              chatTimeoutMs,
+              `${spec.id}-liveweb-fallback`
+            );
+            const fallbackText = (fallbackResp.text ?? '').trim();
+            if (!fallbackText) throw primaryErr;
+            return {
+              text: fallbackText,
+              sources: publicLiveWeb.sources,
+              webGrounded: publicLiveWeb.webGrounded,
+            };
+          }
+
           if (config.thinkingConfig && /thinking|invalid_argument|400/i.test(msg)) {
             const fallbackResp = await withTimeout(
               ai.models.generateContent({
@@ -2472,12 +2854,16 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
                 contents: multiTurnContents,
                 config: { systemInstruction },
               }),
-              CHAT_TIMEOUT_MS,
+              chatTimeoutMs,
               spec.id
             );
             const fallbackText = (fallbackResp.text ?? '').trim();
             if (!fallbackText) throw primaryErr;
-            return fallbackText;
+            return {
+              text: fallbackText,
+              sources: publicLiveWeb.sources,
+              webGrounded: publicLiveWeb.webGrounded,
+            };
           }
           throw primaryErr;
         }
@@ -2485,9 +2871,10 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     },
   ];
 
-  // Pool B (Gemma 4 31B & 26B — 30 RPM, 14.4K RPD) joins the multi-model race for compact text queries!
+  // Pool B (Gemma 4 31B & 26B — 30 RPM, 14.4K RPD) joins the multi-model race for compact text queries
+  // (Even on web-grounded queries when native search tool is unavailable, Gemma can ground on publicLiveWeb.brief!)
   const approxTextLength = cleanMessages.reduce((acc, m) => acc + m.text.length, 0);
-  if (!hasImages && approxTextLength < 20000) {
+  if (!hasImages && !tryNativeGoogleSearchTool && approxTextLength < 18000) {
     routingSteps.push({
       pool: 'text_high_quota',
       execute: async (spec) => {
@@ -2509,26 +2896,42 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         );
         const text = (response.text ?? '').trim();
         if (!text) throw new Error(`${spec.id} returned an empty chat reply.`);
-        return text;
+        return {
+          text,
+          sources: publicLiveWeb.sources,
+          webGrounded: publicLiveWeb.webGrounded,
+        };
       },
     });
   }
 
-  const routed = await runHedgedAcrossPools<string>(
+  const routed = await runHedgedAcrossPools<ChatModelReplyPayload>(
     routingSteps,
-    fastAssistantMode ? 1_900 : CHAT_HEDGE_DELAY_MS,
-    3
+    useWebGrounding ? 3_500 : fastAssistantMode ? 1_900 : CHAT_HEDGE_DELAY_MS,
+    useWebGrounding ? 2 : 3
   );
-  const { chatTitle: taggedTitle, cleanReply } = extractAiChatTitleTag(routed.result);
+  const { chatTitle: taggedTitle, cleanReply } = extractAiChatTitleTag(routed.result.text);
   let resolvedTitle = taggedTitle;
   if (!fastAssistantMode && !resolvedTitle && cleanMessages.length <= 4) {
     resolvedTitle = await generateFallbackChatTitle(ai, latestText, cleanReply);
   }
 
+  let finalReply = formatMathAndChemistry(cleanReply);
+  // On Hinata native Android popup (fastAssistantMode), append top verified sources inline so students see real links
+  if (fastAssistantMode && routed.result.sources.length > 0) {
+    const sourceLines = routed.result.sources
+      .slice(0, 3)
+      .map((s) => `- **${s.title}**: ${s.url}`)
+      .join('\n');
+    finalReply = `${finalReply}\n\n**Verified Sources:**\n${sourceLines}`;
+  }
+
   return {
     mode: 'chat',
-    reply: formatMathAndChemistry(cleanReply),
+    reply: finalReply,
     chatTitle: resolvedTitle,
+    sources: routed.result.sources.length > 0 ? routed.result.sources : undefined,
+    webGrounded: routed.result.webGrounded || undefined,
     modelUsed: routed.modelUsed,
     modelLabel: routed.modelLabel,
     poolUsed: routed.poolUsed,
@@ -2803,12 +3206,24 @@ export async function generateStructuredQuizWithGemini(input: {
   questionCount: number;
   availableChapters?: string[];
   languageHint?: string;
+  examMode?: QuizExamMode;
+  boardName?: string;
+  avoidQuestions?: string[];
 }): Promise<ExtractionResult> {
   const cleanSubject = input.subject.trim() || 'General Knowledge';
   const cleanClass = input.studentClass.trim() || 'Class 10';
   const cleanChapter = input.chapter.trim() || 'All Chapters';
   const count = Math.min(100, Math.max(1, Math.round(input.questionCount || 10)));
   const isAllChapters = /^all\s+chapters?$/i.test(cleanChapter);
+  const examMode: QuizExamMode =
+    input.examMode === 'board_prediction' || input.examMode === 'pyq_official'
+      ? input.examMode
+      : 'normal';
+  const cleanBoard = (input.boardName || '').trim();
+  const effectiveBoard = cleanBoard && !/^auto/i.test(cleanBoard) ? cleanBoard : 'NCERT / Indian Board';
+  const avoidList = Array.isArray(input.avoidQuestions)
+    ? input.avoidQuestions.filter((q) => typeof q === 'string' && q.trim().length > 0).slice(0, 60)
+    : [];
 
   const cleanLanguage = (input.languageHint || '').trim();
   const isHindiSubject =
@@ -2834,15 +3249,63 @@ export async function generateStructuredQuizWithGemini(input: {
         ? 'Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards strictly in clear, exam-grade English.'
         : `Language (STRICT): Write ALL questions, all 4 options, explanations, hints, and flashcards strictly in natural, accurate ${effectiveLanguage} (using its standard script and exam terminology).`;
 
+  let researchBrief = '';
+  let webSources: VerifiedWebSource[] = [];
+  let webGrounded = false;
+
+  // Stage 1: For Board Model / VVI Predictor or Official PYQ mode, run live Google Search trend research first!
+  if (examMode !== 'normal') {
+    const research = await researchBoardExamTrendsWithGoogleSearch({
+      queryContext: `${effectiveBoard} ${cleanClass} ${cleanSubject} ${cleanChapter} ${
+        examMode === 'pyq_official'
+          ? 'official previous year question paper PYQ sample paper'
+          : 'official model paper blueprint high weightage VVI predicted questions'
+      }`,
+      boardName: effectiveBoard,
+      studentClass: cleanClass,
+      subject: cleanSubject,
+      chapter: cleanChapter,
+      examMode,
+    });
+    researchBrief = research.researchBrief;
+    webSources = research.sources;
+    webGrounded = research.webGrounded;
+  }
+
+  const modeDirective =
+    examMode === 'board_prediction'
+      ? [
+          `MODE: ADVANCED BOARD MODEL & VVI QUESTION PREDICTOR (${effectiveBoard})`,
+          `- Analyze official ${effectiveBoard} exam pattern, chapter weightage, official model papers, and 5-year PYQ repeat frequency.`,
+          `- Select ONLY the highest-probability VVI predicted questions that have the strongest chance of matching the real upcoming board exam.`,
+          `- Mark top predicted questions with importance: "high".`,
+          `- ${pickPredictionVariationAngle(avoidList.length)}`,
+        ].join('\n')
+      : examMode === 'pyq_official'
+        ? [
+            `MODE: OFFICIAL PREVIOUS YEAR QUESTIONS (PYQ) & SAMPLE PAPER PRACTICE (${effectiveBoard})`,
+            `- Generate authentic exam-grade MCQs aligned strictly with real ${effectiveBoard} previous year board papers and official sample/model papers.`,
+            `- Match exact official exam phrasing, marking difficulty, and factual syllabus accuracy (zero fabricated out-of-syllabus questions).`,
+            `- ${pickPredictionVariationAngle(avoidList.length)}`,
+          ].join('\n')
+        : `Difficulty & Style: Match the exact academic level of ${cleanClass}. Include conceptual, formula/application, and important exam questions. Zero duplicate or paraphrased questions.`;
+
+  const antiRepetitionBlock = buildAntiRepetitionBlock(avoidList);
+
   const studyText = [
     `Generate a ${count}-question exam-ready multiple-choice quiz.`,
     `Subject: ${cleanSubject}`,
     `Class / Level: ${cleanClass}`,
+    examMode !== 'normal' ? `Target Board / Exam: ${effectiveBoard}` : '',
     chapterScopeLine,
     languageDirective,
-    `Difficulty & Style: Match the exact academic level of ${cleanClass}. Include conceptual, formula/application, and important exam questions. Zero duplicate or paraphrased questions.`,
+    modeDirective,
+    researchBrief ? `LIVE GOOGLE SEARCH OFFICIAL TREND RESEARCH:\n${researchBrief}` : '',
+    antiRepetitionBlock,
     `Provide objectively verified correct answers and crisp 1-2 sentence explanations for every question.`,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const result = await extractQuestionsWithGemini({
     subject: cleanSubject,
@@ -2850,8 +3313,14 @@ export async function generateStructuredQuizWithGemini(input: {
       ? `${cleanSubject} · ${cleanClass} (All Chapters)`
       : `${cleanChapter} · ${cleanClass}`,
     sourceType: 'notes',
-    sourceLabel: `${cleanClass} · ${cleanSubject} · ${cleanChapter}`,
+    sourceLabel:
+      examMode === 'board_prediction'
+        ? `${effectiveBoard} VVI Predictor · ${cleanSubject}`
+        : examMode === 'pyq_official'
+          ? `${effectiveBoard} Official PYQ · ${cleanSubject}`
+          : `${cleanClass} · ${cleanSubject} · ${cleanChapter}`,
     studyText,
+    existingQuestions: avoidList,
     questionCount: count,
     studentClass: cleanClass,
   });
@@ -2859,15 +3328,24 @@ export async function generateStructuredQuizWithGemini(input: {
   // Ensure selective flashcard tagging across the merged multi-batch quiz as well
   enforceSelectiveFlashcardsOnDrafts(result.questions);
 
+  const modeTitlePrefix =
+    examMode === 'board_prediction'
+      ? `${effectiveBoard} VVI Predictor · `
+      : examMode === 'pyq_official'
+        ? `${effectiveBoard} Official PYQ · `
+        : '';
+
   const fallbackTitle = isAllChapters
-    ? `${cleanSubject} (${cleanClass}) – Full Syllabus`
-    : `${cleanChapter} (${cleanClass})`;
+    ? `${modeTitlePrefix}${cleanSubject} (${cleanClass}) – Full Syllabus`
+    : `${modeTitlePrefix}${cleanChapter} (${cleanClass})`;
 
   return {
     ...result,
     suggestedTitle: fallbackTitle.slice(0, 110),
     detectedSubject: cleanSubject,
     detectedLanguage: effectiveLanguage,
+    sources: webSources.length > 0 ? webSources : undefined,
+    webGrounded: webGrounded || undefined,
   };
 }
 
@@ -2894,8 +3372,8 @@ export type VideoQuestionCountModeType =
 
 export const MAX_QUESTIONS_PER_VIDEO_QUIZ = 150;
 const MAX_TOTAL_VIDEO_QUESTIONS = 500;
-const LONG_VIDEO_SINGLE_PASS_LIMIT_SEC = 2700; // 45 minutes safely fits in 1 call
-const VIDEO_SEGMENT_DURATION_SEC = 2400; // 40-minute segments for multi-hour lectures (e.g. 7-hour marathon!)
+const LONG_VIDEO_SINGLE_PASS_LIMIT_SEC = 5400; // Up to 90 minutes analyzed in 1 fast pass (no timeout!)
+const VIDEO_SEGMENT_DURATION_SEC = 3600; // 60-minute segments for multi-hour marathon lectures
 const MAX_SUPPORTED_VIDEO_DURATION_SEC = 12 * 3600; // Up to 12 hours via segmented videoMetadata
 
 export interface VideoImportantQuestionDraft {
@@ -3095,11 +3573,51 @@ function splitQuestionsIntoQuizParts(
   return parts;
 }
 
+function escapeControlCharsInsideJsonStrings(raw: string): string {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inStr = true;
+      }
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function repairJsonText(raw: string): string {
-  // Fix trailing commas before } or ] and invalid backslash escapes (like LaTeX \frac, \theta, \sqrt)
-  return raw
+  // Strip BOM/zero-width chars, fix trailing commas before } or ], escape invalid LaTeX backslashes,
+  // and escape literal newlines/control characters inside JSON string values.
+  const cleaned = raw
+    .replace(/^\uFEFF/, '')
     .replace(/,\s*([}\]])/g, '$1')
     .replace(/\\(?!["\\/bfnrtu])/g, '\\\\');
+  return escapeControlCharsInsideJsonStrings(cleaned);
 }
 
 function salvageCompleteObjectsFromArrayField(
@@ -3182,6 +3700,16 @@ function parseVideoResponseJson(rawText: string): {
     }
   }
 
+  const grabStr = (key: string): string | undefined => {
+    const m = extracted.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
+    if (!m || !m[1]) return undefined;
+    try {
+      return JSON.parse(`"${m[1]}"`) as string;
+    } catch {
+      return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"');
+    }
+  };
+
   // Truncated JSON salvage: recover top-level string fields + every complete MCQ / importantQuestion object!
   const salvagedQuestions = salvageCompleteObjectsFromArrayField(extracted, [
     'questions',
@@ -3193,16 +3721,23 @@ function parseVideoResponseJson(rawText: string): {
     'importantQuestions',
     'important_questions',
   ]);
-  if (salvagedQuestions.length > 0 || salvagedImportant.length > 0) {
-    const grabStr = (key: string): string | undefined => {
-      const m = extracted.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
-      if (!m || !m[1]) return undefined;
-      try {
-        return JSON.parse(`"${m[1]}"`) as string;
-      } catch {
-        return m[1];
-      }
-    };
+
+  // Also salvage truncated markdownContent if a long explain/summarize JSON got cut off before closing quote!
+  let salvagedMarkdown = grabStr('markdownContent');
+  if (!salvagedMarkdown) {
+    const mdStart = extracted.match(/"markdownContent"\s*:\s*"([\s\S]+)$/);
+    if (mdStart && mdStart[1]) {
+      salvagedMarkdown = mdStart[1]
+        .replace(/"\s*}?\s*$/, '')
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+        .trim();
+    }
+  }
+
+  if (salvagedQuestions.length > 0 || salvagedImportant.length > 0 || salvagedMarkdown) {
     return {
       ok: true,
       data: {
@@ -3211,6 +3746,7 @@ function parseVideoResponseJson(rawText: string): {
         detectedLanguage: grabStr('detectedLanguage'),
         suggestedTitle: grabStr('suggestedTitle'),
         summary: grabStr('summary'),
+        markdownContent: salvagedMarkdown,
         questions: salvagedQuestions,
         importantQuestions: salvagedImportant,
       },
@@ -3489,21 +4025,18 @@ export async function analyzeVideoLinkWithGemini(input: {
           }
 
           if (videoId) {
-            const videoPartWithMeta: Record<string, unknown> = {
-              fileData: { fileUri: canonicalUrl },
-              videoMetadata: seg
-                ? {
-                    startOffset: `${seg.startSec}s`,
-                    endOffset: `${seg.endSec}s`,
-                    fps: 0.2,
-                  }
-                : {
-                    fps: 0.5,
-                  },
-            };
             const videoPartPlain: Record<string, unknown> = {
               fileData: { fileUri: canonicalUrl },
             };
+            const videoPartWithMeta: Record<string, unknown> = seg
+              ? {
+                  fileData: { fileUri: canonicalUrl },
+                  videoMetadata: {
+                    startOffset: `${seg.startSec}s`,
+                    endOffset: `${seg.endSec}s`,
+                  },
+                }
+              : videoPartPlain;
 
             const config: Record<string, unknown> = {
               responseMimeType: 'application/json',
@@ -3531,24 +4064,47 @@ export async function analyzeVideoLinkWithGemini(input: {
               return rawText;
             } catch (primaryErr) {
               const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-              if (/json|mime|thinking|invalid_argument|400|token|metadata/i.test(msg)) {
-                const fallbackParts = seg
-                  ? [videoPartWithMeta, { text: promptText }]
-                  : [videoPartPlain, { text: promptText }];
-                const fallbackRes = await withTimeout(
-                  ai.models.generateContent({
-                    model: spec.id,
-                    contents: { parts: fallbackParts } as Parameters<
-                      typeof ai.models.generateContent
-                    >[0]['contents'],
-                    config: { maxOutputTokens: 16384 },
-                  }),
-                  perCallTimeoutMs,
-                  `${spec.id} (YouTube fallback)`
-                );
-                const fallbackText = (fallbackRes.text ?? '').trim();
-                if (!fallbackText) throw primaryErr;
-                return fallbackText;
+              if (/json|mime|thinking|invalid_argument|400|token|metadata|payload|unsupported/i.test(msg)) {
+                // Fallback 1: Plain YouTube fileData without videoMetadata or responseMimeType
+                try {
+                  const fallbackRes = await withTimeout(
+                    ai.models.generateContent({
+                      model: spec.id,
+                      contents: { parts: [videoPartPlain, { text: promptText }] } as Parameters<
+                        typeof ai.models.generateContent
+                      >[0]['contents'],
+                      config: { maxOutputTokens: 16384 },
+                    }),
+                    perCallTimeoutMs,
+                    `${spec.id} (YouTube plain fallback)`
+                  );
+                  const fallbackText = (fallbackRes.text ?? '').trim();
+                  if (fallbackText) return fallbackText;
+                } catch {
+                  // Continue to URL-context + search fallback below
+                }
+
+                // Fallback 2: URL Context + Google Search grounded in YouTube URL & detected title
+                try {
+                  const urlFallbackRes = await withTimeout(
+                    ai.models.generateContent({
+                      model: spec.id,
+                      contents: `${promptText}\n\nYouTube Lecture URL: ${canonicalUrl}${
+                        ytMetaTitle ? `\nVideo Title: ${ytMetaTitle}` : ''
+                      }`,
+                      config: {
+                        tools: [{ urlContext: {} }, { googleSearch: {} }],
+                        maxOutputTokens: 16384,
+                      },
+                    }),
+                    perCallTimeoutMs,
+                    `${spec.id} (YouTube search fallback)`
+                  );
+                  const urlFallbackText = (urlFallbackRes.text ?? '').trim();
+                  if (urlFallbackText) return urlFallbackText;
+                } catch {
+                  // Throw original error so router advances cleanly to the next model
+                }
               }
               throw primaryErr;
             }

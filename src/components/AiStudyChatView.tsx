@@ -7,9 +7,11 @@ import {
   Camera,
   Check,
   Copy,
+  ExternalLink,
   FileQuestion,
   Globe,
   ImagePlus,
+  Languages,
   Loader2,
   Menu,
   MessageSquare,
@@ -20,9 +22,20 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { AiChatMessage, AiChatSession, QuizFile, StudyProfileStats } from '../types';
+import type {
+  AiChatMessage,
+  AiChatSession,
+  ChapterAiContext,
+  QuizFile,
+  StudyProfileStats,
+} from '../types';
 import { api } from '../services/api';
-import { compressImageFile, type CapturedImagePayload } from '../utils/mediaCapture';
+import {
+  compressChatImageFile,
+  extractImagesContextViaBackend,
+  MAX_CHAT_IMAGES,
+} from '../services/liveVisionClient';
+import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
 
 interface AiStudyChatViewProps {
@@ -38,28 +51,30 @@ interface AiStudyChatViewProps {
   onOpenQuiz: (quizId: string) => void;
   onBackHome: () => void;
   onOpenServerSettings?: () => void;
+  chapterContext?: ChapterAiContext | null;
+  onClearChapterContext?: () => void;
 }
 
 const STARTER_PROMPTS = [
+  {
+    title: 'Board VVI Predictor Quiz',
+    prompt: 'Bihar Board Class 10 Science ke most important VVI predicted questions ka 10-question quiz banao',
+    quizMode: true,
+  },
+  {
+    title: 'Official PYQ & Model Paper Links',
+    prompt: 'Bihar Board Class 10 official model paper aur previous year question paper website link do',
+    quizMode: false,
+  },
   {
     title: 'Explain a concept simply',
     prompt: "Explain Newton's three laws of motion with real-life examples in simple Hindi & English.",
     quizMode: false,
   },
   {
-    title: 'Create a 5-Q quiz',
-    prompt: 'Create a 5-question quiz on Photosynthesis',
-    quizMode: true,
-  },
-  {
     title: 'Quick exam revision notes',
     prompt: 'Give me crisp board-exam revision notes on Human Digestive System with key points.',
     quizMode: false,
-  },
-  {
-    title: 'Create a 6-Q Physics quiz',
-    prompt: 'Make a 6-question quiz on Electricity and Ohm’s Law',
-    quizMode: true,
   },
 ];
 
@@ -90,6 +105,8 @@ export function AiStudyChatView({
   onQuizCreated,
   onOpenQuiz,
   onBackHome,
+  chapterContext = null,
+  onClearChapterContext,
 }: AiStudyChatViewProps) {
   const [inputText, setInputText] = useState('');
   const [stagedImages, setStagedImages] = useState<CapturedImagePayload[]>([]);
@@ -97,6 +114,9 @@ export function AiStudyChatView({
   const [quizCount, setQuizCount] = useState(5);
   const [isSending, setIsSending] = useState(false);
   const [isPreparingImages, setIsPreparingImages] = useState(false);
+  const [imageProgressText, setImageProgressText] = useState<string | null>(null);
+  const [translateImageMode, setTranslateImageMode] = useState(false);
+  const [imageWarning, setImageWarning] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -123,7 +143,7 @@ export function AiStudyChatView({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSending]);
+  }, [messages, isSending, imageProgressText]);
 
   useEffect(() => {
     return () => {
@@ -134,11 +154,31 @@ export function AiStudyChatView({
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setLocalError(null);
+    setImageWarning(null);
+    const remainingSlots = Math.max(0, MAX_CHAT_IMAGES - stagedImages.length);
+    if (remainingSlots === 0) {
+      setLocalError(`Maximum ${MAX_CHAT_IMAGES} images allowed per message.`);
+      return;
+    }
     setIsPreparingImages(true);
     try {
-      const selected = Array.from(files).slice(0, 4);
-      const compressed = await Promise.all(selected.map((f) => compressImageFile(f)));
-      setStagedImages((prev) => [...prev, ...compressed].slice(0, 4));
+      const allSelected = Array.from(files);
+      if (allSelected.length > remainingSlots) {
+        setImageWarning(
+          `Only the first ${remainingSlots} image${remainingSlots > 1 ? 's were' : ' was'} added (limit: ${MAX_CHAT_IMAGES} per message).`
+        );
+      }
+      const selected = allSelected.slice(0, remainingSlots);
+      // Compress in gentle groups of 4 (1024px, JPEG 0.75) to stay memory-safe on mobile
+      const compressed: CapturedImagePayload[] = [];
+      for (let i = 0; i < selected.length; i += 4) {
+        const chunk = selected.slice(i, i + 4);
+        const batchResults = await Promise.all(
+          chunk.map((f) => compressChatImageFile(f, 1024, 0.75))
+        );
+        compressed.push(...batchResults);
+      }
+      setStagedImages((prev) => [...prev, ...compressed].slice(0, MAX_CHAT_IMAGES));
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Could not read image.');
     } finally {
@@ -214,11 +254,15 @@ export function AiStudyChatView({
     if ((!textToSend && imagesToSend.length === 0) || isSending) return;
 
     setLocalError(null);
+    setImageWarning(null);
+    const imgCount = imagesToSend.length;
     const displayUserText =
       textToSend ||
       (shouldForceQuiz
-        ? `Create a ${quizCount}-question Hindi quiz from this photo`
-        : 'Analyze this photo and explain it clearly');
+        ? `Create a ${quizCount}-question Hindi quiz from ${imgCount > 1 ? `these ${imgCount} photos` : 'this photo'}`
+        : translateImageMode && imgCount > 0
+          ? `Translate and explain ${imgCount > 1 ? `these ${imgCount} photos` : 'this photo'} clearly`
+          : `Analyze ${imgCount > 1 ? `these ${imgCount} photos` : 'this photo'} and explain clearly`);
 
     const userMsg: AiChatMessage = {
       id: `chat-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -243,15 +287,65 @@ export function AiStudyChatView({
         .slice(-12)
         .map((m) => ({ role: m.role, text: m.text }));
 
+      // Stage 1: Extract structured text from up to 20 compressed images via Backend Live API Vision (batches of 3)
+      let extractedImageContext: string | undefined;
+      let fallbackDirectImages: Array<{
+        mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+        data: string;
+        label?: string;
+      }> = [];
+
+      if (imagesToSend.length > 0) {
+        const verb = translateImageMode ? 'Translating' : 'Analyzing';
+        setImageProgressText(`${verb} images 1/${imagesToSend.length}...`);
+        try {
+          const extracted = await extractImagesContextViaBackend(
+            imagesToSend.map((img) => ({
+              mimeType: img.mimeType,
+              data: img.data,
+              label: img.label,
+            })),
+            (batchPayload) => api.extractChatImages(batchPayload),
+            {
+              isTranslateMode: translateImageMode,
+              onProgress: (done, total) => {
+                setImageProgressText(
+                  done < total
+                    ? `${verb} images ${Math.min(done + 1, total)}/${total}...`
+                    : `${translateImageMode ? 'Translated' : 'Analyzed'} all ${total}/${total} images · Thinking...`
+                );
+              },
+            }
+          );
+          extractedImageContext = extracted.contextBlock || undefined;
+          if (extracted.failedCount > 0) {
+            setImageWarning(
+              `${extracted.failedCount} of ${extracted.totalCount} image${extracted.totalCount > 1 ? 's' : ''} could not be read clearly; continuing with the rest.`
+            );
+          }
+        } catch (extractErr) {
+          // Graceful backward-compatibility fallback if an older backend doesn't have /api/ai-chat/extract-images yet (<=4 images)
+          const errMsg = extractErr instanceof Error ? extractErr.message : '';
+          if (imagesToSend.length <= 4 && /404|older version/i.test(errMsg)) {
+            fallbackDirectImages = imagesToSend.map((img) => ({
+              mimeType: img.mimeType,
+              data: img.data,
+              label: img.label,
+            }));
+          } else {
+            throw extractErr;
+          }
+        }
+      }
+
+      // Stage 2: Send text messages + extractedImageContext (images: []) to the main chat model
       const res = await api.sendAiChat({
         messages: apiMessages,
-        images: imagesToSend.map((img) => ({
-          mimeType: img.mimeType,
-          data: img.data,
-          label: img.label,
-        })),
+        images: fallbackDirectImages,
+        extractedImageContext,
         forceQuiz: shouldForceQuiz,
         questionCount: shouldForceQuiz ? quizCount : undefined,
+        chapterContext: chapterContext ?? undefined,
       });
 
       if (res.createdQuiz) {
@@ -264,6 +358,8 @@ export function AiStudyChatView({
         text: res.reply,
         chatTitle: res.chatTitle,
         createdQuiz: res.createdQuiz,
+        sources: res.sources,
+        webGrounded: res.webGrounded,
         modelUsed: res.modelUsed,
         modelLabel: res.modelLabel,
         timestamp: new Date().toISOString(),
@@ -289,6 +385,7 @@ export function AiStudyChatView({
         },
       ]);
     } finally {
+      setImageProgressText(null);
       setIsSending(false);
     }
   };
@@ -353,7 +450,7 @@ export function AiStudyChatView({
                 StudyQuiz AI Chat
               </h1>
               <p className="truncate text-[11px] text-slate-500 dark:text-indigo-200/70">
-                Ask doubts · Upload photos · Generate quizzes
+                Live Web Search · Official PYQs · Board VVI Quizzes
               </p>
             </div>
           </div>
@@ -522,12 +619,36 @@ export function AiStudyChatView({
                 </span>
               </h2>
               <p className="mt-1.5 text-sm text-slate-600 dark:text-indigo-200/80">
-                Ask any question, send a photo of your notes or math problem, or tell me to create a CBT quiz on any topic in any language.
+                Ask any doubt, search official Board PYQs &amp; verified links via live web access, upload notes/photos, or generate VVI predicted CBT quizzes.
               </p>
             </div>
 
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {STARTER_PROMPTS.map((item) => (
+              {(chapterContext
+                ? [
+                    {
+                      title: 'Explain this chapter simply',
+                      prompt: `Explain Chapter ${chapterContext.chapterNumber}: "${chapterContext.chapterName}" (${chapterContext.classLabel} ${chapterContext.boardName}) in very simple step-by-step language with real-life examples.`,
+                      quizMode: false,
+                    },
+                    {
+                      title: 'Most important exam questions',
+                      prompt: `Give me the most important board exam questions and crisp answers from Chapter ${chapterContext.chapterNumber}: "${chapterContext.chapterName}" (${chapterContext.boardName}).`,
+                      quizMode: false,
+                    },
+                    {
+                      title: 'Quick formula & revision summary',
+                      prompt: `Give me a quick 5-minute revision sheet with key definitions, formulas, and facts for "${chapterContext.chapterName}".`,
+                      quizMode: false,
+                    },
+                    {
+                      title: 'Create 10-Q chapter practice quiz',
+                      prompt: `Create a 10-question board exam MCQ quiz from Chapter ${chapterContext.chapterNumber}: "${chapterContext.chapterName}" (${chapterContext.classLabel} ${chapterContext.boardName}).`,
+                      quizMode: true,
+                    },
+                  ]
+                : STARTER_PROMPTS
+              ).map((item) => (
                 <button
                   key={item.title}
                   type="button"
@@ -575,14 +696,18 @@ export function AiStudyChatView({
                   >
                     {/* User Attached Photo Thumbnails */}
                     {msg.imagePreviews && msg.imagePreviews.length > 0 && (
-                      <div className="mb-2.5 flex flex-wrap gap-2">
+                      <div className="mb-2.5 flex flex-wrap gap-1.5">
                         {msg.imagePreviews.map((url, idx) => (
                           <img
                             key={`${msg.id}-img-${idx}`}
                             src={url}
                             alt={`Attached study photo ${idx + 1}`}
                             referrerPolicy="no-referrer"
-                            className="h-24 w-28 rounded-xl border border-white/25 object-cover"
+                            className={`rounded-xl border border-white/25 object-cover ${
+                              msg.imagePreviews && msg.imagePreviews.length > 4
+                                ? 'h-16 w-16 sm:h-20 sm:w-20'
+                                : 'h-24 w-28'
+                            }`}
                           />
                         ))}
                       </div>
@@ -637,7 +762,31 @@ export function AiStudyChatView({
                       </div>
                     )}
 
-                    {/* Assistant Utility Footer: Copy, Listen, Model Badge */}
+                    {/* Verified Live Google Search Sources (Zero Fake Links) */}
+                    {!isUser && !msg.isError && msg.sources && msg.sources.length > 0 && (
+                      <div className="mt-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-2.5 dark:border-cyan-400/25 dark:bg-cyan-950/25">
+                        <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 dark:text-cyan-300">
+                          <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Verified Web Sources ({msg.sources.length})</span>
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {msg.sources.map((src, sIdx) => (
+                            <a
+                              key={`${msg.id}-src-${sIdx}`}
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex max-w-full items-center gap-1 rounded-xl border border-emerald-500/30 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:border-cyan-400 hover:text-cyan-700 dark:border-cyan-400/25 dark:bg-[#17123f]/90 dark:text-indigo-100 dark:hover:border-cyan-300 dark:hover:text-cyan-200"
+                            >
+                              <span className="max-w-[200px] truncate">{src.title}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Assistant Utility Footer: Copy, Listen, Web Grounded & Model Badge */}
                     {!isUser && !msg.isError && (
                       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2 text-[11px] text-slate-500 dark:border-purple-500/20 dark:text-indigo-200/70">
                         <div className="flex items-center gap-1.5">
@@ -667,14 +816,22 @@ export function AiStudyChatView({
                           </button>
                         </div>
 
-                        {(msg.modelLabel || msg.modelUsed) && (
-                          <span
-                            title={msg.modelUsed}
-                            className="font-mono text-[10px] text-slate-400 dark:text-cyan-300/75"
-                          >
-                            {msg.modelLabel || msg.modelUsed}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {msg.webGrounded && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-cyan-500/15 dark:text-cyan-300">
+                              <Globe className="h-2.5 w-2.5" aria-hidden="true" />
+                              <span>Web Verified</span>
+                            </span>
+                          )}
+                          {(msg.modelLabel || msg.modelUsed) && (
+                            <span
+                              title={msg.modelUsed}
+                              className="font-mono text-[10px] text-slate-400 dark:text-cyan-300/75"
+                            >
+                              {msg.modelLabel || msg.modelUsed}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -690,11 +847,13 @@ export function AiStudyChatView({
                 <div className="flex items-center gap-2 rounded-3xl rounded-tl-lg border border-slate-200/80 bg-white/85 px-4 py-3 text-xs font-medium text-slate-600 dark:border-purple-500/25 dark:bg-[#130f34]/90 dark:text-indigo-200">
                   <Loader2 className="h-4 w-4 animate-spin text-cyan-400" aria-hidden="true" />
                   <span>
-                    {quizMode
-                      ? quizCount >= 25
-                        ? `Generating ${quizCount}-question CBT quiz in batches (takes ~15–25s)...`
-                        : `Generating ${quizCount}-question CBT quiz...`
-                      : 'StudyQuiz AI is thinking...'}
+                    {imageProgressText
+                      ? imageProgressText
+                      : quizMode
+                        ? quizCount >= 25
+                          ? `Generating ${quizCount}-question CBT quiz in batches (takes ~15–25s)...`
+                          : `Generating ${quizCount}-question CBT quiz...`
+                        : 'StudyQuiz AI is thinking...'}
                   </span>
                 </div>
               </div>
@@ -708,42 +867,100 @@ export function AiStudyChatView({
       {/* Bottom Gemini-Mobile-Style Composer */}
       <div className="shrink-0 border-t border-slate-200/80 bg-white/90 px-3 pt-2.5 pb-3 backdrop-blur-xl sm:px-5 dark:border-purple-500/20 dark:bg-[#09071d]/95">
         <div className="mx-auto max-w-3xl">
+          {chapterContext && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-2xl border border-fuchsia-400/40 bg-gradient-to-r from-purple-900/25 via-fuchsia-900/20 to-rose-900/20 px-3 py-2 text-xs dark:border-fuchsia-400/40 dark:bg-[#190e38]/90">
+              <div className="flex min-w-0 items-center gap-2">
+                <BookOpen className="h-4 w-4 shrink-0 text-fuchsia-500 dark:text-fuchsia-300" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="truncate font-bold text-slate-900 dark:text-white">
+                    Ch {chapterContext.chapterNumber}: {chapterContext.chapterName}
+                  </p>
+                  <p className="truncate text-[10px] text-slate-600 dark:text-indigo-200/75">
+                    {chapterContext.classLabel} · {chapterContext.boardName} · {chapterContext.subjectName}
+                    {chapterContext.partName ? ` · ${chapterContext.partName}` : ''}
+                  </p>
+                </div>
+              </div>
+              {onClearChapterContext && (
+                <button
+                  type="button"
+                  onClick={onClearChapterContext}
+                  aria-label="Clear chapter context"
+                  title="Clear chapter context"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:bg-white/10 dark:hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
           {localError && (
             <p className="mb-2 text-xs font-medium text-rose-600 dark:text-rose-300">{localError}</p>
           )}
 
-          {/* Staged Photos Preview */}
-          {stagedImages.length > 0 && (
-            <div className="mb-2.5 flex flex-wrap gap-2">
-              {stagedImages.map((img, idx) => (
-                <div
-                  key={`${img.label}-${idx}`}
-                  className="relative h-16 w-20 overflow-hidden rounded-xl border border-purple-400/40 bg-slate-100 dark:bg-[#141038]"
-                >
-                  <img
-                    src={img.previewUrl}
-                    alt={img.label}
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setStagedImages((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))
-                    }
-                    aria-label="Remove attached photo"
-                    className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-slate-950/80 text-white hover:bg-rose-600"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              ))}
+          {imageWarning && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+              <span>{imageWarning}</span>
+              <button
+                type="button"
+                onClick={() => setImageWarning(null)}
+                aria-label="Dismiss image warning"
+                className="shrink-0 rounded-md p-0.5 hover:bg-amber-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
-          {/* Quick Quiz Mode Toggle Bar */}
+          {/* Staged Photos Preview (up to 20 compressed images) */}
+          {stagedImages.length > 0 && (
+            <div className="mb-2.5 rounded-2xl border border-purple-500/25 bg-slate-100/75 p-2 dark:bg-[#110d30]/80">
+              <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold text-slate-600 dark:text-indigo-200">
+                <span>
+                  {stagedImages.length}/{MAX_CHAT_IMAGES} image{stagedImages.length > 1 ? 's' : ''} attached
+                </span>
+                {stagedImages.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setStagedImages([])}
+                    className="text-[11px] font-semibold text-rose-600 hover:underline dark:text-rose-300"
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+              <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+                {stagedImages.map((img, idx) => (
+                  <div
+                    key={`${img.label}-${idx}`}
+                    className="relative h-14 w-16 shrink-0 overflow-hidden rounded-xl border border-purple-400/40 bg-slate-100 dark:bg-[#141038]"
+                  >
+                    <img
+                      src={img.previewUrl}
+                      alt={img.label}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStagedImages((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))
+                      }
+                      aria-label="Remove attached photo"
+                      className="absolute top-0.5 right-0.5 flex h-4.5 w-4.5 items-center justify-center rounded-full bg-slate-950/80 text-white hover:bg-rose-600"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quick Quiz Mode & Optional Translate Image Text Toggle Bar */}
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setQuizMode((v) => !v)}
@@ -755,6 +972,21 @@ export function AiStudyChatView({
               >
                 <FileQuestion className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{quizMode ? 'Create Quiz Mode: ON' : 'Create Quiz'}</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={translateImageMode}
+                onClick={() => setTranslateImageMode((v) => !v)}
+                title="Extract and translate text from attached images"
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  translateImageMode
+                    ? 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 text-white shadow-[0_0_12px_rgba(192,38,211,0.35)]'
+                    : 'border border-slate-200 bg-slate-100 text-slate-600 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#141038] dark:text-indigo-200'
+                }`}
+              >
+                <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{translateImageMode ? 'Translate Image: ON' : 'Translate Image Text'}</span>
               </button>
 
               {quizMode && (
@@ -778,7 +1010,7 @@ export function AiStudyChatView({
             </div>
 
             {isPreparingImages && (
-              <span className="text-[11px] text-cyan-500">Compressing photo...</span>
+              <span className="text-[11px] text-cyan-500">Compressing photos...</span>
             )}
           </div>
 

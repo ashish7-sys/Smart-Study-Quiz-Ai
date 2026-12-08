@@ -21,9 +21,13 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  setLogLevel,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+
+// Silence non-fatal Firestore network timeout warnings in offline-first/sandboxed environments
+setLogLevel('error');
 import {
   isNativeAndroidGoogleAuthAvailable,
   nativeGoogleAuth,
@@ -479,7 +483,16 @@ export function formatFirebaseAuthError(error: unknown): {
 async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('the client is offline')), 2500);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+        (timer as { unref: () => void }).unref();
+      }
+    });
+    await Promise.race([
+      getDocFromServer(doc(db, 'test', 'connection')),
+      timeoutPromise,
+    ]);
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firestore currently in offline cache mode.');

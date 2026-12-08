@@ -1,10 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { AlertCircle, Bell, Check, Cloud, Loader2, Menu, X } from 'lucide-react';
+import { AlertCircle, Bell, BookOpen, Check, Cloud, Loader2, Menu, X } from 'lucide-react';
 import type {
   AiChatMessage,
   AiChatSession,
   AppSettings,
+  ChapterAiContext,
   ExtractionQueueItem,
   FriendChallenge,
   NotificationItem,
@@ -58,6 +59,7 @@ import {
   publishSharedQuizOnceToCloud,
   subscribeCloudMyQuizzes,
   subscribeCloudSharedQuizzes,
+  syncCloudChapterSection,
   syncMyQuizToCloud,
   unpublishSharedQuizFromCloud,
 } from './services/firestoreSync';
@@ -139,6 +141,9 @@ const SettingsView = lazy(() =>
 );
 const AiStudyChatView = lazy(() =>
   import('./components/AiStudyChatView').then((m) => ({ default: m.AiStudyChatView }))
+);
+const SubjectsWorkspace = lazy(() =>
+  import('./components/SubjectsWorkspace').then((m) => ({ default: m.SubjectsWorkspace }))
 );
 const AdminVaultModal = lazy(() =>
   import('./components/AdminVaultModal').then((m) => ({ default: m.AdminVaultModal }))
@@ -302,7 +307,9 @@ function StudyQuizMainApp() {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudMyQuizzes, setCloudMyQuizzes] = useState<QuizFile[]>([]);
   const [cloudSharedQuizzes, setCloudSharedQuizzes] = useState<QuizFile[]>([]);
+  const [serverSharedQuizzes, setServerSharedQuizzes] = useState<QuizFile[]>([]);
   const cloudMigratedUidRef = useRef<string | null>(null);
+  const publishedSharedSignatureRef = useRef<Set<string>>(new Set());
 
   const effectiveUid = firebaseUser?.uid ?? cachedSession?.uid ?? null;
   const effectiveCloudUser = useMemo<FirebaseUser | null>(() => {
@@ -330,6 +337,7 @@ function StudyQuizMainApp() {
   // Launch onto the futuristic mobile-first Home Page
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('home');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [activeChapterContext, setActiveChapterContext] = useState<ChapterAiContext | null>(null);
 
   // Quantum Prism Teleport controller for existing in-app screen transitions (never touches app launch splash)
   const [quantumActive, setQuantumActive] = useState(false);
@@ -1109,7 +1117,6 @@ function StudyQuizMainApp() {
     if (!authReady || !isCloudAuthenticated || !firebaseUser) return;
     let cancelled = false;
     let unsubMine: (() => void) | null = null;
-    let unsubShared: (() => void) | null = null;
 
     const initCloud = async () => {
       setCloudSyncing(true);
@@ -1156,16 +1163,6 @@ function StudyQuizMainApp() {
             if (!cancelled) setCloudError(err.message);
           }
         );
-
-        unsubShared = subscribeCloudSharedQuizzes(
-          firebaseUser,
-          (items) => {
-            if (!cancelled) setCloudSharedQuizzes(items);
-          },
-          (err) => {
-            if (!cancelled) setCloudError(err.message);
-          }
-        );
       } catch (err) {
         if (!cancelled) {
           setCloudError(
@@ -1182,10 +1179,111 @@ function StudyQuizMainApp() {
     return () => {
       cancelled = true;
       unsubMine?.();
-      unsubShared?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, isCloudAuthenticated, firebaseUser?.uid]);
+
+  // Global public sync (runs for ALL users — signed-in AND guests/fresh installs):
+  // 1) Live Firestore Others' Quizzes (50+ Q public quizzes)
+  // 2) Server shared community quizzes fallback/mirror
+  // 3) Built-in public/subjects-seed.json hydration so fresh installs already have generated chapters
+  useEffect(() => {
+    let cancelled = false;
+    void localOfflineStore.hydrateSubjectsSeedFromPublicJson();
+
+    const unsubShared = subscribeCloudSharedQuizzes(
+      isCloudAuthenticated ? firebaseUser : null,
+      (items) => {
+        if (!cancelled) setCloudSharedQuizzes(items);
+      },
+      () => {
+        // Non-blocking: serverSharedQuizzes and local cache remain active
+      }
+    );
+
+    const refreshServerShared = async () => {
+      const items = await api.listServerSharedQuizzes();
+      if (!cancelled) {
+        setServerSharedQuizzes(items);
+      }
+    };
+    void refreshServerShared();
+    const intervalId = window.setInterval(() => {
+      void refreshServerShared();
+    }, 60_000);
+
+    return () => {
+      cancelled = true;
+      unsubShared();
+      window.clearInterval(intervalId);
+    };
+  }, [firebaseUser, isCloudAuthenticated]);
+
+  // Quietly replicate newly generated global Subjects sections from backend into Firestore
+  // (rate-limited to max 8 unsynced sections per session tick to respect Firestore free-tier quota)
+  useEffect(() => {
+    if (!authReady || !isCloudAuthenticated || !firebaseUser) return;
+    let cancelled = false;
+
+    const replicateSubjectsToFirestore = async () => {
+      try {
+        const snapshot = await api.getSubjectsLibrarySnapshot({
+          boardId: 'bseb',
+          classId: 'class-10',
+          limit: 30,
+        });
+        if (cancelled || snapshot.sections.length === 0) return;
+
+        let syncedMap: Record<string, number> = {};
+        try {
+          syncedMap = JSON.parse(
+            window.localStorage.getItem('studyquiz_subj_cloud_synced_v1') || '{}'
+          ) as Record<string, number>;
+        } catch {
+          syncedMap = {};
+        }
+
+        const pending = snapshot.sections.filter(
+          (sec) => sec.content.trim().length >= 40 && (syncedMap[sec.id] ?? 0) < (sec.version || 1)
+        );
+        if (pending.length === 0) return;
+
+        let uploaded = 0;
+        for (const sec of pending.slice(0, 8)) {
+          if (cancelled) break;
+          await syncCloudChapterSection(firebaseUser, sec);
+          syncedMap[sec.id] = sec.version || 1;
+          uploaded += 1;
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+        if (uploaded > 0) {
+          try {
+            window.localStorage.setItem(
+              'studyquiz_subj_cloud_synced_v1',
+              JSON.stringify(syncedMap)
+            );
+          } catch {
+            // Ignore localStorage quota
+          }
+        }
+      } catch {
+        // Non-blocking background global sync
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void replicateSubjectsToFirestore();
+    }, 4500);
+    const periodicTimer = window.setInterval(() => {
+      void replicateSubjectsToFirestore();
+    }, 90_000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [authReady, isCloudAuthenticated, firebaseUser]);
 
   // Reset community notification baseline whenever account changes
   useEffect(() => {
@@ -1268,17 +1366,13 @@ function StudyQuizMainApp() {
     })();
   }, [authReady, isCloudAuthenticated, firebaseUser, loading, quizzes, settings.autoShareQuizzes, settings.theme, stats?.streakDays, stats?.studentClass, stats?.userName]);
 
-  // Merge cloud & local quizzes cleanly so My Quizzes and multi-user Others' Quizzes stay in sync
+  // Merge cloud, server, & local quizzes cleanly so My Quizzes and multi-user Others' Quizzes stay in sync on ALL devices
   const mergedQuizzes = useMemo<QuizFile[]>(() => {
-    if (!isCloudAuthenticated) {
-      return quizzes.filter(
-        (q) => !q.isCommunity || q.questions.length >= MIN_SHARED_QUIZ_QUESTIONS
-      );
-    }
-
     const myMap = new Map<string, QuizFile>();
-    for (const q of cloudMyQuizzes) {
-      myMap.set(q.id, q);
+    if (isCloudAuthenticated) {
+      for (const q of cloudMyQuizzes) {
+        myMap.set(q.id, q);
+      }
     }
     for (const q of quizzes) {
       if (q.isCommunity || q.isWeakPractice || q.sourceSummary === 'Weak Bank Generator') continue;
@@ -1297,12 +1391,12 @@ function StudyQuizMainApp() {
 
     const sharedSeen = new Set<string>();
     const communityList: QuizFile[] = [];
-    for (const q of cloudSharedQuizzes) {
+    for (const q of [...cloudSharedQuizzes, ...serverSharedQuizzes]) {
       if (q.questions.length < MIN_SHARED_QUIZ_QUESTIONS) continue;
       const key = q.contentFingerprint || q.id;
       if (sharedSeen.has(key)) continue;
       sharedSeen.add(key);
-      communityList.push(q);
+      communityList.push({ ...q, isCommunity: true, isShared: true });
     }
     for (const q of quizzes) {
       if (!q.isCommunity || q.questions.length < MIN_SHARED_QUIZ_QUESTIONS) continue;
@@ -1313,7 +1407,96 @@ function StudyQuizMainApp() {
     }
 
     return [...myList, ...communityList];
-  }, [cloudMyQuizzes, cloudSharedQuizzes, isCloudAuthenticated, quizzes]);
+  }, [cloudMyQuizzes, cloudSharedQuizzes, isCloudAuthenticated, quizzes, serverSharedQuizzes]);
+
+  // Reactive 50+ Q Auto-Publish Reconciliation:
+  // Whenever ANY personal quiz has >= 50 questions and sharing enabled (either created directly or grown across captures),
+  // ensure it is reliably published to BOTH Firestore /sharedQuizzes and backend /api/shared-quizzes for all other devices.
+  useEffect(() => {
+    if (loading) return;
+    const eligibleOwn = mergedQuizzes.filter(
+      (q) =>
+        !q.isCommunity &&
+        !q.isWeakPractice &&
+        q.sourceSummary !== 'Weak Bank Generator' &&
+        q.isShared &&
+        q.questions.length >= MIN_SHARED_QUIZ_QUESTIONS
+    );
+    if (eligibleOwn.length === 0) return;
+
+    const toPublish: QuizFile[] = [];
+    for (const q of eligibleOwn) {
+      const sig = `${q.id}:${q.questions.length}:${q.title}:${Boolean(isCloudAuthenticated && firebaseUser)}`;
+      if (publishedSharedSignatureRef.current.has(sig)) continue;
+      publishedSharedSignatureRef.current.add(sig);
+      toPublish.push(q);
+    }
+    if (toPublish.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const q of toPublish) {
+        if (cancelled) break;
+        const enriched: QuizFile = {
+          ...q,
+          authorName:
+            q.authorName && q.authorName !== 'You'
+              ? q.authorName
+              : stats?.userName || firebaseUser?.displayName || 'StudyQuiz Student',
+        };
+        const publishedServer = await api.publishServerSharedQuiz(enriched);
+        if (publishedServer && !cancelled) {
+          setServerSharedQuizzes((prev) => {
+            const existsIdx = prev.findIndex(
+              (item) =>
+                item.id === publishedServer.id ||
+                (publishedServer.contentFingerprint &&
+                  item.contentFingerprint === publishedServer.contentFingerprint)
+            );
+            if (existsIdx >= 0) {
+              const next = [...prev];
+              next[existsIdx] = { ...publishedServer, isCommunity: true, isShared: true };
+              return next;
+            }
+            return [{ ...publishedServer, isCommunity: true, isShared: true }, ...prev];
+          });
+        }
+        if (isCloudAuthenticated && firebaseUser && !cancelled) {
+          try {
+            await ensureCloudUserProfile(firebaseUser, {
+              userName: stats?.userName || firebaseUser.displayName,
+              studentClass: stats?.studentClass || 'All Classes',
+              streakDays: stats?.streakDays ?? 1,
+              theme: settings.theme,
+              autoShareQuizzes: settings.autoShareQuizzes,
+            });
+            await publishSharedQuizOnceToCloud(
+              firebaseUser,
+              enriched,
+              stats?.studentClass || 'All Classes',
+              stats?.userName
+            );
+          } catch {
+            // Keep server share active even if cloud publish encounters transient issue
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    firebaseUser,
+    isCloudAuthenticated,
+    loading,
+    mergedQuizzes,
+    settings.autoShareQuizzes,
+    settings.theme,
+    stats?.streakDays,
+    stats?.studentClass,
+    stats?.userName,
+  ]);
 
   // Recompute live dashboard/Weak Bank stats across merged cloud + local personal quizzes
   const effectiveStats = useMemo<StudyProfileStats | null>(() => {
@@ -1401,7 +1584,37 @@ function StudyQuizMainApp() {
 
   const pushQuizToCloud = useCallback(
     async (quiz: QuizFile, publishIfShared = true) => {
-      if (!isCloudAuthenticated || !firebaseUser || quiz.isCommunity || quiz.isWeakPractice) return;
+      if (quiz.isCommunity || quiz.isWeakPractice) return;
+      if (
+        publishIfShared &&
+        quiz.isShared &&
+        quiz.questions.length >= MIN_SHARED_QUIZ_QUESTIONS
+      ) {
+        const published = await api.publishServerSharedQuiz({
+          ...quiz,
+          authorName:
+            quiz.authorName && quiz.authorName !== 'You'
+              ? quiz.authorName
+              : stats?.userName || firebaseUser?.displayName || 'StudyQuiz Student',
+        });
+        if (published) {
+          setServerSharedQuizzes((prev) => {
+            const idx = prev.findIndex(
+              (item) =>
+                item.id === published.id ||
+                (published.contentFingerprint &&
+                  item.contentFingerprint === published.contentFingerprint)
+            );
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = { ...published, isCommunity: true, isShared: true };
+              return next;
+            }
+            return [{ ...published, isCommunity: true, isShared: true }, ...prev];
+          });
+        }
+      }
+      if (!isCloudAuthenticated || !firebaseUser) return;
       try {
         await ensureCloudUserProfile(firebaseUser, {
           userName: stats?.userName || firebaseUser.displayName,
@@ -3004,10 +3217,23 @@ function StudyQuizMainApp() {
         setCloudMyQuizzes((prev) => prev.map((q) => (q.id === quizId ? updatedQuiz! : q)));
       }
     }
-    if (updatedQuiz && isCloudAuthenticated && firebaseUser) {
-      void pushQuizToCloud(updatedQuiz, isShared);
-      if (!isShared) {
-        void unpublishSharedQuizFromCloud(firebaseUser, updatedQuiz).catch(() => {});
+    if (updatedQuiz) {
+      if (isShared) {
+        void pushQuizToCloud(updatedQuiz, true);
+      } else {
+        void api.unpublishServerSharedQuiz(updatedQuiz.contentFingerprint || updatedQuiz.id);
+        setServerSharedQuizzes((prev) =>
+          prev.filter(
+            (q) =>
+              q.id !== updatedQuiz!.id &&
+              (!updatedQuiz!.contentFingerprint ||
+                q.contentFingerprint !== updatedQuiz!.contentFingerprint)
+          )
+        );
+        if (isCloudAuthenticated && firebaseUser) {
+          void pushQuizToCloud(updatedQuiz, false);
+          void unpublishSharedQuizFromCloud(firebaseUser, updatedQuiz).catch(() => {});
+        }
       }
     }
   };
@@ -3027,6 +3253,16 @@ function StudyQuizMainApp() {
       }
       return next;
     });
+    if (existing && existing.isShared) {
+      void api.unpublishServerSharedQuiz(existing.contentFingerprint || existing.id);
+      setServerSharedQuizzes((prev) =>
+        prev.filter(
+          (q) =>
+            q.id !== existing.id &&
+            (!existing.contentFingerprint || q.contentFingerprint !== existing.contentFingerprint)
+        )
+      );
+    }
     if (isCloudAuthenticated && firebaseUser) {
       setCloudMyQuizzes((prev) => prev.filter((q) => q.id !== quizId));
       void deleteMyQuizFromCloud(firebaseUser, quizId).catch(() => {});
@@ -3051,11 +3287,13 @@ function StudyQuizMainApp() {
       return;
     }
 
-    // Clone a cloud multi-user shared quiz directly into the student's private My Quizzes
-    const cloudSource = cloudSharedQuizzes.find((q) => q.id === quizId);
-    if (!cloudSource || !isCloudAuthenticated || !firebaseUser) return;
+    // Clone a cloud or server shared quiz directly into the student's private My Quizzes
+    const communitySource =
+      cloudSharedQuizzes.find((q) => q.id === quizId) ??
+      serverSharedQuizzes.find((q) => q.id === quizId);
+    if (!communitySource) return;
 
-    const fp = computeQuizFingerprintId(cloudSource);
+    const fp = computeQuizFingerprintId(communitySource);
     const alreadyOwned = mergedQuizzes.find(
       (q) => !q.isCommunity && computeQuizFingerprintId(q) === fp && fp.length > 0
     );
@@ -3070,19 +3308,19 @@ function StudyQuizMainApp() {
 
     const now = new Date().toISOString();
     const cloned: QuizFile = {
-      ...cloudSource,
+      ...communitySource,
       id: `quiz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      title: `${cloudSource.title} (My Copy)`,
+      title: `${communitySource.title} (My Copy)`,
       pinned: false,
       isCommunity: false,
       isShared: false,
       sharedAt: null,
       contentFingerprint: fp,
       sourceSummary: "Saved from Others' Quizzes",
-      authorName: stats?.userName || firebaseUser.displayName || 'You',
+      authorName: stats?.userName || firebaseUser?.displayName || 'You',
       attemptHistory: [],
       bestScorePercent: null,
-      questions: cloudSource.questions.map((q, idx) => ({
+      questions: communitySource.questions.map((q, idx) => ({
         ...q,
         id: `q-${Date.now().toString(36)}-${idx}`,
         attempts: 0,
@@ -3095,11 +3333,16 @@ function StudyQuizMainApp() {
       createdAt: now,
       updatedAt: now,
     };
-    setCloudMyQuizzes((prev) => [cloned, ...prev]);
-    void pushQuizToCloud(cloned, false);
+    upsertQuizInState(cloned);
+    syncServerSnapshotToLocal({ quizzes: [cloned] });
+    setStats(localOfflineStore.listQuizzes().stats);
+    if (isCloudAuthenticated && firebaseUser) {
+      setCloudMyQuizzes((prev) => [cloned, ...prev]);
+      void pushQuizToCloud(cloned, false);
+    }
     pushNotification(
       'Quiz Saved to My Quizzes',
-      `"${cloned.title}" has been saved privately to your cloud library.`,
+      `"${cloned.title}" has been saved privately to your library.`,
       cloned.id
     );
   };
@@ -3674,6 +3917,7 @@ function StudyQuizMainApp() {
         onSelectQuiz={handleSelectQuiz}
         onViewPerformance={(id) => setPerformanceQuizId(id)}
         onOpenMyQuizzes={() => setActiveTab('quizzes')}
+        onOpenSubjects={() => setActiveTab('subjects')}
         onOpenAnalytics={() => switchTab('analytics')}
         onOpenWeakBank={() => switchTab('weak')}
         onOpenFlashcards={() => switchTab('flashcards')}
@@ -3689,9 +3933,9 @@ function StudyQuizMainApp() {
       <div className="relative flex min-w-0 flex-1 flex-col">
         {/* TOP HEADER (Hidden on redesigned Start Studying screen which renders its own native crimson header) */}
         {activeTab !== 'capture' && (
-        <header className="sticky top-0 z-30 flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 bg-white/85 px-3.5 pt-[env(safe-area-inset-top)] backdrop-blur-xl sm:px-6 dark:border-purple-500/20 dark:bg-[#09071d]/85">
-          {/* Left: Hamburger + StudyQuiz AI Branding */}
-          <div className="flex min-w-0 items-center gap-2.5">
+        <header className="sticky top-0 z-30 flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/85 px-3 pt-[env(safe-area-inset-top)] backdrop-blur-xl sm:gap-3 sm:px-6 dark:border-purple-500/20 dark:bg-[#09071d]/85">
+          {/* Left: Hamburger + StudyQuiz AI Branding + Compact Neon SUBJECTS Button */}
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
@@ -3708,16 +3952,28 @@ function StudyQuizMainApp() {
             >
               <StudyQuizLogoMark className="h-8 w-8 shrink-0 lg:hidden" />
               <div className="min-w-0 leading-tight">
-                <p className="truncate font-display text-base font-bold tracking-tight text-slate-900 dark:text-white sm:text-lg">
+                <p className="truncate font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white sm:text-lg">
                   StudyQuiz{' '}
                   <span className="bg-gradient-to-r from-fuchsia-400 to-cyan-400 bg-clip-text text-transparent">
                     AI
                   </span>
                 </p>
-                <p className="truncate text-[10px] leading-snug font-medium text-slate-500 dark:text-indigo-200/75">
+                <p className="hidden truncate text-[10px] leading-snug font-medium text-slate-500 min-[390px]:block dark:text-indigo-200/75">
                   Study Smart · Score High
                 </p>
               </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('subjects')}
+              aria-label="Open Subjects learning library"
+              className={`subjects-header-btn ml-0.5 inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-extrabold tracking-wider text-white uppercase sm:ml-1 sm:px-3.5 sm:py-2 sm:text-xs ${
+                activeTab === 'subjects' ? 'subjects-header-btn-active' : ''
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-fuchsia-200 sm:h-4 sm:w-4" aria-hidden="true" />
+              <span>SUBJECTS</span>
             </button>
           </div>
 
@@ -4043,6 +4299,45 @@ function StudyQuizMainApp() {
               onViewPerformance={(id) => setPerformanceQuizId(id)}
               onOpenAiChat={() => switchTab('chat')}
             />
+          ) : activeTab === 'subjects' ? (
+            <SubjectsWorkspace
+              studentClassFromProfile={effectiveStats?.studentClass ?? null}
+              userName={effectiveStats?.userName ?? null}
+              firebaseUser={firebaseUser}
+              onSaveProfileClass={(formattedClass) => {
+                void api
+                  .saveUserProfile({ studentClass: formattedClass })
+                  .then((res) => setStats(res.stats))
+                  .catch(() => {});
+              }}
+              onBackHome={() => setActiveTab('home')}
+              onAskFromAi={(chapterCtx) => {
+                setActiveChapterContext(chapterCtx);
+                handleNewChatSession();
+                switchTab('chat');
+              }}
+              onQuizGenerated={(createdQuiz, options) => {
+                upsertQuizInState(createdQuiz);
+                setStats(localOfflineStore.listQuizzes().stats);
+                void pushQuizToCloud(createdQuiz, true);
+                pushNotification(
+                  `Chapter Quiz Created · ${createdQuiz.questions.length} Qs`,
+                  `"${createdQuiz.title}" saved to My Quizzes.`,
+                  {
+                    quizId: createdQuiz.id,
+                    category: 'quiz',
+                    sendSystemAlert: true,
+                  }
+                );
+                if (options?.openImmediately) {
+                  switchTab('quiz', () => {
+                    setActiveChallenge(null);
+                    setEphemeralWeakQuiz(null);
+                    setActiveQuizId(createdQuiz.id);
+                  });
+                }
+              }}
+            />
           ) : activeTab === 'video' ? (
             <VideoLinkStudyView
               onBackHome={() => setActiveTab('home')}
@@ -4086,6 +4381,8 @@ function StudyQuizMainApp() {
               onSelectSession={handleSelectChatSession}
               onDeleteSession={handleDeleteChatSession}
               onNewChatSession={handleNewChatSession}
+              chapterContext={activeChapterContext}
+              onClearChapterContext={() => setActiveChapterContext(null)}
               onQuizCreated={(createdQuiz, nextStats) => {
                 upsertQuizInState(createdQuiz);
                 if (nextStats) setStats(nextStats);

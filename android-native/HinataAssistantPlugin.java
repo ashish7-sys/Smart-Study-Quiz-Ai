@@ -78,22 +78,45 @@ public class HinataAssistantPlugin extends Plugin {
         super.handleOnDestroy();
     }
 
+    public static boolean isValidPublicHttpsUrl(@Nullable String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim().replaceAll("/+$", "");
+        if (!trimmed.startsWith("https://")) return false;
+        try {
+            Uri uri = Uri.parse(trimmed);
+            String host = uri.getHost();
+            if (host == null || host.trim().isEmpty()) return false;
+            String lower = host.trim().toLowerCase(java.util.Locale.US);
+            if (
+                lower.equals("localhost")
+                    || lower.equals("127.0.0.1")
+                    || lower.equals("0.0.0.0")
+                    || lower.equals("10.0.2.2")
+                    || lower.endsWith(".local")
+            ) {
+                return false;
+            }
+            return lower.contains(".");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static String getStoredApiBaseUrl(Context context) {
         if (context == null) return DEFAULT_API_BASE_URL;
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             String saved = prefs.getString(PREF_API_BASE_URL, "");
-            if (saved != null && (saved.startsWith("https://") || saved.startsWith("http://"))) {
-                return saved.replaceAll("/+$", "");
+            if (isValidPublicHttpsUrl(saved)) {
+                return saved.trim().replaceAll("/+$", "");
             }
         } catch (Throwable ignored) {}
         return DEFAULT_API_BASE_URL;
     }
 
     public static void saveStoredApiBaseUrl(Context context, String url) {
-        if (context == null || url == null) return;
+        if (context == null || !isValidPublicHttpsUrl(url)) return;
         String trimmed = url.trim().replaceAll("/+$", "");
-        if (!(trimmed.startsWith("https://") || trimmed.startsWith("http://"))) return;
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             prefs.edit().putString(PREF_API_BASE_URL, trimmed).apply();
