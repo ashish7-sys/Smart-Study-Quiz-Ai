@@ -1,12 +1,30 @@
 import type {
   AppSettings,
+  BoardId,
+  ChapterLearningBundle,
+  ChapterProgressSummary,
+  ChapterSectionRecord,
+  LearningSectionType,
   QuizAttemptSummary,
   QuizFile,
   QuizQuestion,
   ReviewRating,
+  SectionGenerationStatus,
   StudyProfileStats,
+  SubjectDefinition,
+  SubjectsAutopilotStatus,
 } from '../types';
+import {
+  buildChapterExportFolderPath,
+  buildChapterRecordKey,
+  buildSectionRecordId,
+  findChapterInSyllabus,
+  getSubjectsForClassAndBoard,
+  LEARNING_SECTION_META,
+  LEARNING_SECTIONS_ORDER,
+} from '../data/subjectsSyllabus';
 import { computeSpacedRepetition, evaluateCbtQuiz } from '../utils/quizLogic';
+import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
 
 const LEGACY_OFFLINE_DB_KEY = 'studyquiz_offline_db_v1';
 const USER_OFFLINE_DB_PREFIX = 'studyquiz_offline_db_u_';
@@ -817,95 +835,106 @@ export const localOfflineStore = {
     }
   },
 
-  getCachedChapterBundle(chapterKey: string): import('../types').ChapterLearningBundle | null {
-    try {
-      const raw = window.localStorage.getItem(`studyquiz_subj_ch_${chapterKey}`);
-      if (!raw) return null;
-      return JSON.parse(raw) as import('../types').ChapterLearningBundle;
-    } catch {
-      return null;
+  getCachedChapterBundle(chapterKey: string): ChapterLearningBundle | null {
+    return memoryChapterBundles.get(chapterKey) ?? null;
+  },
+
+  saveCachedChapterBundle(bundle: ChapterLearningBundle): void {
+    if (!bundle?.chapterKey) return;
+    memoryChapterBundles.set(bundle.chapterKey, bundle);
+    const validSections = Object.values(bundle.sections ?? {}).filter(
+      (s): s is ChapterSectionRecord =>
+        Boolean(s && typeof s.content === 'string' && s.content.trim().length >= 20)
+    );
+    if (validSections.length > 0) {
+      this.saveCachedChapterSections(validSections);
     }
   },
 
-  saveCachedChapterBundle(bundle: import('../types').ChapterLearningBundle): void {
-    try {
-      window.localStorage.setItem(`studyquiz_subj_ch_${bundle.chapterKey}`, JSON.stringify(bundle));
-      const validSections = Object.values(bundle.sections ?? {}).filter(
-        (s) => s && typeof s.content === 'string' && s.content.trim().length >= 20
-      );
-      if (validSections.length > 0) {
-        this.saveCachedChapterSections(validSections);
-      }
-    } catch {
-      // Ignore storage quota issues
-    }
-  },
-
-  getCachedChapterSection(
-    sectionId: string
-  ): import('../types').ChapterSectionRecord | null {
+  getCachedChapterSection(sectionId: string): ChapterSectionRecord | null {
+    const memHit = memoryChapterSections.get(sectionId);
+    if (memHit) return memHit;
+    if (typeof window === 'undefined') return null;
     try {
       const raw = window.localStorage.getItem(`studyquiz_subj_sec_${sectionId}`);
       if (!raw) return null;
-      return JSON.parse(raw) as import('../types').ChapterSectionRecord;
+      const parsed = JSON.parse(raw) as ChapterSectionRecord;
+      if (parsed && parsed.id && typeof parsed.content === 'string' && parsed.content.trim().length >= 20) {
+        memoryChapterSections.set(parsed.id, parsed);
+        return parsed;
+      }
+      return null;
     } catch {
       return null;
     }
   },
 
-  saveCachedChapterSections(
-    sections: import('../types').ChapterSectionRecord[]
-  ): number {
+  saveCachedChapterSections(sections: ChapterSectionRecord[]): number {
     let saved = 0;
+    const toPersistIdb: ChapterSectionRecord[] = [];
     for (const sec of sections) {
-      if (!sec || !sec.id || !sec.content || sec.content.trim().length < 20) continue;
-      try {
-        const existing = this.getCachedChapterSection(sec.id);
+      if (!sec || !sec.id || typeof sec.content !== 'string' || sec.content.trim().length < 20) {
+        continue;
+      }
+      const existing = memoryChapterSections.get(sec.id);
+      if (existing && existing.content.trim().length >= 20) {
+        const existingHasAscii = containsAsciiDiagram(existing.content);
+        const incomingHasAscii = containsAsciiDiagram(sec.content);
+        if (!existingHasAscii && incomingHasAscii) continue;
+        const isAsciiToSvgUpgrade = existingHasAscii && !incomingHasAscii;
         if (
-          existing &&
-          existing.content.trim().length >= 20 &&
-          (existing.status === 'VERIFIED' || existing.version > sec.version)
+          !isAsciiToSvgUpgrade &&
+          existing.version > (sec.version || 1)
         ) {
           continue;
         }
-        window.localStorage.setItem(
-          `studyquiz_subj_sec_${sec.id}`,
-          JSON.stringify({ ...sec, versionHistory: [] })
-        );
-        saved += 1;
-      } catch {
-        // Stop cleanly if localStorage quota is full
-        break;
       }
+      const compact: ChapterSectionRecord = {
+        ...sec,
+        version: Math.max(1, Number(sec.version) || 1),
+        versionHistory: [],
+      };
+      memoryChapterSections.set(sec.id, compact);
+      toPersistIdb.push(compact);
+      saved += 1;
+    }
+    if (toPersistIdb.length > 0) {
+      void persistSectionsToIndexedDb(toPersistIdb);
     }
     return saved;
   },
 
+  listAllCachedChapterSections(filter?: {
+    boardId?: BoardId;
+    classId?: string;
+  }): ChapterSectionRecord[] {
+    const out: ChapterSectionRecord[] = [];
+    for (const sec of memoryChapterSections.values()) {
+      if (!sec || !sec.content || sec.content.trim().length < 20) continue;
+      if (filter?.boardId && sec.boardId !== filter.boardId) continue;
+      if (filter?.classId && sec.classId !== filter.classId) continue;
+      out.push(sec);
+    }
+    return out;
+  },
+
   getCachedChapterSectionsMap(params: {
     classId: string;
-    boardId: import('../types').BoardId;
+    boardId: BoardId;
     subjectId: string;
     partId?: string | null;
     chapterId: string;
-  }): Partial<Record<import('../types').LearningSectionType, import('../types').ChapterSectionRecord>> {
-    const out: Partial<
-      Record<import('../types').LearningSectionType, import('../types').ChapterSectionRecord>
-    > = {};
-    const sectionTypes: import('../types').LearningSectionType[] = [
-      'full_explanation',
-      'key_points',
-      'main_topic',
-      'important_questions',
-      'predicted_questions',
-      'less_important_recognisable',
-      'short_notes_quick_revision',
-    ];
-    const partPart = params.partId ? params.partId : 'core';
-    for (const secType of sectionTypes) {
-      const secId = `${params.classId}__${params.boardId}__${params.subjectId}__${partPart}__${params.chapterId}__${secType}`
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, '_')
-        .slice(0, 124);
+  }): Partial<Record<LearningSectionType, ChapterSectionRecord>> {
+    const out: Partial<Record<LearningSectionType, ChapterSectionRecord>> = {};
+    for (const secType of LEARNING_SECTIONS_ORDER) {
+      const secId = buildSectionRecordId({
+        classId: params.classId,
+        boardId: params.boardId,
+        subjectId: params.subjectId,
+        partId: params.partId ?? null,
+        chapterId: params.chapterId,
+        sectionType: secType,
+      });
       const hit = this.getCachedChapterSection(secId);
       if (hit && hit.content.trim().length >= 20) {
         out[secType] = hit;
@@ -914,34 +943,452 @@ export const localOfflineStore = {
     return out;
   },
 
-  async hydrateSubjectsSeedFromPublicJson(): Promise<number> {
-    try {
-      const resp = await fetch('/subjects-seed.json', { cache: 'no-cache' });
-      if (!resp.ok) return 0;
-      const contentType = resp.headers.get('content-type') || '';
-      if (!contentType.includes('json')) return 0;
-      const parsed = (await resp.json()) as {
-        exportedAt?: string;
-        sections?: import('../types').ChapterSectionRecord[];
-      };
-      if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) return 0;
-      const lastStamp = window.localStorage.getItem('studyquiz_subj_seed_stamp_v1');
-      if (parsed.exportedAt && lastStamp === parsed.exportedAt) {
-        return 0;
+  buildLocalChapterBundle(params: {
+    classId: string;
+    classLabel?: string;
+    boardId: BoardId;
+    subjectId: string;
+    partId?: string | null;
+    chapterId: string;
+  }): ChapterLearningBundle {
+    const classLabel =
+      params.classLabel?.trim() ||
+      params.classId.replace(/^class-/, 'Class ').replace(/^custom-/, '');
+
+    const resolved = findChapterInSyllabus({
+      classId: params.classId,
+      boardId: params.boardId,
+      subjectId: params.subjectId,
+      partId: params.partId ?? null,
+      chapterId: params.chapterId,
+      customClassLabel: classLabel,
+    });
+
+    if (!resolved) {
+      throw new Error('Selected chapter was not found in the configured syllabus.');
+    }
+
+    const chapterKey = buildChapterRecordKey({
+      classId: params.classId,
+      boardId: params.boardId,
+      subjectId: resolved.subject.id,
+      partId: resolved.part?.id ?? null,
+      chapterId: resolved.chapter.id,
+    });
+
+    const exportFolderPath = buildChapterExportFolderPath({
+      classLabel,
+      subjectName: resolved.subject.displayName,
+      partName: resolved.part?.displayName ?? null,
+      chapterNumber: resolved.chapter.chapterNumber,
+      chapterName: resolved.chapter.name,
+    });
+
+    const cachedSections = this.getCachedChapterSectionsMap({
+      classId: params.classId,
+      boardId: params.boardId,
+      subjectId: resolved.subject.id,
+      partId: resolved.part?.id ?? null,
+      chapterId: resolved.chapter.id,
+    });
+
+    const sections = {} as Record<LearningSectionType, ChapterSectionRecord>;
+    let savedSections = 0;
+    let verifiedSections = 0;
+    let failedSections = 0;
+    let generatingSections = 0;
+
+    for (const secType of LEARNING_SECTIONS_ORDER) {
+      const meta = LEARNING_SECTION_META[secType];
+      const secId = buildSectionRecordId({
+        classId: params.classId,
+        boardId: params.boardId,
+        subjectId: resolved.subject.id,
+        partId: resolved.part?.id ?? null,
+        chapterId: resolved.chapter.id,
+        sectionType: secType,
+      });
+      const existing = cachedSections[secType];
+      if (existing && existing.content.trim().length >= 20) {
+        sections[secType] = existing;
+        savedSections += 1;
+        if (existing.status === 'VERIFIED') {
+          verifiedSections += 1;
+        }
+      } else {
+        sections[secType] = {
+          id: secId,
+          classId: params.classId,
+          classLabel,
+          boardId: params.boardId,
+          subjectId: resolved.subject.id,
+          partId: resolved.part?.id ?? null,
+          chapterId: resolved.chapter.id,
+          sectionType: secType,
+          content: '',
+          sourceReferences: [],
+          sourceLimitationNote: null,
+          modelUsed: '',
+          modelLabel: '',
+          modelTaskRole: meta.modelTaskRole,
+          status: 'NOT_GENERATED',
+          verificationStatus: 'pending',
+          verificationReport: null,
+          errorMessage: null,
+          createdAt: '',
+          updatedAt: '',
+          version: 0,
+          versionHistory: [],
+        };
       }
-      const count = this.saveCachedChapterSections(parsed.sections);
-      if (parsed.exportedAt) {
-        try {
-          window.localStorage.setItem('studyquiz_subj_seed_stamp_v1', parsed.exportedAt);
-        } catch {
-          // Ignore
+    }
+
+    const totalSections = LEARNING_SECTIONS_ORDER.length;
+    const completionPercent = Math.round((savedSections / totalSections) * 100);
+    let overallStatus: SectionGenerationStatus = 'NOT_GENERATED';
+    if (verifiedSections === totalSections) {
+      overallStatus = 'VERIFIED';
+    } else if (savedSections > 0) {
+      overallStatus = 'SAVED';
+    }
+
+    const progress: ChapterProgressSummary = {
+      chapterKey,
+      totalSections,
+      savedSections,
+      verifiedSections,
+      failedSections,
+      generatingSections,
+      completionPercent,
+      overallStatus,
+    };
+
+    const bundle: ChapterLearningBundle = {
+      chapterKey,
+      classId: params.classId,
+      classLabel,
+      board: resolved.board,
+      subject: {
+        id: resolved.subject.id,
+        name: resolved.subject.name,
+        displayName: resolved.subject.displayName,
+        icon: resolved.subject.icon,
+        accent: resolved.subject.accent,
+        hasParts: resolved.subject.hasParts,
+      },
+      part: resolved.part
+        ? {
+            id: resolved.part.id,
+            name: resolved.part.name,
+            displayName: resolved.part.displayName,
+            icon: resolved.part.icon,
+            accent: resolved.part.accent,
+          }
+        : null,
+      chapter: resolved.chapter,
+      syllabusBrief: {
+        chapterKey,
+        classId: params.classId,
+        boardId: params.boardId,
+        subjectId: resolved.subject.id,
+        partId: resolved.part?.id ?? null,
+        chapterId: resolved.chapter.id,
+        chapterName: resolved.chapter.name,
+        learningObjectives: resolved.chapter.syllabusTopics.slice(0, 5),
+        syllabusTopics: resolved.chapter.syllabusTopics,
+        examWeightageNotes: resolved.chapter.textbookReference,
+        verifiedSources: resolved.board.officialSources,
+        sourceScopeNote: `Grounded strictly in the verified ${resolved.board.shortName} syllabus (${resolved.chapter.textbookReference}).`,
+        modelUsed: 'syllabus-catalog',
+        modelLabel: 'Verified Syllabus Catalog',
+        createdAt: '',
+        updatedAt: '',
+      },
+      sections,
+      progress,
+      exportFolderPath,
+    };
+
+    memoryChapterBundles.set(chapterKey, bundle);
+    return bundle;
+  },
+
+  buildLocalSubjectsSyllabus(params: {
+    classId: string;
+    boardId: BoardId;
+    classLabel?: string;
+  }): {
+    classId: string;
+    classLabel: string;
+    boardId: BoardId;
+    subjects: SubjectDefinition[];
+    chapterProgress: Record<string, ChapterProgressSummary>;
+  } {
+    const classLabel =
+      params.classLabel?.trim() ||
+      params.classId.replace(/^class-/, 'Class ').replace(/^custom-/, '');
+    const subjects = getSubjectsForClassAndBoard(params.classId, params.boardId, classLabel);
+    const chapterProgress: Record<string, ChapterProgressSummary> = {};
+
+    for (const subj of subjects) {
+      const groups =
+        subj.hasParts && subj.parts && subj.parts.length > 0
+          ? subj.parts.map((p) => ({ partId: p.id, chapters: p.chapters }))
+          : [{ partId: null, chapters: subj.chapters ?? [] }];
+
+      for (const group of groups) {
+        for (const ch of group.chapters) {
+          const chapterKey = buildChapterRecordKey({
+            classId: params.classId,
+            boardId: params.boardId,
+            subjectId: subj.id,
+            partId: group.partId,
+            chapterId: ch.id,
+          });
+          let savedSections = 0;
+          let verifiedSections = 0;
+          for (const secType of LEARNING_SECTIONS_ORDER) {
+            const secId = buildSectionRecordId({
+              classId: params.classId,
+              boardId: params.boardId,
+              subjectId: subj.id,
+              partId: group.partId,
+              chapterId: ch.id,
+              sectionType: secType,
+            });
+            const hit = memoryChapterSections.get(secId);
+            if (hit && hit.content.trim().length >= 20) {
+              savedSections += 1;
+              if (hit.status === 'VERIFIED') {
+                verifiedSections += 1;
+              }
+            }
+          }
+          const totalSections = LEARNING_SECTIONS_ORDER.length;
+          const completionPercent = Math.round((savedSections / totalSections) * 100);
+          chapterProgress[ch.id] = {
+            chapterKey,
+            totalSections,
+            savedSections,
+            verifiedSections,
+            failedSections: 0,
+            generatingSections: 0,
+            completionPercent,
+            overallStatus:
+              verifiedSections === totalSections
+                ? 'VERIFIED'
+                : savedSections > 0
+                  ? 'SAVED'
+                  : 'NOT_GENERATED',
+          };
         }
       }
-      return count;
-    } catch {
-      return 0;
     }
+
+    return {
+      classId: params.classId,
+      classLabel,
+      boardId: params.boardId,
+      subjects,
+      chapterProgress,
+    };
+  },
+
+  getLocalAutopilotStatus(boardId: BoardId = 'bseb', classId = 'class-10'): SubjectsAutopilotStatus {
+    const syllabus = this.buildLocalSubjectsSyllabus({ classId, boardId });
+    const chapters = Object.values(syllabus.chapterProgress);
+    const priorityBoardTotal = chapters.length * 7;
+    let priorityBoardCompleted = 0;
+    let verifiedCount = 0;
+    for (const ch of chapters) {
+      priorityBoardCompleted += ch.savedSections;
+      verifiedCount += ch.verifiedSections;
+    }
+    const priorityBoardPercent =
+      priorityBoardTotal > 0 ? Math.round((priorityBoardCompleted / priorityBoardTotal) * 100) : 0;
+    const totalSaved = memoryChapterSections.size;
+    return {
+      enabled: true,
+      state: priorityBoardCompleted >= priorityBoardTotal && priorityBoardTotal > 0 ? 'completed' : 'idle',
+      priorityBoardId: boardId,
+      priorityClassId: classId,
+      totalQueuedSections: Math.max(priorityBoardTotal, totalSaved),
+      completedSections: Math.max(priorityBoardCompleted, totalSaved),
+      verifiedSections: verifiedCount,
+      remainingSections: Math.max(0, priorityBoardTotal - priorityBoardCompleted),
+      completionPercent: priorityBoardPercent,
+      priorityBoardTotal,
+      priorityBoardCompleted,
+      priorityBoardPercent,
+      currentTask: null,
+      lastCompletedTask: null,
+      cooldownUntil: null,
+      lastMessage: 'Shared study library ready across all devices.',
+      seedExportedCount: totalSaved,
+      seedExportedAt: new Date().toISOString(),
+    };
+  },
+
+  async ensureSeedHydrated(): Promise<number> {
+    if (memoryChapterSections.size >= 400) {
+      return memoryChapterSections.size;
+    }
+    if (!seedHydrationPromise) {
+      seedHydrationPromise = this.hydrateSubjectsSeedFromPublicJson().finally(() => {
+        seedHydrationPromise = null;
+      });
+    }
+    return seedHydrationPromise;
+  },
+
+  async hydrateSubjectsSeedFromPublicJson(): Promise<number> {
+    migrateAndCleanLegacyLocalStorageSubjects();
+    await loadSectionsFromIndexedDbIntoMemory();
+
+    const mergeSeedPayload = (parsed: unknown): number => {
+      if (!parsed || typeof parsed !== 'object') return 0;
+      const sections = (parsed as { sections?: ChapterSectionRecord[] }).sections;
+      if (!Array.isArray(sections) || sections.length === 0) return 0;
+      return this.saveCachedChapterSections(sections);
+    };
+
+    try {
+      const resp = await fetch('/subjects-seed.json', { cache: 'no-cache' });
+      if (resp.ok) {
+        const parsed = await resp.json().catch(() => null);
+        mergeSeedPayload(parsed);
+      }
+    } catch {
+      // Continue to remote seed check if needed
+    }
+
+    // Also non-blockingly check latest GitHub raw seed in background for installed APKs
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void fetch(
+        'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json',
+        { cache: 'no-cache' }
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          mergeSeedPayload(data);
+        })
+        .catch(() => {
+          // Non-blocking remote seed check
+        });
+    }
+
+    return memoryChapterSections.size;
   },
 };
+
+const memoryChapterSections = new Map<string, ChapterSectionRecord>();
+const memoryChapterBundles = new Map<string, ChapterLearningBundle>();
+let seedHydrationPromise: Promise<number> | null = null;
+let legacyMigrated = false;
+let idbLoaded = false;
+
+const SUBJECTS_IDB_NAME = 'studyquiz_subjects_global_v1';
+const SUBJECTS_IDB_STORE = 'sections';
+
+function migrateAndCleanLegacyLocalStorageSubjects(): void {
+  if (legacyMigrated || typeof window === 'undefined' || !window.localStorage) return;
+  legacyMigrated = true;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key) continue;
+      if (key.startsWith('studyquiz_subj_sec_')) {
+        try {
+          const raw = window.localStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw) as ChapterSectionRecord;
+            if (parsed?.id && typeof parsed.content === 'string' && parsed.content.trim().length >= 20) {
+              memoryChapterSections.set(parsed.id, { ...parsed, versionHistory: [] });
+            }
+          }
+        } catch {
+          // Ignore malformed legacy entry
+        }
+        keysToRemove.push(key);
+      } else if (key.startsWith('studyquiz_subj_ch_') || key === 'studyquiz_subj_seed_stamp_v1') {
+        keysToRemove.push(key);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage enumeration errors
+  }
+}
+
+function openSubjectsIndexedDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(SUBJECTS_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(SUBJECTS_IDB_STORE)) {
+          db.createObjectStore(SUBJECTS_IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function loadSectionsFromIndexedDbIntoMemory(): Promise<void> {
+  if (idbLoaded) return;
+  idbLoaded = true;
+  const db = await openSubjectsIndexedDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(SUBJECTS_IDB_STORE, 'readonly');
+      const store = tx.objectStore(SUBJECTS_IDB_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const items = Array.isArray(req.result) ? (req.result as ChapterSectionRecord[]) : [];
+        for (const item of items) {
+          if (item?.id && typeof item.content === 'string' && item.content.trim().length >= 20) {
+            if (!memoryChapterSections.has(item.id)) {
+              memoryChapterSections.set(item.id, item);
+            }
+          }
+        }
+        resolve();
+      };
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function persistSectionsToIndexedDb(sections: ChapterSectionRecord[]): Promise<void> {
+  if (sections.length === 0) return;
+  const db = await openSubjectsIndexedDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(SUBJECTS_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(SUBJECTS_IDB_STORE);
+      for (const sec of sections) {
+        store.put(sec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
 
 

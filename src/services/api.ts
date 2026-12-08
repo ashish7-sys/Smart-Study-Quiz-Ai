@@ -1558,12 +1558,55 @@ export const api = {
     subjects: import('../types').SubjectDefinition[];
     chapterProgress: Record<string, import('../types').ChapterProgressSummary>;
   }> {
+    await localOfflineStore.ensureSeedHydrated();
+    const localSyllabus = localOfflineStore.buildLocalSubjectsSyllabus(params);
+    if (!canReachExpressBackend()) {
+      return localSyllabus;
+    }
+
     const qs = new URLSearchParams({
       classId: params.classId,
       boardId: params.boardId,
       ...(params.classLabel ? { classLabel: params.classLabel } : {}),
     });
-    return requestAiJson(`/api/subjects/syllabus?${qs.toString()}`, { method: 'GET' }, 15_000);
+    try {
+      const remote = await requestAiJson<{
+        classId: string;
+        classLabel: string;
+        boardId: import('../types').BoardId;
+        subjects: import('../types').SubjectDefinition[];
+        chapterProgress: Record<string, import('../types').ChapterProgressSummary>;
+      }>(`/api/subjects/syllabus?${qs.toString()}`, { method: 'GET' }, 10_000);
+
+      const mergedProgress: Record<string, import('../types').ChapterProgressSummary> = {
+        ...localSyllabus.chapterProgress,
+      };
+      if (remote && remote.chapterProgress && typeof remote.chapterProgress === 'object') {
+        for (const [chId, remProg] of Object.entries(remote.chapterProgress)) {
+          const locProg = mergedProgress[chId];
+          if (
+            !locProg ||
+            remProg.savedSections > locProg.savedSections ||
+            (remProg.savedSections === locProg.savedSections &&
+              remProg.verifiedSections > locProg.verifiedSections)
+          ) {
+            mergedProgress[chId] = remProg;
+          }
+        }
+      }
+      return {
+        classId: remote?.classId || localSyllabus.classId,
+        classLabel: remote?.classLabel || localSyllabus.classLabel,
+        boardId: remote?.boardId || localSyllabus.boardId,
+        subjects:
+          Array.isArray(remote?.subjects) && remote.subjects.length > 0
+            ? remote.subjects
+            : localSyllabus.subjects,
+        chapterProgress: mergedProgress,
+      };
+    } catch {
+      return localSyllabus;
+    }
   },
 
   async getChapterLearningBundle(params: {
@@ -1574,6 +1617,12 @@ export const api = {
     partId?: string | null;
     chapterId: string;
   }): Promise<import('../types').ChapterLearningBundle> {
+    await localOfflineStore.ensureSeedHydrated();
+    const localBundle = localOfflineStore.buildLocalChapterBundle(params);
+    if (!canReachExpressBackend()) {
+      return localBundle;
+    }
+
     const qs = new URLSearchParams({
       classId: params.classId,
       boardId: params.boardId,
@@ -1582,13 +1631,71 @@ export const api = {
       ...(params.partId ? { partId: params.partId } : {}),
       ...(params.classLabel ? { classLabel: params.classLabel } : {}),
     });
-    const res = await requestAiJson<{ bundle: import('../types').ChapterLearningBundle }>(
-      `/api/subjects/chapter?${qs.toString()}`,
-      { method: 'GET' },
-      18_000
-    );
-    localOfflineStore.saveCachedChapterBundle(res.bundle);
-    return res.bundle;
+    try {
+      const res = await requestAiJson<{ bundle: import('../types').ChapterLearningBundle }>(
+        `/api/subjects/chapter?${qs.toString()}`,
+        { method: 'GET' },
+        12_000
+      );
+      if (!res?.bundle || !res.bundle.sections) {
+        return localBundle;
+      }
+
+      const mergedSections = { ...res.bundle.sections };
+      const sectionKeys = Object.keys(localBundle.sections) as import('../types').LearningSectionType[];
+      for (const secType of sectionKeys) {
+        const locSec = localBundle.sections[secType];
+        const remSec = mergedSections[secType];
+        const locValid = Boolean(locSec && locSec.content && locSec.content.trim().length >= 20);
+        const remValid = Boolean(remSec && remSec.content && remSec.content.trim().length >= 20);
+        if (locValid && (!remValid || (locSec.version || 1) > (remSec.version || 1))) {
+          mergedSections[secType] = locSec;
+        }
+      }
+
+      const savedSections = sectionKeys.filter(
+        (t) => mergedSections[t]?.content?.trim().length >= 20
+      ).length;
+      const verifiedSections = sectionKeys.filter(
+        (t) =>
+          mergedSections[t]?.content?.trim().length >= 20 &&
+          mergedSections[t]?.status === 'VERIFIED'
+      ).length;
+      const failedSections = sectionKeys.filter((t) => mergedSections[t]?.status === 'FAILED').length;
+      const generatingSections = sectionKeys.filter(
+        (t) =>
+          mergedSections[t]?.status === 'GENERATING' || mergedSections[t]?.status === 'VERIFYING'
+      ).length;
+
+      const mergedBundle: import('../types').ChapterLearningBundle = {
+        ...res.bundle,
+        sections: mergedSections,
+        progress: {
+          ...res.bundle.progress,
+          savedSections,
+          verifiedSections,
+          failedSections,
+          generatingSections,
+          completionPercent: Math.round((savedSections / 7) * 100),
+          overallStatus:
+            generatingSections > 0
+              ? 'GENERATING'
+              : verifiedSections === 7
+                ? 'VERIFIED'
+                : savedSections > 0
+                  ? 'SAVED'
+                  : failedSections > 0
+                    ? 'FAILED'
+                    : 'NOT_GENERATED',
+        },
+      };
+
+      localOfflineStore.saveCachedChapterBundle(mergedBundle);
+      return mergedBundle;
+    } catch {
+      localOfflineStore.saveCachedChapterBundle(localBundle);
+      return localBundle;
+    }
   },
 
   async generateChapterSection(payload: {
@@ -1741,17 +1848,23 @@ export const api = {
   },
 
   async getSubjectsAutopilotStatus(): Promise<import('../types').SubjectsAutopilotStatus | null> {
-    if (!canReachExpressBackend()) return null;
+    await localOfflineStore.ensureSeedHydrated();
+    const localStatus = localOfflineStore.getLocalAutopilotStatus('bseb', 'class-10');
+    if (!canReachExpressBackend()) return localStatus;
     try {
       const res = await fetchJsonWithTimeout<
         import('../types').SubjectsAutopilotStatus & {
           status?: import('../types').SubjectsAutopilotStatus;
         }
       >('/api/subjects/autopilot/status', { method: 'GET' }, 10_000);
-      if (res && typeof res.state === 'string') return res;
-      return res?.status ?? null;
+      const remoteStatus =
+        res && typeof res.state === 'string' ? res : (res?.status ?? null);
+      if (remoteStatus && remoteStatus.completedSections >= localStatus.completedSections) {
+        return remoteStatus;
+      }
+      return localStatus;
     } catch {
-      return null;
+      return localStatus;
     }
   },
 

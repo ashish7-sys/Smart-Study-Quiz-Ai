@@ -521,4 +521,66 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
   }
 });
 
+test('localOfflineStore hydrates full 600+ section public/subjects-seed.json in memory without localStorage quota overflow and builds offline syllabus + chapter bundles', async () => {
+  const { localOfflineStore } = await import('../src/services/localOfflineStore');
+  const seedPath = path.resolve(process.cwd(), 'public', 'subjects-seed.json');
+  assert.ok(fs.existsSync(seedPath), 'public/subjects-seed.json must exist');
+
+  const rawSeed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+    sections: import('../src/types').ChapterSectionRecord[];
+  };
+  assert.ok(
+    Array.isArray(rawSeed.sections) && rawSeed.sections.length >= 595,
+    `Expected at least 595 sections in public/subjects-seed.json, found ${rawSeed.sections?.length ?? 0}`
+  );
+
+  // Save all 600+ sections into localOfflineStore (must not throw QuotaExceededError!)
+  localOfflineStore.saveCachedChapterSections(rawSeed.sections);
+
+  const cachedAll = localOfflineStore.listAllCachedChapterSections({
+    boardId: 'bseb',
+    classId: 'class-10',
+  });
+  assert.ok(cachedAll.length >= 595, `Expected >= 595 cached BSEB Class 10 sections, got ${cachedAll.length}`);
+
+  // Build local syllabus for Class 10 Bihar Board (offline / APK fallback when remote server returns HTML 200)
+  const localSyllabus = localOfflineStore.buildLocalSubjectsSyllabus({
+    classId: 'class-10',
+    boardId: 'bseb',
+    classLabel: 'Class 10',
+  });
+  assert.equal(localSyllabus.subjects.length, 6);
+
+  const firstPhysicsChId = localSyllabus.subjects[0].parts![0].chapters[0].id;
+  const ch1Prog = localSyllabus.chapterProgress[firstPhysicsChId];
+  assert.ok(ch1Prog, 'Must compute progress for Physics Chapter 1');
+  assert.equal(ch1Prog.savedSections, 7);
+  assert.equal(ch1Prog.completionPercent, 100);
+
+  // Build local chapter bundle for Physics Chapter 1 (offline / APK fallback when /api/subjects/chapter returns unexpected 200 HTML)
+  const localBundle = localOfflineStore.buildLocalChapterBundle({
+    classId: 'class-10',
+    classLabel: 'Class 10',
+    boardId: 'bseb',
+    subjectId: 'science',
+    partId: 'physics',
+    chapterId: firstPhysicsChId,
+  });
+  assert.equal(localBundle.progress.savedSections, 7);
+  assert.equal(localBundle.progress.completionPercent, 100);
+  for (const secType of LEARNING_SECTIONS_ORDER) {
+    assert.ok(
+      localBundle.sections[secType].content.trim().length >= 100,
+      `Section ${secType} must be populated in offline/APK bundle`
+    );
+  }
+
+  // Local autopilot status must reflect all 595/595 BSEB Class 10 sections
+  const localStatus = localOfflineStore.getLocalAutopilotStatus('bseb', 'class-10');
+  assert.equal(localStatus.priorityBoardTotal, 595);
+  assert.equal(localStatus.priorityBoardCompleted, 595);
+  assert.equal(localStatus.priorityBoardPercent, 100);
+});
+
+
 

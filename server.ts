@@ -3309,8 +3309,8 @@ async function startServer() {
     const sinceUpdatedAt =
       typeof req.query.sinceUpdatedAt === 'string' ? req.query.sinceUpdatedAt.trim() : undefined;
     const limitNum = Math.min(
-      800,
-      Math.max(1, Number(req.query.limit) || 200)
+      1500,
+      Math.max(1, Number(req.query.limit) || 600)
     );
     const sections = subjectsStore.listSavedSections({
       boardId: boardIdRaw ? normalizeBoardId(boardIdRaw) : undefined,
@@ -3476,6 +3476,13 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Failed to generate chapter quiz.',
       });
     }
+  });
+
+  // Prevent unmatched /api/* routes from falling through to the SPA index.html catch-all in production
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.path}`,
+    });
   });
 
   if (process.env.NODE_ENV === 'production') {

@@ -1189,7 +1189,7 @@ function StudyQuizMainApp() {
   // 3) Built-in public/subjects-seed.json hydration so fresh installs already have generated chapters
   useEffect(() => {
     let cancelled = false;
-    void localOfflineStore.hydrateSubjectsSeedFromPublicJson();
+    void localOfflineStore.ensureSeedHydrated();
 
     const unsubShared = subscribeCloudSharedQuizzes(
       isCloudAuthenticated ? firebaseUser : null,
@@ -1219,20 +1219,32 @@ function StudyQuizMainApp() {
     };
   }, [firebaseUser, isCloudAuthenticated]);
 
-  // Quietly replicate newly generated global Subjects sections from backend into Firestore
-  // (rate-limited to max 8 unsynced sections per session tick to respect Firestore free-tier quota)
+  // Quietly replicate all generated global Subjects sections from backend + bundled seed into Firestore
+  // so every student on any APK, browser, or Gmail/guest session receives the complete curriculum library
   useEffect(() => {
     if (!authReady || !isCloudAuthenticated || !firebaseUser) return;
     let cancelled = false;
 
     const replicateSubjectsToFirestore = async () => {
       try {
+        await localOfflineStore.ensureSeedHydrated();
         const snapshot = await api.getSubjectsLibrarySnapshot({
-          boardId: 'bseb',
-          classId: 'class-10',
-          limit: 30,
+          limit: 1500,
         });
-        if (cancelled || snapshot.sections.length === 0) return;
+        if (cancelled) return;
+
+        const byId = new Map<string, import('./types').ChapterSectionRecord>();
+        for (const sec of localOfflineStore.listAllCachedChapterSections()) {
+          byId.set(sec.id, sec);
+        }
+        for (const sec of snapshot.sections) {
+          const prev = byId.get(sec.id);
+          if (!prev || (sec.version || 1) >= (prev.version || 1)) {
+            byId.set(sec.id, sec);
+          }
+        }
+        const allSections = Array.from(byId.values());
+        if (allSections.length === 0) return;
 
         let syncedMap: Record<string, number> = {};
         try {
@@ -1243,18 +1255,24 @@ function StudyQuizMainApp() {
           syncedMap = {};
         }
 
-        const pending = snapshot.sections.filter(
+        const pending = allSections.filter(
           (sec) => sec.content.trim().length >= 40 && (syncedMap[sec.id] ?? 0) < (sec.version || 1)
         );
         if (pending.length === 0) return;
 
         let uploaded = 0;
-        for (const sec of pending.slice(0, 8)) {
+        const batchToUpload = pending.slice(0, 48);
+        for (let i = 0; i < batchToUpload.length; i += 4) {
           if (cancelled) break;
-          await syncCloudChapterSection(firebaseUser, sec);
-          syncedMap[sec.id] = sec.version || 1;
-          uploaded += 1;
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          const chunk = batchToUpload.slice(i, i + 4);
+          await Promise.all(
+            chunk.map(async (sec) => {
+              await syncCloudChapterSection(firebaseUser, sec);
+              syncedMap[sec.id] = sec.version || 1;
+              uploaded += 1;
+            })
+          );
+          await new Promise((resolve) => setTimeout(resolve, 180));
         }
         if (uploaded > 0) {
           try {
@@ -1273,10 +1291,10 @@ function StudyQuizMainApp() {
 
     const initialTimer = window.setTimeout(() => {
       void replicateSubjectsToFirestore();
-    }, 4500);
+    }, 3500);
     const periodicTimer = window.setInterval(() => {
       void replicateSubjectsToFirestore();
-    }, 90_000);
+    }, 22_000);
 
     return () => {
       cancelled = true;

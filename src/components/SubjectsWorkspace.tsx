@@ -50,6 +50,7 @@ import {
 } from '../data/subjectsSyllabus';
 import { api } from '../services/api';
 import {
+  fetchCloudBoardSections,
   fetchCloudChapterSections,
   subscribeCloudChapterSections,
   syncCloudChapterSection,
@@ -350,9 +351,45 @@ export function SubjectsWorkspace({
     setSubjects(localSubjects);
     setLoadingSyllabus(true);
     try {
+      await localOfflineStore.ensureSeedHydrated();
+      const localSyllabus = localOfflineStore.buildLocalSubjectsSyllabus({
+        classId,
+        boardId,
+        classLabel,
+      });
+      setSubjects(localSyllabus.subjects);
+      setChapterProgressMap(localSyllabus.chapterProgress);
+
       const res = await api.getSubjectsSyllabus({ classId, boardId, classLabel });
       setSubjects(res.subjects);
-      setChapterProgressMap(res.chapterProgress ?? {});
+      setChapterProgressMap(res.chapterProgress ?? localSyllabus.chapterProgress);
+
+      // Universal cloud sync: fetch board sections from Firestore (/subjectChapterSections)
+      // Works for ANY Gmail account and even logged-out guests on installed Android APKs!
+      void fetchCloudBoardSections({ classId, boardId }).then((cloudSections) => {
+        if (cloudSections.length === 0) return;
+        localOfflineStore.saveCachedChapterSections(cloudSections);
+        const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
+          classId,
+          boardId,
+          classLabel,
+        });
+        setChapterProgressMap((prev) => {
+          const merged = { ...prev };
+          for (const [chId, locProg] of Object.entries(enrichedLocal.chapterProgress)) {
+            const cur = merged[chId];
+            if (
+              !cur ||
+              locProg.savedSections > cur.savedSections ||
+              (locProg.savedSections === cur.savedSections &&
+                locProg.verifiedSections > cur.verifiedSections)
+            ) {
+              merged[chId] = locProg;
+            }
+          }
+          return merged;
+        });
+      });
     } catch {
       // Keep local syllabus gracefully if offline
     } finally {
@@ -517,7 +554,7 @@ export function SubjectsWorkspace({
     [batchStarting, boardId, busySectionType, classId, classLabel, firebaseUser]
   );
 
-  // Load chapter learning bundle + merge with Firestore cloud cache if signed in
+  // Load chapter learning bundle + merge with seed cache and universal Firestore cloud cache
   const loadChapterBundle = useCallback(
     async (
       target: {
@@ -542,7 +579,16 @@ export function SubjectsWorkspace({
       });
 
       if (!silent) {
-        const cached = localOfflineStore.getCachedChapterBundle(chapterKey);
+        const cached =
+          localOfflineStore.getCachedChapterBundle(chapterKey) ??
+          localOfflineStore.buildLocalChapterBundle({
+            classId,
+            classLabel,
+            boardId,
+            subjectId: target.subjectId,
+            partId: target.partId,
+            chapterId: target.chapterId,
+          });
         if (cached) setBundle(cached);
       }
 
@@ -586,7 +632,9 @@ export function SubjectsWorkspace({
             (t) => mergedBundle.sections[t]?.content?.trim().length >= 20
           ).length;
           const verifiedSections = LEARNING_SECTIONS_ORDER.filter(
-            (t) => mergedBundle.sections[t]?.status === 'VERIFIED'
+            (t) =>
+              mergedBundle.sections[t]?.content?.trim().length >= 20 &&
+              mergedBundle.sections[t]?.status === 'VERIFIED'
           ).length;
           mergedBundle = {
             ...mergedBundle,
@@ -605,6 +653,7 @@ export function SubjectsWorkspace({
           };
         }
 
+        localOfflineStore.saveCachedChapterBundle(mergedBundle);
         setBundle(mergedBundle);
         setChapterProgressMap((prev) => ({
           ...prev,
@@ -622,44 +671,79 @@ export function SubjectsWorkspace({
           }).then(async (cloudSections) => {
             let hydratedAny = false;
             const toCache: ChapterSectionRecord[] = [];
+            let cloudMergedBundle = mergedBundle;
             for (const secType of LEARNING_SECTIONS_ORDER) {
               const cloudRec = cloudSections[secType];
-              const localRec = mergedBundle.sections[secType];
+              const localRec = cloudMergedBundle.sections[secType];
               if (cloudRec && shouldPreferIncomingSection(localRec, cloudRec, true)) {
                 toCache.push(cloudRec);
-                await api.hydrateChapterSectionToBackend(cloudRec);
+                cloudMergedBundle = {
+                  ...cloudMergedBundle,
+                  sections: {
+                    ...cloudMergedBundle.sections,
+                    [secType]: cloudRec,
+                  },
+                };
+                void api.hydrateChapterSectionToBackend(cloudRec);
                 hydratedAny = true;
               }
             }
             if (toCache.length > 0) {
               localOfflineStore.saveCachedChapterSections(toCache);
             }
-            let latestBundle = mergedBundle;
             if (hydratedAny) {
-              const refreshed = await api
-                .getChapterLearningBundle({
-                  classId,
-                  classLabel,
-                  boardId,
-                  subjectId: target.subjectId,
-                  partId: target.partId,
-                  chapterId: target.chapterId,
-                })
-                .catch(() => null);
-              if (refreshed) {
-                setBundle(refreshed);
-                latestBundle = refreshed;
-              }
+              const savedSections = LEARNING_SECTIONS_ORDER.filter(
+                (t) => cloudMergedBundle.sections[t]?.content?.trim().length >= 20
+              ).length;
+              const verifiedSections = LEARNING_SECTIONS_ORDER.filter(
+                (t) =>
+                  cloudMergedBundle.sections[t]?.content?.trim().length >= 20 &&
+                  cloudMergedBundle.sections[t]?.status === 'VERIFIED'
+              ).length;
+              cloudMergedBundle = {
+                ...cloudMergedBundle,
+                progress: {
+                  ...cloudMergedBundle.progress,
+                  savedSections,
+                  verifiedSections,
+                  completionPercent: Math.round((savedSections / 7) * 100),
+                  overallStatus:
+                    verifiedSections === 7
+                      ? 'VERIFIED'
+                      : savedSections > 0
+                        ? 'SAVED'
+                        : cloudMergedBundle.progress.overallStatus,
+                },
+              };
+              localOfflineStore.saveCachedChapterBundle(cloudMergedBundle);
+              setBundle(cloudMergedBundle);
+              setChapterProgressMap((prev) => ({
+                ...prev,
+                [target.chapterId]: cloudMergedBundle.progress,
+              }));
             }
             // Gently upgrade any remaining legacy ASCII diagram in this chapter (max 2, one-shot)
-            void autoUpgradeAsciiSectionsInBundle(latestBundle, target);
+            void autoUpgradeAsciiSectionsInBundle(cloudMergedBundle, target);
           });
         }
       } catch (err) {
         if (!silent) {
-          const cached = localOfflineStore.getCachedChapterBundle(chapterKey);
-          if (cached) {
-            setBundle(cached);
+          const fallbackBundle =
+            localOfflineStore.getCachedChapterBundle(chapterKey) ??
+            localOfflineStore.buildLocalChapterBundle({
+              classId,
+              classLabel,
+              boardId,
+              subjectId: target.subjectId,
+              partId: target.partId,
+              chapterId: target.chapterId,
+            });
+          if (fallbackBundle) {
+            setBundle(fallbackBundle);
+            setChapterProgressMap((prev) => ({
+              ...prev,
+              [target.chapterId]: fallbackBundle.progress,
+            }));
           } else {
             setBundleError(
               err instanceof Error

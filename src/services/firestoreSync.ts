@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -1367,6 +1368,41 @@ export async function fetchCloudChapterSections(params: {
     })
   );
   return out;
+}
+
+/**
+ * Fetches all saved/verified learning sections for a class & board from Firestore
+ * (/subjectChapterSections). Works for ALL users (any Gmail account and even logged-out guests)
+ * so every APK and browser displays real board-wide chapter progress even if the Express server
+ * is offline or running an older Render deployment.
+ */
+export async function fetchCloudBoardSections(params: {
+  classId: string;
+  boardId: BoardId;
+}): Promise<ChapterSectionRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'subjectChapterSections'),
+      where('classId', '==', params.classId),
+      where('boardId', '==', params.boardId),
+      limit(650)
+    );
+    const snap = await getDocs(q);
+    const results: ChapterSectionRecord[] = [];
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const hydrated = hydrateChapterSectionDoc(d.id, data, {
+        classId: params.classId,
+        boardId: params.boardId,
+      });
+      if (hydrated) {
+        results.push(hydrated);
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
 }
 
 /**
