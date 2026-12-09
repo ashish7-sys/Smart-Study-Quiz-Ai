@@ -1,5 +1,5 @@
-export const APP_VERSION_NAME = '1.3.1';
-export const APP_VERSION_CODE = 5;
+export const APP_VERSION_NAME = '1.3.2';
+export const APP_VERSION_CODE = 6;
 
 export const GITHUB_REPO_OWNER = 'ashish7-sys';
 export const GITHUB_REPO_NAME = 'Smart-Study-Quiz-Ai';
@@ -9,7 +9,9 @@ export const GITHUB_RELEASES_LIST_API_URL = `https://api.github.com/repos/${GITH
 export const REMOTE_VERSION_MANIFEST_URL = `https://raw.githubusercontent.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/main/public/version.json`;
 export const DEFAULT_APK_DOWNLOAD_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest/download/StudyQuiz-AI-signed.apk`;
 export const DEFAULT_RELEASE_PAGE_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
-export const DEFAULT_PRODUCTION_API_URL = 'https://studyquiz-ai-api.onrender.com';
+export const DEFAULT_PRODUCTION_API_URL =
+  'https://ais-pre-t2ddydp2sfh2gcp5a6gs64-129876694118.asia-southeast1.run.app';
+export const FALLBACK_PRODUCTION_API_URL = 'https://studyquiz-ai-api.onrender.com';
 
 /**
  * Normalizes version tags like "v1.2.3", "1.2", or "1.2.3-beta" into numeric tuples.

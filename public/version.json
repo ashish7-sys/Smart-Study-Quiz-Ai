@@ -1,14 +1,14 @@
 {
-  "versionName": "1.3.1",
-  "versionCode": 5,
+  "versionName": "1.3.2",
+  "versionCode": 6,
   "apkUrl": "https://github.com/ashish7-sys/Smart-Study-Quiz-Ai/releases/latest/download/StudyQuiz-AI-signed.apk",
   "releasePageUrl": "https://github.com/ashish7-sys/Smart-Study-Quiz-Ai/releases/latest",
-  "apiBaseUrl": "https://studyquiz-ai-api.onrender.com",
-  "publishedAt": "2026-12-04",
+  "apiBaseUrl": "https://ais-pre-t2ddydp2sfh2gcp5a6gs64-129876694118.asia-southeast1.run.app",
+  "publishedAt": "2026-12-08",
   "forceUpdate": false,
   "releaseNotes": [
-    "Instant 0ms Home launch for logged-in users with background verification and zero login flash.",
-    "Reliable In-App Auto-Updater with automatic version detection and one-tap Android installation.",
-    "Enhanced Hinata AI Assistant, Video Link Study cloud caching, and Exam / Mock Test Mode."
+    "Pre-connected directly to the high-speed StudyQuiz AI Cloud Run server with automatic Render fallback.",
+    "Instant Gemini-style word-by-word streaming AI Chat and 20-image Live Vision exam paper checking.",
+    "Universal cross-device Bihar Board / CBSE / ICSE Subjects curriculum sync across Web and Android APK."
   ]
 }

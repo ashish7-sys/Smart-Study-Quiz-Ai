@@ -608,6 +608,36 @@ export class SubjectsContentStore {
       ...rec,
       versionHistory: [],
     }));
+
+    // When exporting to the default public/subjects-seed.json, avoid redundant disk writes if unchanged
+    if (!outputPath && fs.existsSync(targetPath)) {
+      try {
+        const existingRaw = fs.readFileSync(targetPath, 'utf-8');
+        const existingParsed = JSON.parse(existingRaw) as {
+          totalSections?: number;
+          sections?: ChapterSectionRecord[];
+        };
+        const existingCount = Array.isArray(existingParsed.sections)
+          ? existingParsed.sections.length
+          : Number(existingParsed.totalSections) || 0;
+        if (sections.length === 0 && existingCount > 0) {
+          return { count: existingCount, filePath: targetPath };
+        }
+        const latestNewUpdatedAt = sections[0]?.updatedAt || '';
+        const latestExistingUpdatedAt = Array.isArray(existingParsed.sections)
+          ? existingParsed.sections[0]?.updatedAt || ''
+          : '';
+        if (
+          existingCount === sections.length &&
+          latestNewUpdatedAt === latestExistingUpdatedAt
+        ) {
+          return { count: sections.length, filePath: targetPath };
+        }
+      } catch {
+        // Proceed with fresh export if existing seed could not be parsed
+      }
+    }
+
     const payload = {
       schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),

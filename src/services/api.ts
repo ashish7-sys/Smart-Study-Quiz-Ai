@@ -11,7 +11,10 @@ import type {
   VerifiedWebSource,
 } from '../types';
 import { isNativeCapacitorApp } from '../firebase';
-import { DEFAULT_PRODUCTION_API_URL } from '../config/appVersion';
+import {
+  DEFAULT_PRODUCTION_API_URL,
+  FALLBACK_PRODUCTION_API_URL,
+} from '../config/appVersion';
 import {
   localOfflineStore,
   normalizeQuizFile,
@@ -33,6 +36,28 @@ const ENV_API_BASE_URL =
 let backendOfflineUntilMs = 0;
 let warmUpTriggered = false;
 let keepAliveIntervalStarted = false;
+
+function isLegacyRenderUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const cleaned = url.trim().replace(/\/+$/, '').toLowerCase();
+  return cleaned === FALLBACK_PRODUCTION_API_URL.toLowerCase();
+}
+
+function migrateLegacyStoredApiUrls(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const storedRemote = window.localStorage.getItem(REMOTE_API_URL_KEY);
+    if (isLegacyRenderUrl(storedRemote)) {
+      window.localStorage.setItem(REMOTE_API_URL_KEY, DEFAULT_PRODUCTION_API_URL);
+    }
+    const storedCustom = window.localStorage.getItem(CUSTOM_API_URL_KEY);
+    if (isLegacyRenderUrl(storedCustom)) {
+      window.localStorage.removeItem(CUSTOM_API_URL_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
 function isAbortOrTimeoutError(err: unknown): boolean {
   if (!err) return false;
@@ -58,7 +83,7 @@ class ApiHttpError extends Error {
   }
 }
 
-/** Silently wakes up Render free-tier server as soon as the app opens and keeps it warm while active */
+/** Silently wakes up cloud backend server as soon as the app opens and keeps it warm while active */
 export function warmUpAiServerInBackground(): void {
   if (typeof window === 'undefined') return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
@@ -72,7 +97,7 @@ export function warmUpAiServerInBackground(): void {
     });
   }
 
-  // Gentle 4-minute keep-alive ping ONLY while visible on external cloud servers (e.g. Android APK -> Render)
+  // Gentle 4-minute keep-alive ping ONLY while visible on external cloud servers
   if (!keepAliveIntervalStarted && isNativeCapacitorApp()) {
     keepAliveIntervalStarted = true;
     window.setInterval(() => {
@@ -88,6 +113,7 @@ export function warmUpAiServerInBackground(): void {
 }
 
 if (typeof window !== 'undefined') {
+  migrateLegacyStoredApiUrls();
   // On standard web browsers (not Capacitor APK), never allow stale APK remote URLs to hijack same-origin API calls
   if (!isNativeCapacitorApp()) {
     try {
@@ -102,7 +128,7 @@ if (typeof window !== 'undefined') {
 export function getActiveApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
     const custom = window.localStorage.getItem(CUSTOM_API_URL_KEY)?.trim().replace(/\/+$/, '');
-    if (custom) return custom;
+    if (custom && !isLegacyRenderUrl(custom)) return custom;
   }
   if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
 
@@ -111,17 +137,28 @@ export function getActiveApiBaseUrl(): string {
   if (isNativeCapacitorApp()) {
     if (typeof window !== 'undefined') {
       const discovered = window.localStorage.getItem(REMOTE_API_URL_KEY)?.trim().replace(/\/+$/, '');
-      if (discovered) return discovered;
+      if (discovered && !isLegacyRenderUrl(discovered)) return discovered;
     }
     return DEFAULT_PRODUCTION_API_URL;
   }
   return '';
 }
 
+export function getAlternateApiBaseUrl(currentBase?: string): string {
+  const active = (currentBase ?? getActiveApiBaseUrl()).trim().replace(/\/+$/, '');
+  if (!isNativeCapacitorApp()) {
+    return active ? '' : DEFAULT_PRODUCTION_API_URL;
+  }
+  if (active.toLowerCase() === DEFAULT_PRODUCTION_API_URL.toLowerCase()) {
+    return FALLBACK_PRODUCTION_API_URL;
+  }
+  return DEFAULT_PRODUCTION_API_URL;
+}
+
 export function setCustomApiBaseUrl(url: string): void {
   if (typeof window === 'undefined') return;
   const cleaned = url.trim().replace(/\/+$/, '');
-  if (cleaned) {
+  if (cleaned && !isLegacyRenderUrl(cleaned)) {
     window.localStorage.setItem(CUSTOM_API_URL_KEY, cleaned);
   } else {
     window.localStorage.removeItem(CUSTOM_API_URL_KEY);
@@ -132,7 +169,8 @@ export function setCustomApiBaseUrl(url: string): void {
 export function setDiscoveredApiBaseUrl(url: string): void {
   if (typeof window === 'undefined' || !isNativeCapacitorApp()) return;
   const cleaned = url.trim().replace(/\/+$/, '');
-  if (cleaned && /^https:\/\//i.test(cleaned)) {
+  // Never overwrite the active primary Cloud Run URL with an older manifest's legacy Render URL
+  if (cleaned && /^https:\/\//i.test(cleaned) && !isLegacyRenderUrl(cleaned)) {
     window.localStorage.setItem(REMOTE_API_URL_KEY, cleaned);
     backendOfflineUntilMs = 0;
   }
@@ -361,6 +399,28 @@ async function requestAiJson<T>(
           return await fetchJsonWithTimeout<T>(url, init, 75_000, '');
         } catch (sameOriginErr) {
           lastErr = sameOriginErr;
+        }
+      }
+
+      // On Android APK, if the active server returned 404/502/503/504 or network failure, automatically try the backup production server!
+      if (
+        isNativeCapacitorApp() &&
+        (status === 404 ||
+          status === 502 ||
+          status === 503 ||
+          status === 504 ||
+          status === 0 ||
+          msg.includes('Failed to fetch') ||
+          msg.includes('NetworkError') ||
+          msg.includes('Load failed'))
+      ) {
+        const alternateBase = getAlternateApiBaseUrl(activeBase);
+        if (alternateBase && alternateBase !== activeBase) {
+          try {
+            return await fetchJsonWithTimeout<T>(url, init, 65_000, alternateBase);
+          } catch {
+            // Keep original error and continue wakeup retry loop
+          }
         }
       }
 
@@ -692,14 +752,68 @@ export const api = {
     }>;
     isTranslateMode?: boolean;
   }): Promise<{ results: import('./liveVisionClient').LiveVisionExtractResponseItem[] }> {
-    return requestAiJson(
-      '/api/ai-chat/extract-images',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      65_000
-    );
+    try {
+      return await requestAiJson(
+        '/api/ai-chat/extract-images',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        65_000
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isLegacy404 =
+        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
+        /404|older version|unexpected response/i.test(msg);
+      if (!isLegacy404) {
+        throw err;
+      }
+
+      // Automatic compatibility fallback for older deployed servers that only have POST /api/chat (up to 4 images per batch)
+      const batchImages = payload.images.slice(0, 4);
+      const imageLabels = batchImages
+        .map((img, i) => `Image ${img.index + 1} (${img.label || `photo-${i + 1}`})`)
+        .join(', ');
+      const prompt = payload.isTranslateMode
+        ? `Carefully read all visible text, questions, options, formulas, and handwritten/pen marks in each attached photo (${imageLabels}) and transcribe + translate each image clearly in order.`
+        : `Carefully transcribe every visible question, all options (A/B/C/D), formulas, diagrams, and any pen tick/mark/circle made by the student in each attached photo (${imageLabels}) in exact order.`;
+
+      const fallbackChat = await requestAiJson<{
+        reply: string;
+        modelUsed?: string;
+      }>(
+        '/api/chat',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            messages: [{ role: 'user', text: prompt }],
+            images: batchImages.map((img) => ({
+              mimeType: img.mimeType,
+              data: img.data,
+              label: img.label,
+            })),
+            forceQuiz: false,
+          }),
+        },
+        65_000
+      );
+
+      const extractedText = (fallbackChat?.reply || '').trim();
+      return {
+        results: batchImages.map((img, idx) => ({
+          index: img.index,
+          label: img.label || `Image ${img.index + 1}`,
+          text:
+            idx === 0
+              ? extractedText
+              : `(Included in batch transcription with Image ${batchImages[0].index + 1})`,
+          modelUsed: fallbackChat?.modelUsed || 'chat-fallback',
+          success: Boolean(extractedText),
+          ...(extractedText ? {} : { error: 'Empty transcription from fallback route' }),
+        })),
+      };
+    }
   },
 
   async sendAiChat(payload: {

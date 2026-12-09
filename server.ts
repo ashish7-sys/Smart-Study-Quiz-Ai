@@ -466,12 +466,16 @@ async function startServer() {
         );
         const codeMatch = String(data.body || '').match(/versionCode:\s*(\d+)/i);
         const payload = {
-          versionName: versionName || String(fallbackManifest?.versionName || '1.2.0'),
+          versionName: versionName || String(fallbackManifest?.versionName || '1.3.2'),
           versionCode: codeMatch ? Number.parseInt(codeMatch[1], 10) : undefined,
           apkUrl:
             apkAsset?.browser_download_url ||
             `https://github.com/${repo}/releases/latest/download/StudyQuiz-AI-signed.apk`,
           releasePageUrl: data.html_url || `https://github.com/${repo}/releases/latest`,
+          apiBaseUrl: String(
+            fallbackManifest?.apiBaseUrl ||
+              'https://ais-pre-t2ddydp2sfh2gcp5a6gs64-129876694118.asia-southeast1.run.app'
+          ),
           publishedAt: data.published_at,
           forceUpdate: false,
           releaseNotes: String(data.body || '')
@@ -3646,8 +3650,11 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live API WS ready at /ws/live-assistant)`);
-    // Automatically start continuous multi-model fallback curriculum generation on boot (Bihar Board Class 10 first)
-    subjectsAutopilot.start();
+    // Start continuous multi-model fallback curriculum generation after a brief 45s boot quiet window
+    // so server restarts and build snapshots finish cleanly without concurrent background disk writes.
+    setTimeout(() => {
+      subjectsAutopilot.start();
+    }, 45_000).unref();
   });
 }
 
