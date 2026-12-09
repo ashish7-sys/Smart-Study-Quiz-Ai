@@ -787,6 +787,158 @@ export const api = {
     };
   },
 
+  async streamAiChat(
+    payload: {
+      messages: Array<{ role: 'user' | 'assistant'; text: string }>;
+      images?: Array<{
+        mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+        data: string;
+        label?: string;
+      }>;
+      extractedImageContext?: string;
+      chapterContext?: import('../types').ChapterAiContext | null;
+    },
+    callbacks: {
+      onChunk: (deltaText: string) => void;
+      onDone?: (meta: { modelUsed: string; modelLabel: string; chatTitle?: string }) => void;
+    },
+    options?: { signal?: AbortSignal; inactivityTimeoutMs?: number }
+  ): Promise<{ fullText: string; modelUsed: string; modelLabel: string; chatTitle?: string }> {
+    const timeoutMs = options?.inactivityTimeoutMs ?? 45_000;
+    const controller = new AbortController();
+
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetInactivityTimer = () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => controller.abort(), timeoutMs);
+    };
+
+    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const requestBody = {
+      ...payload,
+      userName: currentProfile.userName ?? undefined,
+      studentClass: currentProfile.studentClass ?? undefined,
+    };
+
+    try {
+      resetInactivityTimer();
+
+      const baseUrl = getActiveApiBaseUrl();
+      const targetUrl = `${baseUrl}/api/ai-chat/stream`;
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      if (response.status === 429) {
+        throw new Error(
+          'Too many requests right now — please wait a few seconds and try again.'
+        );
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      const isSseResponse = response.ok && Boolean(response.body) && contentType.includes('text/event-stream');
+
+      // Graceful fallback if talking to an older deployed server before Render finishes redeploying /api/ai-chat/stream
+      if (!isSseResponse && (response.status === 404 || !contentType.includes('text/event-stream'))) {
+        if (!response.ok && response.status !== 404) {
+          throw new Error(`Could not start AI stream (HTTP ${response.status}). Please retry.`);
+        }
+        const fallbackRes = await api.sendAiChat({
+          messages: payload.messages,
+          images: payload.images,
+          extractedImageContext: payload.extractedImageContext,
+          forceQuiz: false,
+          chapterContext: payload.chapterContext,
+        });
+        if (fallbackRes.reply) {
+          callbacks.onChunk(fallbackRes.reply);
+        }
+        callbacks.onDone?.({
+          modelUsed: fallbackRes.modelUsed,
+          modelLabel: fallbackRes.modelLabel,
+          chatTitle: fallbackRes.chatTitle,
+        });
+        return {
+          fullText: fallbackRes.reply,
+          modelUsed: fallbackRes.modelUsed,
+          modelLabel: fallbackRes.modelLabel,
+          chatTitle: fallbackRes.chatTitle,
+        };
+      }
+
+      if (!response.ok || !response.body) {
+        throw new Error(`Could not start AI stream (HTTP ${response.status}). Please retry.`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let fullText = '';
+      let modelUsed = 'gemini-2.5-flash';
+      let modelLabel = 'Gemini 2.5 Flash';
+      let chatTitle: string | undefined;
+
+      while (true) {
+        resetInactivityTimer();
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() ?? '';
+
+        for (const rawEvent of events) {
+          const line = rawEvent
+            .split('\n')
+            .find((l) => l.startsWith('data:'));
+          if (!line) continue;
+
+          let parsed: {
+            type?: string;
+            text?: string;
+            modelUsed?: string;
+            modelLabel?: string;
+            chatTitle?: string;
+            message?: string;
+          };
+          try {
+            parsed = JSON.parse(line.slice(5).trim());
+          } catch {
+            continue;
+          }
+
+          if (parsed.type === 'chunk' && typeof parsed.text === 'string') {
+            fullText += parsed.text;
+            callbacks.onChunk(parsed.text);
+          } else if (parsed.type === 'done') {
+            if (parsed.modelUsed) modelUsed = parsed.modelUsed;
+            if (parsed.modelLabel) modelLabel = parsed.modelLabel;
+            if (parsed.chatTitle) chatTitle = parsed.chatTitle;
+          } else if (parsed.type === 'error') {
+            throw new Error(parsed.message || 'Stream interrupted. Please try again.');
+          }
+        }
+      }
+
+      callbacks.onDone?.({ modelUsed, modelLabel, chatTitle });
+      return { fullText, modelUsed, modelLabel, chatTitle };
+    } catch (err) {
+      if (controller.signal.aborted && !options?.signal?.aborted) {
+        throw new Error('Response timed out. Please check your internet and try again.');
+      }
+      throw err;
+    } finally {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      options?.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  },
+
   async extractStudyPreview(payload: {
     files?: Array<{
       mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';

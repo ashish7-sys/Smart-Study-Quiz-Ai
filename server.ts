@@ -10,6 +10,12 @@ import {
   type ExtractImageInput,
 } from './server/liveVisionExtractor.ts';
 import {
+  FriendlyApiError,
+  streamFastStudyChat,
+  type StreamChatImage,
+  type StreamChatMessage,
+} from './server/geminiStream.ts';
+import {
   claimFirstRunAdminPassword,
   createAdminSession,
   extractBearerToken,
@@ -1120,6 +1126,136 @@ async function startServer() {
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // --- Instant Gemini-Style SSE Streaming Chat Route (gemini-2.5-flash + thinkingBudget: 0) ---
+  app.post('/api/ai-chat/stream', aiRateLimiter, async (req, res) => {
+    const body = req.body ?? {};
+    const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+    const sanitizedMessages: StreamChatMessage[] = rawMessages
+      .slice(-14)
+      .filter(
+        (m: unknown): m is { role: 'user' | 'assistant'; text: string } =>
+          Boolean(m) &&
+          typeof m === 'object' &&
+          ((m as { role?: unknown }).role === 'user' ||
+            (m as { role?: unknown }).role === 'assistant') &&
+          typeof (m as { text?: unknown }).text === 'string' &&
+          (m as { text: string }).text.trim().length > 0
+      )
+      .map((m: { role: 'user' | 'assistant'; text: string }) => ({
+        role: m.role,
+        text: m.text.trim().slice(0, 4000),
+      }));
+
+    const rawImages = Array.isArray(body.images) ? body.images : [];
+    const sanitizedImages: StreamChatImage[] = [];
+    for (const item of rawImages.slice(0, 4)) {
+      if (
+        item &&
+        typeof item.data === 'string' &&
+        item.data.length > 20 &&
+        typeof item.mimeType === 'string' &&
+        ALLOWED_MIME_TYPES.has(item.mimeType)
+      ) {
+        sanitizedImages.push({
+          mimeType: item.mimeType as StreamChatImage['mimeType'],
+          data: item.data,
+          label: typeof item.label === 'string' ? item.label.slice(0, 80) : undefined,
+        });
+      }
+    }
+
+    const extractedImageContext =
+      typeof body.extractedImageContext === 'string'
+        ? body.extractedImageContext.trim().slice(0, 60_000)
+        : '';
+
+    if (
+      sanitizedMessages.length === 0 &&
+      sanitizedImages.length === 0 &&
+      extractedImageContext.length === 0
+    ) {
+      res.status(400).json({ error: 'Message or image is required.' });
+      return;
+    }
+
+    const systemInstruction =
+      typeof body.systemInstruction === 'string' && body.systemInstruction.trim()
+        ? body.systemInstruction.trim().slice(0, 12_000)
+        : undefined;
+    const callerUserName =
+      typeof body.userName === 'string' && body.userName.trim()
+        ? body.userName.trim().slice(0, 60)
+        : null;
+    const callerStudentClass =
+      typeof body.studentClass === 'string' && body.studentClass.trim()
+        ? body.studentClass.trim().slice(0, 60)
+        : null;
+    const chapterContext = sanitizeChapterAiContext(body.chapterContext);
+
+    // Standard SSE headers + disable proxy buffering (essential on Render/Nginx)
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let closed = false;
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    req.on('close', () => {
+      closed = true;
+      abortController.abort();
+    });
+
+    try {
+      const result = await streamFastStudyChat({
+        messages: sanitizedMessages,
+        images: sanitizedImages,
+        extractedImageContext: extractedImageContext || undefined,
+        chapterContext,
+        userName: callerUserName,
+        studentClass: callerStudentClass,
+        systemInstruction,
+        signal: abortController.signal,
+        onChunk: (deltaText) => {
+          sendEvent({ type: 'chunk', text: deltaText });
+        },
+      });
+
+      sendEvent({
+        type: 'done',
+        modelUsed: result.modelUsed,
+        modelLabel: result.modelLabel,
+        chatTitle: result.chatTitle,
+      });
+    } catch (err) {
+      const friendly =
+        err instanceof FriendlyApiError
+          ? err
+          : new FriendlyApiError(
+              'Too many requests or temporary connection error. Please try again in a few seconds.',
+              500,
+              true
+            );
+
+      sendEvent({
+        type: 'error',
+        message: friendly.message,
+        statusCode: friendly.statusCode,
+        retryable: friendly.retryable,
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

@@ -338,7 +338,91 @@ export function AiStudyChatView({
         }
       }
 
-      // Stage 2: Send text messages + extractedImageContext (images: []) to the main chat model
+      // Stage 2: Route Quiz Mode / explicit quiz creation prompts to structured JSON quiz engine,
+      // and route all normal chat/doubt/photo questions to instant SSE streaming (gemini-2.5-flash)
+      const isNaturalQuizCommand =
+        !shouldForceQuiz &&
+        (/\b(create|make|generate|build|prepare|ban[ao]|banao|banwa|taiyar)\b[\s\S]{0,45}\b(quiz|mcq|mcqs|test|mock test|practice test)\b/i.test(
+          displayUserText
+        ) ||
+          /(क्विज़|क्विज|टेस्ट|एमसीक्यू)[\s\S]{0,25}(बनाओ|बनाइए|बनाना|बना\s*दो|तैयार\s*करो)/i.test(
+            displayUserText
+          ));
+
+      if (!shouldForceQuiz && !isNaturalQuizCommand) {
+        const aiMsgId = `chat-a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+        // 1. Insert live assistant placeholder immediately for zero perceived wait
+        const placeholderMsg: AiChatMessage = {
+          id: aiMsgId,
+          role: 'assistant',
+          text: '',
+          modelUsed: 'gemini-2.5-flash',
+          modelLabel: 'Gemini 2.5 Flash',
+          timestamp: new Date().toISOString(),
+        };
+        onSetMessages((prev) => [...prev, placeholderMsg]);
+
+        try {
+          const streamRes = await api.streamAiChat(
+            {
+              messages: apiMessages,
+              images: fallbackDirectImages,
+              extractedImageContext,
+              chapterContext: chapterContext ?? undefined,
+            },
+            {
+              onChunk: (deltaText) => {
+                setImageProgressText(null);
+                onSetMessages((prev) =>
+                  prev.map((m) => (m.id === aiMsgId ? { ...m, text: m.text + deltaText } : m))
+                );
+              },
+              onDone: ({ modelUsed, modelLabel, chatTitle }) => {
+                onSetMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === aiMsgId
+                      ? {
+                          ...m,
+                          text: m.text.replace(/^\s*\[\[\s*CHAT_TITLE\s*:[^\]]*\]\]\s*/i, ''),
+                          modelUsed,
+                          modelLabel,
+                          ...(chatTitle ? { chatTitle } : {}),
+                        }
+                      : m
+                  )
+                );
+              },
+            }
+          );
+
+          if (!streamRes.fullText.trim()) {
+            throw new Error('No response received. Please try again.');
+          }
+        } catch (err) {
+          const friendlyMsg =
+            err instanceof Error
+              ? err.message
+              : 'Too many requests right now — please wait a few seconds and try again.';
+
+          // Preserve any partial text already streamed; otherwise show clean error bubble
+          onSetMessages((prev) =>
+            prev.map((m) =>
+              m.id === aiMsgId
+                ? m.text.trim()
+                  ? m
+                  : { ...m, text: friendlyMsg, isError: true }
+                : m
+            )
+          );
+          setLocalError(friendlyMsg);
+        } finally {
+          setImageProgressText(null);
+          setIsSending(false);
+        }
+        return;
+      }
+
       const res = await api.sendAiChat({
         messages: apiMessages,
         images: fallbackDirectImages,
@@ -373,7 +457,7 @@ export function AiStudyChatView({
       const msg =
         err instanceof Error
           ? err.message
-          : 'AI is temporarily busy. Please try sending your message again.';
+          : 'Too many requests right now — please wait a few seconds and try again.';
       onSetMessages((prev) => [
         ...prev,
         {
@@ -717,8 +801,15 @@ export function AiStudyChatView({
                     <div className="font-devanagari break-words text-[14px]">
                       {isUser ? (
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.text}</p>
+                      ) : msg.text.trim() ? (
+                        <RichAiText
+                          content={msg.text.replace(/^\s*\[\[\s*CHAT_TITLE\s*:[^\]]*\]\]\s*/i, '')}
+                        />
                       ) : (
-                        <RichAiText content={msg.text} />
+                        <div className="flex items-center gap-2 py-0.5 text-xs font-medium text-slate-500 dark:text-indigo-200/80">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" aria-hidden="true" />
+                          <span>{imageProgressText || 'StudyQuiz AI is responding...'}</span>
+                        </div>
                       )}
                     </div>
 
@@ -839,7 +930,7 @@ export function AiStudyChatView({
               );
             })}
 
-            {isSending && (
+            {isSending && messages[messages.length - 1]?.role !== 'assistant' && (
               <div className="flex items-start gap-2.5">
                 <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white">
                   <Sparkles className="h-4 w-4 animate-pulse" aria-hidden="true" />

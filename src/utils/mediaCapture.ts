@@ -6,7 +6,8 @@ export interface CapturedImagePayload {
   fingerprint?: number[];
 }
 
-const MAX_DIMENSION = 1280;
+const MAX_DIMENSION = 1024;
+const DEFAULT_JPEG_QUALITY = 0.75;
 
 function computeGrayscaleFingerprint(source: CanvasImageSource): number[] {
   try {
@@ -48,13 +49,15 @@ export function computeFrameChangeScore(prev: number[] | null, next: number[] | 
 function drawScaledCanvas(
   source: CanvasImageSource,
   srcWidth: number,
-  srcHeight: number
+  srcHeight: number,
+  maxDimension = MAX_DIMENSION,
+  quality = DEFAULT_JPEG_QUALITY
 ): { base64: string; previewUrl: string; fingerprint: number[] } {
-  let width = srcWidth || 1280;
-  let height = srcHeight || 720;
+  let width = srcWidth || maxDimension;
+  let height = srcHeight || Math.round(maxDimension * 0.75);
 
-  if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-    const ratio = Math.min(MAX_DIMENSION / width, MAX_DIMENSION / height);
+  if (width > maxDimension || height > maxDimension) {
+    const ratio = Math.min(maxDimension / width, maxDimension / height);
     width = Math.round(width * ratio);
     height = Math.round(height * ratio);
   }
@@ -64,11 +67,11 @@ function drawScaledCanvas(
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    throw new Error('Could not initialize canvas context for frame capture.');
+    throw new Error('Could not initialize canvas context for image compression.');
   }
 
   ctx.drawImage(source, 0, 0, width, height);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
   const base64 = dataUrl.split(',')[1] ?? '';
   const fingerprint = computeGrayscaleFingerprint(canvas);
   return { base64, previewUrl: dataUrl, fingerprint };
