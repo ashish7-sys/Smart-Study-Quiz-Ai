@@ -560,6 +560,8 @@ export function loadLastVideoStudyResult(): VideoStudyAnalysisResult | null {
 
 export interface PersistedExplainEntry {
   explanation: string;
+  verifiedCorrectIndex?: number | null;
+  keyDisagreesWithApp?: boolean;
   modelUsed: string;
   modelLabel: string;
   poolUsed: string;

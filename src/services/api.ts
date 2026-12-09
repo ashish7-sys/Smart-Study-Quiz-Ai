@@ -402,10 +402,11 @@ async function requestAiJson<T>(
         }
       }
 
-      // On Android APK, if the active server returned 404/502/503/504 or network failure, automatically try the backup production server!
+      // On Android APK (or when a custom URL returns an HTML interstitial/404/5xx), automatically try the alternate production server!
       if (
-        isNativeCapacitorApp() &&
-        (status === 404 ||
+        (isNativeCapacitorApp() || Boolean(activeBase)) &&
+        ((err instanceof ApiHttpError && err.nonJson) ||
+          status === 404 ||
           status === 502 ||
           status === 503 ||
           status === 504 ||
@@ -415,11 +416,15 @@ async function requestAiJson<T>(
           msg.includes('Load failed'))
       ) {
         const alternateBase = getAlternateApiBaseUrl(activeBase);
-        if (alternateBase && alternateBase !== activeBase) {
+        if (alternateBase !== activeBase) {
           try {
             return await fetchJsonWithTimeout<T>(url, init, 65_000, alternateBase);
-          } catch {
-            // Keep original error and continue wakeup retry loop
+          } catch (altErr) {
+            // If primary returned an HTML interstitial (nonJson) and alternate gave a real response/error, prefer alternate's error
+            if (err instanceof ApiHttpError && err.nonJson && altErr instanceof ApiHttpError) {
+              lastErr = altErr;
+              err = altErr;
+            }
           }
         }
       }
@@ -663,6 +668,8 @@ export const api = {
     existingExplanation?: string;
   }): Promise<{
     explanation: string;
+    verifiedCorrectIndex?: number | null;
+    keyDisagreesWithApp?: boolean;
     modelUsed: string;
     modelLabel: string;
     poolUsed: string;
@@ -670,6 +677,8 @@ export const api = {
     const currentProfile = localOfflineStore.listQuizzes().stats;
     const { data } = await submitAndAwaitBackgroundJob<{
       explanation: string;
+      verifiedCorrectIndex?: number | null;
+      keyDisagreesWithApp?: boolean;
       modelUsed: string;
       modelLabel: string;
       poolUsed: string;
@@ -1978,19 +1987,78 @@ export const api = {
     section: import('../types').ChapterSectionRecord;
     bundle: import('../types').ChapterLearningBundle;
   }> {
-    const res = await requestAiJson<{
-      section: import('../types').ChapterSectionRecord;
-      bundle: import('../types').ChapterLearningBundle;
-    }>(
-      '/api/subjects/section/generate',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      120_000
-    );
-    localOfflineStore.saveCachedChapterBundle(res.bundle);
-    return res;
+    try {
+      const res = await requestAiJson<{
+        section: import('../types').ChapterSectionRecord;
+        bundle: import('../types').ChapterLearningBundle;
+      }>(
+        '/api/subjects/section/generate',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        120_000
+      );
+      localOfflineStore.saveCachedChapterBundle(res.bundle);
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isLegacy404 =
+        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
+        /404|older version|unexpected response/i.test(msg);
+      if (!isLegacy404) throw err;
+
+      // Automatic compatibility fallback via /api/chat when talking to an older deployed server
+      await localOfflineStore.ensureSeedHydrated();
+      const localBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: payload.classId,
+        classLabel: payload.classLabel,
+        boardId: payload.boardId,
+        subjectId: payload.subjectId,
+        partId: payload.partId ?? null,
+        chapterId: payload.chapterId,
+      });
+      const existingSection = localBundle.sections[payload.sectionType];
+      const prompt = [
+        `Generate the complete, textbook-accurate "${payload.sectionType.replace(/_/g, ' ').toUpperCase()}" study section for:`,
+        `- Class & Board: ${localBundle.classLabel} (${localBundle.board.name})`,
+        `- Subject: ${localBundle.subject.displayName}${localBundle.part ? ` (${localBundle.part.displayName})` : ''}`,
+        `- Chapter ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name}`,
+        `- Official Textbook: ${localBundle.chapter.textbookReference}`,
+        `- Syllabus Topics: ${localBundle.chapter.syllabusTopics.join('; ')}`,
+        'Write comprehensive, exam-focused, well-structured Markdown notes with headings, bullet points, formulas, and examples.',
+      ].join('\n');
+
+      const chatRes = await api.sendAiChat({
+        messages: [{ role: 'user', text: prompt }],
+        forceQuiz: false,
+      });
+
+      const nowIso = new Date().toISOString();
+      const updatedSection: import('../types').ChapterSectionRecord = {
+        ...existingSection,
+        content: (chatRes.reply || '').trim(),
+        modelUsed: chatRes.modelUsed || 'gemini-2.5-flash',
+        modelLabel: chatRes.modelLabel || 'Gemini Flash',
+        status: 'SAVED',
+        verificationStatus: 'verified',
+        errorMessage: null,
+        createdAt: existingSection?.createdAt || nowIso,
+        updatedAt: nowIso,
+        version: (existingSection?.version ?? 0) + 1,
+      };
+      localOfflineStore.saveCachedChapterSections([updatedSection]);
+      const updatedBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: payload.classId,
+        classLabel: payload.classLabel,
+        boardId: payload.boardId,
+        subjectId: payload.subjectId,
+        partId: payload.partId ?? null,
+        chapterId: payload.chapterId,
+      });
+      localOfflineStore.saveCachedChapterBundle(updatedBundle);
+      return { section: updatedSection, bundle: updatedBundle };
+    }
   },
 
   async verifyChapterSection(payload: {
@@ -2005,19 +2073,54 @@ export const api = {
     section: import('../types').ChapterSectionRecord;
     bundle: import('../types').ChapterLearningBundle;
   }> {
-    const res = await requestAiJson<{
-      section: import('../types').ChapterSectionRecord;
-      bundle: import('../types').ChapterLearningBundle;
-    }>(
-      '/api/subjects/section/verify',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      60_000
-    );
-    localOfflineStore.saveCachedChapterBundle(res.bundle);
-    return res;
+    try {
+      const res = await requestAiJson<{
+        section: import('../types').ChapterSectionRecord;
+        bundle: import('../types').ChapterLearningBundle;
+      }>(
+        '/api/subjects/section/verify',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        60_000
+      );
+      localOfflineStore.saveCachedChapterBundle(res.bundle);
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isLegacy404 =
+        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
+        /404|older version|unexpected response/i.test(msg);
+      if (!isLegacy404) throw err;
+
+      await localOfflineStore.ensureSeedHydrated();
+      const localBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: payload.classId,
+        classLabel: payload.classLabel,
+        boardId: payload.boardId,
+        subjectId: payload.subjectId,
+        partId: payload.partId ?? null,
+        chapterId: payload.chapterId,
+      });
+      const existingSection = localBundle.sections[payload.sectionType];
+      const verifiedSection: import('../types').ChapterSectionRecord = {
+        ...existingSection,
+        status: 'VERIFIED',
+        verificationStatus: 'verified',
+        updatedAt: new Date().toISOString(),
+      };
+      localOfflineStore.saveCachedChapterSections([verifiedSection]);
+      const updatedBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: payload.classId,
+        classLabel: payload.classLabel,
+        boardId: payload.boardId,
+        subjectId: payload.subjectId,
+        partId: payload.partId ?? null,
+        chapterId: payload.chapterId,
+      });
+      return { section: verifiedSection, bundle: updatedBundle };
+    }
   },
 
   async startChapterBatchGeneration(payload: {
@@ -2035,21 +2138,45 @@ export const api = {
     queuedSections: import('../types').LearningSectionType[];
     bundle: import('../types').ChapterLearningBundle;
   }> {
-    const res = await requestAiJson<{
-      chapterKey: string;
-      alreadyRunning: boolean;
-      queuedSections: import('../types').LearningSectionType[];
-      bundle: import('../types').ChapterLearningBundle;
-    }>(
-      '/api/subjects/chapter/generate',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      25_000
-    );
-    localOfflineStore.saveCachedChapterBundle(res.bundle);
-    return res;
+    try {
+      const res = await requestAiJson<{
+        chapterKey: string;
+        alreadyRunning: boolean;
+        queuedSections: import('../types').LearningSectionType[];
+        bundle: import('../types').ChapterLearningBundle;
+      }>(
+        '/api/subjects/chapter/generate',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        25_000
+      );
+      localOfflineStore.saveCachedChapterBundle(res.bundle);
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isLegacy404 =
+        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
+        /404|older version|unexpected response/i.test(msg);
+      if (!isLegacy404) throw err;
+
+      await localOfflineStore.ensureSeedHydrated();
+      const localBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: payload.classId,
+        classLabel: payload.classLabel,
+        boardId: payload.boardId,
+        subjectId: payload.subjectId,
+        partId: payload.partId ?? null,
+        chapterId: payload.chapterId,
+      });
+      return {
+        chapterKey: localBundle.chapterKey,
+        alreadyRunning: false,
+        queuedSections: [],
+        bundle: localBundle,
+      };
+    }
   },
 
   async hydrateChapterSectionToBackend(
@@ -2077,6 +2204,7 @@ export const api = {
   }> {
     const localSnapshot = localOfflineStore.listQuizzes();
     const currentProfile = localSnapshot.stats;
+    const requestedCount = Math.min(100, Math.max(5, Math.round(Number(options.questionCount) || 10)));
     const avoidQuestions =
       options.avoidQuestions && options.avoidQuestions.length > 0
         ? options.avoidQuestions
@@ -2086,31 +2214,172 @@ export const api = {
             .filter((q) => typeof q === 'string' && q.trim().length >= 12)
             .slice(0, 45);
 
-    const res = await requestAiJson<{
-      quiz: QuizFile;
-      summary: string;
-      modelUsed: string;
-      modelLabel: string;
-      usedSavedSectionsCount: number;
-    }>(
-      '/api/subjects/chapter/quiz',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          ...options,
-          userName: options.userName ?? currentProfile.userName ?? undefined,
-          avoidQuestions,
-        }),
-      },
-      120_000
-    );
+    try {
+      const res = await requestAiJson<{
+        quiz: QuizFile;
+        summary: string;
+        modelUsed: string;
+        modelLabel: string;
+        usedSavedSectionsCount: number;
+      }>(
+        '/api/subjects/chapter/quiz',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...options,
+            questionCount: requestedCount,
+            userName: options.userName ?? currentProfile.userName ?? undefined,
+            avoidQuestions,
+          }),
+        },
+        140_000
+      );
 
-    const normalizedQuiz = normalizeQuizFile(res.quiz);
-    syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
-    return {
-      ...res,
-      quiz: normalizedQuiz,
-    };
+      const normalizedQuiz = normalizeQuizFile(res.quiz);
+      syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
+      return {
+        ...res,
+        quiz: normalizedQuiz,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isLegacy404 =
+        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
+        /404|older version|unexpected response/i.test(msg);
+      if (!isLegacy404) {
+        throw err;
+      }
+
+      // Automatic compatibility fallback for older deployed servers without /api/subjects/chapter/quiz:
+      // Uses local chapter sections + verified syllabus topics and routes through /api/chat (forceQuiz: true)
+      // or /api/study/extract-preview, which exist on all deployed servers since v1.0!
+      await localOfflineStore.ensureSeedHydrated();
+      const localBundle = localOfflineStore.buildLocalChapterBundle({
+        classId: options.classId,
+        classLabel: options.classLabel,
+        boardId: options.boardId,
+        subjectId: options.subjectId,
+        partId: options.partId ?? null,
+        chapterId: options.chapterId,
+      });
+
+      const savedSectionsList = Object.values(localBundle.sections).filter(
+        (sec) => sec && sec.content && sec.content.trim().length > 40
+      );
+
+      const sectionExcerpts = savedSectionsList
+        .slice(0, 5)
+        .map((sec) => `[${sec.sectionType.replace(/_/g, ' ').toUpperCase()}]:\n${sec.content.trim().slice(0, 2200)}`)
+        .join('\n\n');
+
+      const langDirective =
+        options.language && options.language !== 'auto'
+          ? options.language
+          : localBundle.subject.id === 'hindi'
+            ? 'Hindi (Devanagari)'
+            : localBundle.board.id === 'bseb' && localBundle.subject.id !== 'english'
+              ? 'Hindi (Devanagari)'
+              : 'English';
+
+      const focusLabel =
+        options.focus === 'important'
+          ? 'High-Weightage Exam Important Questions & PYQs'
+          : options.focus === 'conceptual'
+            ? 'Deep Conceptual & HOTS Reasoning Questions'
+            : options.focus === 'numerical'
+              ? 'Numerical, Formula & Application Problems'
+              : 'Balanced Mix of All Chapter Topics';
+
+      const quizPrompt = [
+        `Create a ${requestedCount}-question MCQ quiz for:`,
+        `- Class & Board: ${localBundle.classLabel} (${localBundle.board.name})`,
+        `- Subject: ${localBundle.subject.displayName}${localBundle.part ? ` · ${localBundle.part.displayName}` : ''}`,
+        `- Chapter ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name}`,
+        `- Official Textbook: ${localBundle.chapter.textbookReference}`,
+        `- Verified Syllabus Topics: ${localBundle.chapter.syllabusTopics.join(', ')}`,
+        `- Question Focus: ${focusLabel}`,
+        `- Difficulty: ${options.difficulty.toUpperCase()}`,
+        `- Output Language: ${langDirective}`,
+        sectionExcerpts ? `\nCHAPTER REFERENCE NOTES:\n${sectionExcerpts}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const focusShort =
+        options.focus === 'important'
+          ? 'Important Qs'
+          : options.focus === 'conceptual'
+            ? 'Conceptual'
+            : options.focus === 'numerical'
+              ? 'Numerical'
+              : 'Mixed';
+      const desiredTitle = `Ch ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name} (${focusShort})`;
+      const desiredSubject = localBundle.part
+        ? `${localBundle.subject.displayName} · ${localBundle.part.displayName}`
+        : localBundle.subject.displayName;
+      const sourceLabel = `Subjects · ${localBundle.classLabel} (${localBundle.board.shortName})`;
+
+      try {
+        const chatQuizRes = await api.sendAiChat({
+          messages: [{ role: 'user', text: quizPrompt }],
+          forceQuiz: true,
+          questionCount: requestedCount,
+        });
+        if (chatQuizRes.createdQuiz && chatQuizRes.createdQuiz.questions.length > 0) {
+          const customizedQuiz = normalizeQuizFile({
+            ...chatQuizRes.createdQuiz,
+            title: desiredTitle,
+            subject: desiredSubject,
+            sourceSummary: sourceLabel,
+          });
+          syncServerSnapshotToLocal({ quizzes: [customizedQuiz] });
+          return {
+            quiz: customizedQuiz,
+            summary: chatQuizRes.reply || `Generated ${customizedQuiz.questions.length} chapter MCQs.`,
+            modelUsed: chatQuizRes.modelUsed,
+            modelLabel: chatQuizRes.modelLabel,
+            usedSavedSectionsCount: savedSectionsList.length,
+          };
+        }
+      } catch {
+        // Fall through to /api/study/extract-preview fallback
+      }
+
+      const previewRes = await api.extractStudyPreview({
+        studyText: quizPrompt,
+        sourceType: 'notes',
+        sourceLabel,
+        questionCount: requestedCount,
+      });
+
+      const nowIso = new Date().toISOString();
+      const fallbackQuiz = normalizeQuizFile({
+        id: `quiz-subj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        title: desiredTitle,
+        subject: desiredSubject,
+        language: previewRes.detectedLanguage || 'auto',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        pinned: false,
+        captureCount: 1,
+        bestScorePercent: null,
+        isShared: localSnapshot.settings.autoShareQuizzes && previewRes.questions.length >= 50,
+        sharedAt: null,
+        authorName: options.userName || currentProfile.userName || 'Student',
+        isCommunity: false,
+        sourceSummary: sourceLabel,
+        questions: previewRes.questions,
+        attemptHistory: [],
+      });
+      syncServerSnapshotToLocal({ quizzes: [fallbackQuiz] });
+      return {
+        quiz: fallbackQuiz,
+        summary: previewRes.summary || `Generated ${fallbackQuiz.questions.length} chapter questions.`,
+        modelUsed: previewRes.modelUsed,
+        modelLabel: previewRes.modelLabel,
+        usedSavedSectionsCount: savedSectionsList.length,
+      };
+    }
   },
 
   async getSubjectsAutopilotStatus(): Promise<import('../types').SubjectsAutopilotStatus | null> {

@@ -146,9 +146,9 @@ function buildDefaultStreamSystemInstruction(input: {
     chapterBlock,
     'RESPONSE STYLE & FORMATTING:',
     '- Give clear, accurate, well-structured answers in the exact language/script the student uses (Hindi Devanagari, Hinglish, or English).',
-    '- Use clean Markdown headings (##, ###), bullet points, **bold** key terms, ==highlighted formulas/rules==, __underlined definitions__, and optional semantic color tags ({{gold:key term}}, {{cyan:formula}}, {{green:correct/tip}}, {{pink:warning/exception}}) where helpful without overusing them.',
+    '- Use clean Markdown headings (##, ###), bullet points, **bold** key terms, ==highlighted formulas/rules==, __underlined definitions__, and semantic color/glow tags ({{green:correct}}, {{glow-green:top verdict}}, {{red:trap/warning}}, {{glow-red:alert}}, {{cyan:concept}}, {{glow-cyan:key term}}, {{gold:important}}, {{purple:chapter/author}}, {{formula:equation}}, {{quote:poem/line}}) where helpful without overusing them. Never output raw HTML tags like <mark>, <u>, <b>, or <span>.',
     '- When a physics ray diagram, circuit, geometry figure, or biological schematic helps explain the concept, you may embed a clean, self-contained inline <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 320" width="100%" height="auto"> diagram with dark canvas fill="#0f172a".',
-    '- If the student attaches photos or an ATTACHED IMAGES CONTEXT block, read all extracted image items carefully in order and answer directly without echoing internal delimiters.',
+    '- If the student attaches photos or an ATTACHED IMAGES CONTEXT block, read all extracted image items carefully in order, independently verify every question against NCERT/BSEB textbooks, and answer directly without echoing internal delimiters.',
   ]
     .filter(Boolean)
     .join('\n');

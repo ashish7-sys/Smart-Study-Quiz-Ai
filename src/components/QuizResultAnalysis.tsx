@@ -41,6 +41,8 @@ type AnswerFilter = 'all' | 'correct' | 'wrong' | 'skipped';
 
 interface FullExplainEntry {
   explanation: string;
+  verifiedCorrectIndex?: number | null;
+  keyDisagreesWithApp?: boolean;
   modelUsed: string;
   modelLabel: string;
   poolUsed: string;
@@ -193,6 +195,8 @@ export function QuizResultAnalysis({
         ...prev,
         [q.id]: {
           explanation: res.explanation,
+          verifiedCorrectIndex: res.verifiedCorrectIndex,
+          keyDisagreesWithApp: res.keyDisagreesWithApp,
           modelUsed: res.modelUsed,
           modelLabel: res.modelLabel,
           poolUsed: res.poolUsed,
@@ -801,6 +805,16 @@ export function QuizResultAnalysis({
 
                       {!isExplainLoading && cachedFull && (
                         <>
+                          {cachedFull.keyDisagreesWithApp &&
+                            typeof cachedFull.verifiedCorrectIndex === 'number' && (
+                              <div className="mb-2.5 rounded-xl border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                                ⚠️ Independent Fact-Check: The true correct answer is{' '}
+                                <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                                  Option {OPTION_LETTERS[cachedFull.verifiedCorrectIndex]}
+                                </span>{' '}
+                                (the quiz answer key may have an error).
+                              </div>
+                            )}
                           <div className="font-devanagari text-sm leading-relaxed text-slate-800 dark:text-indigo-50/95">
                             <RichAiText content={cachedFull.explanation} />
                           </div>

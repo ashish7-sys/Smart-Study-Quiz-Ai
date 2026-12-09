@@ -151,3 +151,19 @@ test('streamFastStudyChat preserves partial streamed chunks if stream drops mid-
     }
   );
 });
+
+test('parseVerifiedOptionTag and normalizeStrayHtmlFormatting handle independent fact-check tags and glow/html tokens', async () => {
+  const { parseVerifiedOptionTag } = await import('./gemini.ts');
+  const { normalizeStrayHtmlFormatting, stripRichAiMarkup } = await import('../src/components/RichAiText.tsx');
+
+  const parsed = parseVerifiedOptionTag('[[VERIFIED_OPTION:C]]\nOption C is scientifically verified.');
+  assert.equal(parsed.verifiedCorrectIndex, 2);
+  assert.equal(parsed.cleanedText, 'Option C is scientifically verified.');
+
+  const cleanedHtml = normalizeStrayHtmlFormatting('Some <mark>highlighted</mark> and <u>underlined</u> with <b>bold</b> text');
+  assert.equal(cleanedHtml, 'Some ==highlighted== and __underlined__ with **bold** text');
+
+  const stripped = stripRichAiMarkup('Value is {{glow-green:Verified Correct}} and {{red:Wrong}} with ==mark==');
+  assert.equal(stripped, 'Value is Verified Correct and Wrong with mark');
+});
+

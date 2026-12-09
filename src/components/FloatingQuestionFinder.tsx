@@ -29,6 +29,7 @@ export interface FloatingScanStatusBarProps {
   isCapturing: boolean;
   isPaused: boolean;
   isAnalyzing: boolean;
+  isRetryingPendingSlides?: boolean;
   extractedCount: number;
   capturedSlidesCount?: number;
   skippedUnchangedCount: number;
@@ -36,7 +37,7 @@ export interface FloatingScanStatusBarProps {
   activeQuizTitle: string | null;
   captureIntervalSec: number;
   onMinimizeToStudyApp?: () => Promise<void>;
-  onProcessPendingSlides?: () => Promise<void>;
+  onProcessPendingSlides?: (forceManual?: boolean) => Promise<void>;
   onClearPendingSlides?: () => Promise<void>;
   onToggleOrbActive: () => void;
   onStartNextQuiz?: () => void;
@@ -49,6 +50,7 @@ export function FloatingScanStatusBar({
   isCapturing,
   isPaused,
   isAnalyzing,
+  isRetryingPendingSlides = false,
   extractedCount,
   capturedSlidesCount = 0,
   skippedUnchangedCount,
@@ -62,7 +64,6 @@ export function FloatingScanStatusBar({
   onStartNextQuiz,
   onRemoveOrbAndStop,
   onOpenActiveQuiz,
-  onOpenServerSettings,
 }: FloatingScanStatusBarProps) {
   if (!isCapturing && pendingSlidesCount <= 0) return null;
 
@@ -182,18 +183,21 @@ export function FloatingScanStatusBar({
               <span className="font-bold">
                 {pendingSlidesCount} slide{pendingSlidesCount > 1 ? 's' : ''}
               </span>{' '}
-              {isAnalyzing
-                ? 'being auto-extracted live & cleared automatically...'
-                : 'waiting for connection — auto-extracting & removing old slides...'}
+              {isAnalyzing || isRetryingPendingSlides
+                ? 'extracting now & clearing automatically...'
+                : typeof navigator !== 'undefined' && navigator.onLine === false
+                  ? 'waiting for internet connection — will auto-extract when online...'
+                  : 'queued — auto-retrying extraction in background...'}
             </p>
             <div className="flex shrink-0 items-center gap-1.5">
-              {onProcessPendingSlides && !isAnalyzing && (
+              {onProcessPendingSlides && (
                 <button
                   type="button"
-                  onClick={() => void onProcessPendingSlides()}
-                  className="rounded-lg bg-purple-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-purple-500 whitespace-nowrap"
+                  disabled={isAnalyzing || isRetryingPendingSlides}
+                  onClick={() => void onProcessPendingSlides(true)}
+                  className="rounded-lg bg-purple-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-purple-500 disabled:opacity-60 whitespace-nowrap"
                 >
-                  Retry Now
+                  {isAnalyzing || isRetryingPendingSlides ? 'Retrying...' : 'Retry Now'}
                 </button>
               )}
               {onClearPendingSlides && (
@@ -218,6 +222,7 @@ interface FloatingQuestionFinderProps {
   isCapturing: boolean;
   isPaused: boolean;
   isAnalyzing: boolean;
+  isRetryingPendingSlides?: boolean;
   extractedCount: number;
   capturedSlidesCount?: number;
   skippedUnchangedCount: number;
@@ -232,7 +237,7 @@ interface FloatingQuestionFinderProps {
   onRequestNativeOverlayPermission?: () => Promise<void>;
   onStartNativeOverlaySession?: () => Promise<void>;
   onMinimizeToStudyApp?: () => Promise<void>;
-  onProcessPendingSlides?: () => Promise<void>;
+  onProcessPendingSlides?: (forceManual?: boolean) => Promise<void>;
   onClearPendingSlides?: () => Promise<void>;
   onSwitchToCameraAutoScan: () => void;
   onSwitchToPhotoUpload: () => void;

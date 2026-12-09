@@ -3514,7 +3514,7 @@ async function startServer() {
       const difficulty: ChapterQuizDifficulty = validDiff.includes(body.difficulty)
         ? body.difficulty
         : 'board_exam';
-      const questionCount = Math.min(40, Math.max(5, Math.round(Number(body.questionCount) || 10)));
+      const questionCount = Math.min(100, Math.max(5, Math.round(Number(body.questionCount) || 10)));
       const language = typeof body.language === 'string' ? body.language.trim().slice(0, 40) : 'auto';
       const userName =
         typeof body.userName === 'string' && body.userName.trim()

@@ -80,11 +80,15 @@ export function MyQuizzesView({
     tab: 'pdf' | 'challenge';
   } | null>(null);
 
-  // Strictly show AI-generated personal quizzes (Camera, Photos, Screen Study, Orb, AI Chat) — never Weak Bank practice sessions
+  const MIN_REAL_SHARE_QUESTIONS = 50;
+
+  // Strictly show AI-generated personal quizzes with at least 1 question (0-question empty stubs are hidden until populated)
   const myQuizzes = useMemo(
     () =>
       quizzes.filter(
         (q) =>
+          Array.isArray(q.questions) &&
+          q.questions.length > 0 &&
           !q.isCommunity &&
           !q.isWeakPractice &&
           q.sourceSummary !== 'Weak Bank Generator' &&
@@ -98,6 +102,7 @@ export function MyQuizzesView({
     const seen = new Set<string>();
     return quizzes.filter((q) => {
       if (!q.isCommunity) return false;
+      if (!Array.isArray(q.questions) || q.questions.length === 0) return false;
       const key = q.contentFingerprint || q.id;
       if (seen.has(key)) return false;
       seen.add(key);
@@ -108,7 +113,9 @@ export function MyQuizzesView({
   const othersQuizzes = useMemo(() => {
     const seen = new Set<string>();
     return quizzes.filter((q) => {
-      if (!q.isCommunity && !q.isShared) return false;
+      if (!Array.isArray(q.questions) || q.questions.length === 0) return false;
+      const reallyShared = q.isCommunity || (q.isShared && q.questions.length >= MIN_REAL_SHARE_QUESTIONS);
+      if (!reallyShared) return false;
       const key = q.contentFingerprint || q.id;
       if (seen.has(key)) return false;
       seen.add(key);
@@ -532,8 +539,16 @@ export function MyQuizzesView({
                       <>
                         <span>{quiz.sourceSummary || 'Saved Quiz File'}</span>
                         <span aria-hidden="true">·</span>
-                        <span className={quiz.isShared ? 'text-cyan-600 dark:text-cyan-300' : ''}>
-                          {quiz.isShared ? 'Shared with Others' : 'Private'}
+                        <span
+                          className={
+                            quiz.isShared && quiz.questions.length >= MIN_REAL_SHARE_QUESTIONS
+                              ? 'font-semibold text-cyan-600 dark:text-cyan-300'
+                              : 'text-slate-400'
+                          }
+                        >
+                          {quiz.isShared && quiz.questions.length >= MIN_REAL_SHARE_QUESTIONS
+                            ? 'Shared with Others'
+                            : 'Private'}
                         </span>
                       </>
                     )}

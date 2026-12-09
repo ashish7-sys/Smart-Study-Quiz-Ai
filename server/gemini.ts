@@ -746,19 +746,30 @@ function buildStudentAcademicContext(studentClass?: string | null): string {
 
 const RICH_FORMATTING_DIRECTIVE = [
   'VISUAL RICH FORMATTING (USE INTELLIGENTLY & AUTOMATICALLY ON KEY POINTS — NEVER OVERUSE ON EVERY WORD):',
-  'You have special textbook-style formatting markers that render in bold, distinct colors, distinct fonts, highlights, and underlines. Decide smartly yourself which main points, formulas, rules, answers, or warnings deserve emphasis:',
+  'You have special textbook-style formatting markers that render in bold, distinct colors, glowing neon colors, distinct fonts, highlights, and underlines. Decide smartly yourself which main points, formulas, rules, answers, or warnings deserve emphasis:',
   '- **text** → Bold emphasis for important terms.',
   '- ==text== → Highlight marker (glowing textbook highlight) for the single most crucial takeaway, final rule, or exam-winning fact.',
   '- __text__ → Underline for key definitions, core principles, or crucial phrases students must remember.',
-  '- {{gold:text}} → Bold Gold/Amber in Display Font (best for main points, section keywords, exam tricks).',
-  '- {{cyan:text}} → Bold Cyan in Display Font (best for scientific/technical concepts & definitions).',
-  '- {{green:text}} → Bold Emerald Green in Display Font (best for the final correct answer or verified conclusion).',
-  '- {{pink:text}} → Bold Rose/Red in Display Font (best for common exam traps, exceptions, or "Do NOT confuse" warnings).',
-  '- {{purple:text}} → Bold Purple in Display Font (best for textbook chapters, author names, or memory mnemonics).',
+  '- {{green:text}} / {{glow-green:text}} → Final verified correct answer or right conclusion (use glow-green for top final verdict).',
+  '- {{red:text}} / {{glow-red:text}} → Wrong option warnings, exam traps, or answer-key error alerts.',
+  '- {{blue:text}} / {{cyan:text}} / {{glow-cyan:text}} → Key scientific/technical concepts, definitions, or formulas.',
+  '- {{orange:text}} / {{gold:text}} / {{glow-gold:text}} → Important names, dates, rules, section keywords, or marks boosters.',
+  '- {{purple:text}} / {{glow-purple:text}} → Textbook chapter/book/author names or memory mnemonics.',
+  '- {{neon:text}} / {{glow-neon:text}} → Ultra-high-priority exam takeaways.',
   '- {{formula:text}} → Distinct Monospace Formula Font pill (best for equations, chemical reactions, SI units, math laws).',
   '- {{quote:text}} → Distinct Serif Italic Font (best for poem lines, literature quotes, or famous historical statements).',
   '- Use ## Headings, bullet points (- ), numbered steps (1. ), and > Callout lines for quick exam tips.',
-  'RULE: Keep answers clean, scannable, and balanced — style only the genuinely important words/phrases so the answer looks like a topper’s color-coded study notes. Never output raw HTML tags like <span> or <font>.',
+  'RULE: Keep answers clean, scannable, and balanced — style only the genuinely important words/phrases so the answer looks like a topper’s color-coded study notes. NEVER output raw HTML tags like <mark>, <u>, <b>, <span>, or <font>.',
+].join('\n');
+
+export const DEVICE_ASSISTANT_ANSWER_FIRST_RULE = [
+  'ANSWER-FIRST POP-UP FORMAT (FOR SCREENSHOT / MCQ QUESTIONS):',
+  '1. VERY FIRST LINE (Highlighted Verdict): Immediately state the verified correct answer at the top — e.g.:',
+  '   =={{glow-green:इस प्रश्न का सही उत्तर विकल्प B (मदन) है।}}==',
+  '2. If the screenshot shows a WRONG answer marked as correct, immediately add on line 2:',
+  '   {{glow-red:⚠️ स्क्रीनशॉट में गलत उत्तर को सही बताया गया है।}}',
+  '3. THEN give a crisp, well-spaced, color-highlighted explanation (Book/Chapter/Author if literary, why the right option is right, why key distractors are wrong, and a 1-line exam tip).',
+  '4. NEVER output raw HTML tags like <mark>, <u>, <b>, or <span>. Use ONLY the allowed {{color:text}} / {{glow-color:text}} / ==highlight== / __underline__ / **bold** tokens!',
 ].join('\n');
 
 function extractJsonObject(raw: string): string {
@@ -1751,10 +1762,26 @@ export interface FullExplainRequestPayload {
 
 export interface FullExplainResult {
   explanation: string;
+  verifiedCorrectIndex: number | null;
+  keyDisagreesWithApp: boolean;
   modelUsed: string;
   modelLabel: string;
   poolUsed: ModelPoolId;
   attemptedModels: string[];
+}
+
+export function parseVerifiedOptionTag(rawText: string): {
+  cleanedText: string;
+  verifiedCorrectIndex: number | null;
+} {
+  const letters = ['A', 'B', 'C', 'D'];
+  const match = rawText.match(/^\s*\[\[VERIFIED_OPTION:\s*([ABCD])\]\]\s*/i);
+  if (!match) return { cleanedText: rawText.trim(), verifiedCorrectIndex: null };
+  const idx = letters.indexOf(match[1].toUpperCase());
+  return {
+    cleanedText: rawText.slice(match[0].length).trim(),
+    verifiedCorrectIndex: idx >= 0 ? idx : null,
+  };
 }
 
 export async function explainQuestionFullWithRouter(
@@ -1783,50 +1810,54 @@ export async function explainQuestionFullWithRouter(
 
   const isQuestionHindi = /[\u0900-\u097F]/.test(input.question);
   const systemInstruction = [
-    'You are an expert, friendly Indian Board, NCERT & Competitive Exam teacher.',
+    'You are an honest, expert Indian Board (BSEB / NCERT / CBSE) & Competitive Exam teacher.',
     buildStudentAcademicContext(input.studentClass),
     RICH_FORMATTING_DIRECTIVE,
-    'LANGUAGE RULE: Always respond in the EXACT SAME language as the question (or the student’s custom doubt). If the question is in Hindi (Devanagari), explain in clean Hindi (Devanagari). If the question is in English, explain in clear English. If in another language, match that language.',
+    'CRITICAL ANTI-BIAS & INDEPENDENT FACT-CHECKING RULE:',
+    '1. NEVER blindly trust or forcefully defend any pre-marked answer key. Independently verify the TRUE factually correct option from official NCERT / Bihar Board (BSEB) textbooks.',
+    '2. If the app’s unverified stored answer key is WRONG, openly state at the top: =={{glow-red:⚠️ Answer Key सुधार: ऐप की उत्तर कुंजी गलत है। वास्तविक सही उत्तर विकल्प [X] है।}}== (or in English if the question is in English) — NEVER make excuses to defend a wrong option!',
+    '3. Put ONLY `[[VERIFIED_OPTION:X]]` (X = A, B, C, or D) on line 1, then write the explanation starting on line 2.',
+    '4. Always respond in the exact same language as the question / student doubt.',
   ].join('\n');
 
   const userPrompt = input.customDoubt
     ? [
-        'Answer the student’s doubt clearly in the same language as their doubt / question:',
+        'Independently fact-check the question first (output [[VERIFIED_OPTION:X]] on line 1), then answer the student’s doubt clearly in the same language as their doubt / question:',
         `Question: ${input.question}`,
         `Options:\n${formattedOptions}`,
-        `Marked Correct Answer: ${correctChoiceLine}`,
-        input.existingExplanation ? `Brief Explanation: ${input.existingExplanation}` : '',
+        `Unverified App Stored Key (DO NOT assume right — verify independently from NCERT/BSEB textbooks and correct openly if wrong): ${correctChoiceLine}`,
+        input.existingExplanation ? `Brief Unverified Explanation: ${input.existingExplanation}` : '',
         `Student Doubt: ${input.customDoubt}`,
-        'Give an accurate, verified, step-by-step explanation (including exact textbook/poem/chapter reference if literary).',
+        'Give an accurate, independently verified, step-by-step explanation (including exact textbook/poem/chapter reference if literary).',
       ]
         .filter(Boolean)
         .join('\n')
     : isQuestionHindi
       ? [
-          'इस परीक्षा प्रश्न की सटीक, सरल और चरण-दर-चरण व्याख्या शुद्ध हिंदी (देवनागरी लिपि) में लिखें:',
+          'इस परीक्षा प्रश्न की स्वतंत्र जांच करें (पंक्ति 1 पर केवल [[VERIFIED_OPTION:X]] लिखें) और सटीक, सरल व चरण-दर-चरण व्याख्या शुद्ध हिंदी (देवनागरी लिपि) में लिखें:',
           input.subject ? `विषय: ${input.subject}${input.conceptTag ? ` · टॉपिक: ${input.conceptTag}` : ''}` : '',
           `प्रश्न: ${input.question}`,
           `विकल्प:\n${formattedOptions}`,
           `छात्र का चुना हुआ विकल्प: ${userChoiceLine}`,
-          `सही उत्तर: ${correctChoiceLine}`,
+          `ऐप में संग्रहीत कुंजी (असत्यापित संकेत — इसे आंख मूंदकर सही न मानें, NCERT/BSEB पाठ्यपुस्तक से स्वयं जांचें और गलत होने पर स्पष्ट सुधार करें): ${correctChoiceLine}`,
           '',
           'कृपया उत्तर को इन 3 स्पष्ट भागों में समझाएँ (और यदि यह किसी पाठ्यपुस्तक की कविता/कहानी की पंक्ति है तो पाठ और लेखक का नाम अवश्य बताएँ):',
-          '1. सही उत्तर क्यों सही है (सटीक तथ्य / पाठ संदर्भ व सरल अवधारणा)',
+          '1. वास्तविक सही उत्तर कौन-सा है और क्यों सही है (सटीक तथ्य / पाठ संदर्भ व सरल अवधारणा)',
           '2. अन्य विकल्प क्यों गलत हैं (संक्षेप में प्रत्येक गलत विकल्प का कारण)',
           '3. मुख्य सूत्र / अवधारणा / याद रखने की ट्रिक (परीक्षा के लिए उपयोगी)',
         ]
           .filter(Boolean)
           .join('\n')
       : [
-          'Write a clear, factually verified, step-by-step explanation in the exact same language as this question:',
+          'Independently verify this question (put ONLY [[VERIFIED_OPTION:X]] on line 1) and write a clear, factually verified, step-by-step explanation in the exact same language as this question:',
           input.subject ? `Subject: ${input.subject}${input.conceptTag ? ` · Topic: ${input.conceptTag}` : ''}` : '',
           `Question: ${input.question}`,
           `Options:\n${formattedOptions}`,
           `Student Selected: ${userChoiceLine}`,
-          `Correct Answer: ${correctChoiceLine}`,
+          `Unverified App Stored Key (DO NOT assume right — verify independently from NCERT/BSEB textbooks and correct openly if wrong): ${correctChoiceLine}`,
           '',
           'Structure the explanation into 3 clear parts (and cite exact textbook chapter/poem/author if it is a literature question):',
-          '1. Why the correct answer is right (clear step-by-step concept / textbook fact)',
+          '1. Which option is truly correct and why (clear step-by-step concept / textbook fact)',
           '2. Why the other options are incorrect (briefly explain each wrong option)',
           '3. Key formula, rule, or quick memory trick for exams',
         ]
@@ -1887,8 +1918,17 @@ export async function explainQuestionFullWithRouter(
     },
   ]);
 
+  const { cleanedText, verifiedCorrectIndex } = parseVerifiedOptionTag(routed.result);
+  const keyDisagreesWithApp =
+    verifiedCorrectIndex !== null &&
+    typeof input.correctIndex === 'number' &&
+    input.correctIndex >= 0 &&
+    verifiedCorrectIndex !== input.correctIndex;
+
   return {
-    explanation: formatMathAndChemistry(routed.result),
+    explanation: formatMathAndChemistry(cleanedText),
+    verifiedCorrectIndex,
+    keyDisagreesWithApp,
     modelUsed: routed.modelUsed,
     modelLabel: routed.modelLabel,
     poolUsed: routed.poolUsed,
@@ -2720,8 +2760,9 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         chapterContextDirective,
         webGroundingDirective,
         RICH_FORMATTING_DIRECTIVE,
+        DEVICE_ASSISTANT_ANSWER_FIRST_RULE,
         'ANSWER STYLE: Reply directly in the exact same language/style as the student (English, Hindi Devanagari, or Hinglish). Keep answers clear, accurate, and well-structured without filler.',
-        'If a screen capture or photo is attached, read all visible text/formulas/diagrams carefully and give the exact verified answer with crisp key steps.',
+        'If a screen capture or photo is attached, read all visible text/formulas/diagrams carefully, independently verify the true answer from NCERT/BSEB textbooks (never blindly trust a wrong pre-marked tick/highlight in the screenshot), and put the Answer-First verdict on line 1.',
       ]
         .filter(Boolean)
         .join('\n')

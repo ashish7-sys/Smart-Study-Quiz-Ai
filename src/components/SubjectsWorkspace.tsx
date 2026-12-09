@@ -2275,26 +2275,53 @@ export function SubjectsWorkspace({
               </div>
 
               {/* Question Count & Language */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <div>
-                  <p className="mb-1.5 text-[11px] font-bold tracking-wider text-indigo-200/80 uppercase">
-                    Questions
-                  </p>
-                  <div className="grid grid-cols-4 gap-1">
-                    {[5, 10, 15, 20].map((cnt) => (
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <p className="text-[11px] font-bold tracking-wider text-indigo-200/80 uppercase">
+                      Number of Questions
+                    </p>
+                    <span className="rounded-md bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-200">
+                      {quizCount} Qs {quizCount >= 50 ? '· Auto-Shareable (50+)' : ''}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {[5, 10, 15, 20, 25, 30, 40, 50, 75, 100].map((cnt) => (
                       <button
                         key={cnt}
                         type="button"
                         onClick={() => setQuizCount(cnt)}
-                        className={`rounded-lg border py-1.5 text-xs font-bold ${
+                        className={`rounded-xl border py-1.5 text-xs font-bold transition ${
                           quizCount === cnt
-                            ? 'border-rose-300/70 bg-rose-600/35 text-white'
-                            : 'border-purple-400/20 bg-white/5 text-indigo-200'
+                            ? 'border-rose-300/70 bg-rose-600/35 text-white shadow-[0_0_12px_rgba(225,29,72,0.35)]'
+                            : 'border-purple-400/20 bg-white/5 text-indigo-200 hover:border-purple-400/45'
                         }`}
                       >
                         {cnt}
                       </button>
                     ))}
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-purple-400/20 bg-white/5 px-3 py-1.5">
+                    <label
+                      htmlFor="custom-chapter-quiz-count"
+                      className="text-[11px] font-semibold text-indigo-200/85"
+                    >
+                      Custom Question Count (5–100):
+                    </label>
+                    <input
+                      id="custom-chapter-quiz-count"
+                      type="number"
+                      min={5}
+                      max={100}
+                      value={quizCount}
+                      onChange={(e) => {
+                        const val = Number.parseInt(e.target.value, 10);
+                        if (Number.isFinite(val)) {
+                          setQuizCount(Math.min(100, Math.max(5, val)));
+                        }
+                      }}
+                      className="w-20 rounded-lg border border-purple-400/35 bg-[#170f38] px-2.5 py-1 text-center font-mono text-xs font-bold text-white focus:border-rose-400 focus:outline-none"
+                    />
                   </div>
                 </div>
 

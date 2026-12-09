@@ -424,13 +424,7 @@ public class FloatingOverlayService extends Service {
             if (intent.hasExtra(EXTRA_EXTRACTED_COUNT)) {
                 int nextCount = intent.getIntExtra(EXTRA_EXTRACTED_COUNT, sExtractedQuestionsCount);
                 boolean increased = nextCount > sExtractedQuestionsCount;
-                sExtractedQuestionsCount = Math.max(0, nextCount);
-                if (orbView != null) {
-                    orbView.setBadgeCount(sExtractedQuestionsCount);
-                    if (increased) {
-                        triggerGentleSavedPulse();
-                    }
-                }
+                updateOrbQuestionBadge(nextCount, increased);
             }
             updateNotification();
             return START_STICKY;
@@ -606,6 +600,18 @@ public class FloatingOverlayService extends Service {
         if (listener != null) {
             listener.onNextQuizRequested(previousCount);
         }
+    }
+
+    private void updateOrbQuestionBadge(int totalQuestionsInQuiz, boolean pulseGreen) {
+        sExtractedQuestionsCount = Math.max(0, totalQuestionsInQuiz);
+        mainHandler.post(() -> {
+            if (orbView != null) {
+                orbView.setBadgeCount(sExtractedQuestionsCount);
+                if (pulseGreen) {
+                    triggerGentleSavedPulse();
+                }
+            }
+        });
     }
 
     private void triggerGentleSavedPulse() {
@@ -1333,7 +1339,9 @@ public class FloatingOverlayService extends Service {
                         if (!syncedTitle.isEmpty()) activeQuizTitle = syncedTitle;
                         if (!syncedSubject.isEmpty()) activeQuizSubject = syncedSubject;
                         if (questionsArr != null) {
-                            sessionExistingQuestions.clear();
+                            if (questionsArr.length() >= sessionExistingQuestions.size()) {
+                                sessionExistingQuestions.clear();
+                            }
                             for (int i = 0; i < questionsArr.length() && i < MAX_QUIZ_QUESTIONS; i++) {
                                 JSONObject q = questionsArr.optJSONObject(i);
                                 if (q == null) continue;
@@ -1344,28 +1352,24 @@ public class FloatingOverlayService extends Service {
                                     opts != null && cIdx >= 0 && cIdx < opts.length()
                                         ? opts.optString(cIdx, "")
                                         : "";
-                                if (!qText.isEmpty()) {
-                                    sessionExistingQuestions.add(qText + " [Ans: " + ansText + "]");
+                                String entry = qText + " [Ans: " + ansText + "]";
+                                if (!qText.isEmpty() && !sessionExistingQuestions.contains(entry)) {
+                                    sessionExistingQuestions.add(entry);
                                 }
                             }
                         }
+                        totalQs = Math.max(totalQs, sessionExistingQuestions.size());
                     }
 
                     // Persist synced quiz JSON so returning to StudyQuiz AI auto-imports it with 0 clicks
                     saveSyncedQuizToDisk(FloatingOverlayService.this, syncedQuizId, quizObj.toString());
 
-                    sExtractedQuestionsCount = totalQs;
                     final int finalTotal = totalQs;
                     final int finalAdded = addedCount;
                     final String quizJsonStr = quizObj.toString();
 
+                    updateOrbQuestionBadge(finalTotal, finalAdded > 0);
                     mainHandler.post(() -> {
-                        if (orbView != null) {
-                            orbView.setBadgeCount(finalTotal);
-                            if (finalAdded > 0) {
-                                triggerGentleSavedPulse();
-                            }
-                        }
                         updateNotification();
                         ServiceEventListener listener = sListener;
                         if (listener != null) {

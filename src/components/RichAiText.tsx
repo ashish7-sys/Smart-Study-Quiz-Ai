@@ -8,21 +8,67 @@ import {
 } from '../utils/svgDiagramUtils';
 
 /**
- * Strict allowlist of semantic rich-text style tokens that AI can use via {{token:text}}.
- * Rendered purely via React nodes (ZERO dangerouslySetInnerHTML / raw HTML) for complete safety.
+ * Converts stray raw HTML formatting tags (<mark>, <u>, <b>, <strong>, <br>)
+ * into safe native RichAiText tokens so raw tags NEVER appear on screen.
  */
-const SEMANTIC_STYLE_MAP: Record<string, string> = {
-  gold: 'font-display font-bold text-amber-700 dark:text-amber-300 tracking-tight',
-  amber: 'font-display font-bold text-amber-700 dark:text-amber-300 tracking-tight',
+export function normalizeStrayHtmlFormatting(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<mark\b[^>]*>([\s\S]*?)<\/mark>/gi, '==$1==')
+    .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '__$1__')
+    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?(?:span|font|div|p)\b[^>]*>/gi, '');
+}
+
+/**
+ * Full semantic color + glowing color allowlist (100% pure React classes, zero dangerouslySetInnerHTML).
+ */
+export const SEMANTIC_STYLE_MAP: Record<string, string> = {
+  // Standard crisp colors
+  green: 'font-display font-bold text-emerald-700 dark:text-emerald-400 tracking-tight',
+  emerald: 'font-display font-bold text-emerald-700 dark:text-emerald-400 tracking-tight',
+  blue: 'font-display font-bold text-blue-700 dark:text-sky-400 tracking-tight',
   cyan: 'font-display font-bold text-cyan-700 dark:text-cyan-300 tracking-tight',
-  blue: 'font-display font-bold text-blue-700 dark:text-sky-300 tracking-tight',
-  green: 'font-display font-bold text-emerald-700 dark:text-emerald-300 tracking-tight',
-  emerald: 'font-display font-bold text-emerald-700 dark:text-emerald-300 tracking-tight',
-  pink: 'font-display font-bold text-rose-700 dark:text-rose-300 tracking-tight',
-  rose: 'font-display font-bold text-rose-700 dark:text-rose-300 tracking-tight',
-  red: 'font-display font-bold text-red-700 dark:text-rose-300 tracking-tight',
-  purple: 'font-display font-bold text-purple-700 dark:text-fuchsia-300 tracking-tight',
+  red: 'font-display font-bold text-red-700 dark:text-rose-400 tracking-tight',
+  pink: 'font-display font-bold text-pink-700 dark:text-pink-400 tracking-tight',
+  rose: 'font-display font-bold text-rose-700 dark:text-rose-400 tracking-tight',
+  purple: 'font-display font-bold text-purple-700 dark:text-fuchsia-400 tracking-tight',
   violet: 'font-display font-bold text-violet-700 dark:text-violet-300 tracking-tight',
+  orange: 'font-display font-bold text-orange-600 dark:text-orange-400 tracking-tight',
+  amber: 'font-display font-bold text-amber-700 dark:text-amber-300 tracking-tight',
+  gold: 'font-display font-bold text-amber-600 dark:text-yellow-300 tracking-tight',
+  neon: 'font-display font-extrabold text-lime-600 dark:text-lime-300 tracking-tight',
+  white: 'font-display font-bold text-slate-900 dark:text-white tracking-tight',
+  black:
+    'font-display font-extrabold text-black dark:text-slate-100 bg-slate-200/80 dark:bg-slate-800/90 px-1 rounded',
+  bold: 'font-display font-extrabold text-slate-950 dark:text-white',
+  highlight:
+    'rounded-md bg-amber-300/45 px-1.5 py-0.5 font-bold text-slate-950 ring-1 ring-amber-400/50 dark:bg-amber-400/25 dark:text-amber-100',
+
+  // Glowing variants (every core color with soft neon text glow)
+  'glow-green':
+    'font-display font-extrabold text-emerald-600 dark:text-emerald-300 drop-shadow-[0_0_8px_rgba(52,211,153,0.75)]',
+  'glow-blue':
+    'font-display font-extrabold text-blue-600 dark:text-sky-300 drop-shadow-[0_0_8px_rgba(56,189,248,0.75)]',
+  'glow-cyan':
+    'font-display font-extrabold text-cyan-600 dark:text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]',
+  'glow-red':
+    'font-display font-extrabold text-red-600 dark:text-rose-400 drop-shadow-[0_0_8px_rgba(251,113,133,0.8)]',
+  'glow-pink':
+    'font-display font-extrabold text-pink-600 dark:text-pink-300 drop-shadow-[0_0_8px_rgba(244,114,182,0.8)]',
+  'glow-purple':
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  'glow-orange':
+    'font-display font-extrabold text-orange-600 dark:text-orange-300 drop-shadow-[0_0_8px_rgba(251,146,60,0.8)]',
+  'glow-gold':
+    'font-display font-extrabold text-amber-600 dark:text-yellow-300 drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]',
+  'glow-neon':
+    'font-display font-extrabold text-lime-600 dark:text-lime-300 drop-shadow-[0_0_10px_rgba(163,230,53,0.85)]',
+  'glow-white':
+    'font-display font-extrabold text-slate-900 dark:text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.8)]',
+
+  // Formula & Quote
   formula:
     'inline-block rounded-md border border-cyan-400/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[0.92em] font-semibold text-cyan-800 dark:border-cyan-400/35 dark:bg-cyan-500/15 dark:text-cyan-200',
   quote:
@@ -63,10 +109,12 @@ function formatLinkLabel(label: string, safeUrl: string): string {
  */
 export function stripRichAiMarkup(raw: string): string {
   if (!raw) return '';
-  let text = formatMathAndChemistry(stripSvgBlocks(raw, ' '));
+  let text = formatMathAndChemistry(
+    normalizeStrayHtmlFormatting(stripSvgBlocks(raw, ' '))
+  );
   // Iteratively unwrap {{tag:content}} safely up to 3 nesting levels
   for (let pass = 0; pass < 3; pass += 1) {
-    text = text.replace(/\{\{([a-zA-Z]+):([\s\S]*?)\}\}/g, '$2');
+    text = text.replace(/\{\{([a-zA-Z-]+):([\s\S]*?)\}\}/g, '$2');
     text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
       const cleanLabel = label.trim().replace(/\/+$/, '');
       const cleanUrl = url.trim().replace(/\/+$/, '');
@@ -87,7 +135,7 @@ export function stripRichAiMarkup(raw: string): string {
 
 /**
  * Parses inline semantic formatting safely into React elements (supports nesting up to depth 3):
- * - {{gold:text}} / {{cyan:text}} / {{green:text}} / {{pink:text}} / {{purple:text}} / {{formula:text}} / {{quote:text}}
+ * - {{gold:text}} / {{cyan:text}} / {{green:text}} / {{glow-green:text}} / {{formula:text}} / {{quote:text}}
  * - [label](https://...) Markdown links & bare https:// URLs
  * - ==highlighted text==
  * - __underlined text__
@@ -98,9 +146,9 @@ function parseInlineNodes(text: string, depth = 0, keyPrefix = 'n'): React.React
   if (!text) return [];
   if (depth > 3) return [text];
 
-  // Match the earliest valid token among our allowlisted semantic markers & safe http/https links
+  // Match the earliest valid token among our allowlisted semantic markers (including glow-* hyphenated keys) & safe http/https links
   const tokenRegex =
-    /\{\{(gold|amber|cyan|blue|green|emerald|pink|rose|red|purple|violet|formula|quote):([^}]+)\}\}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()[\]]+)/g;
+    /\{\{([a-zA-Z-]+):([^}]+)\}\}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()[\]]+)/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -280,7 +328,7 @@ function renderMarkdownChunk(
   segmentKey: string,
   compact: boolean
 ): React.ReactNode[] {
-  const formatted = formatMathAndChemistry(chunk || '');
+  const formatted = formatMathAndChemistry(normalizeStrayHtmlFormatting(chunk || ''));
   const lines = formatted.split(/\r?\n/);
   const nodes: React.ReactNode[] = [];
   let i = 0;

@@ -1545,7 +1545,7 @@ export async function generateChapterQuizWithAi(
     '- Avoid repeating previously asked questions; cover distinct subtopics across the chapter.',
   ].join('\n');
 
-  const safeCount = Math.min(40, Math.max(5, Math.round(options.questionCount || 10)));
+  const safeCount = Math.min(100, Math.max(5, Math.round(options.questionCount || 10)));
   const subjectLabel = target.part
     ? `${target.subject.displayName} · ${target.part.displayName}`
     : target.subject.displayName;

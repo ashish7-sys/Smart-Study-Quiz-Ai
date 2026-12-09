@@ -749,6 +749,7 @@ function StudyQuizMainApp() {
   const [nativeOverlayGranted, setNativeOverlayGranted] = useState(false);
   const [nativeCapturedSlidesCount, setNativeCapturedSlidesCount] = useState(0);
   const [pendingNativeFrames, setPendingNativeFrames] = useState<NativeCapturedFrame[]>([]);
+  const [isRetryingPendingSlides, setIsRetryingPendingSlides] = useState(false);
 
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -764,6 +765,9 @@ function StudyQuizMainApp() {
   const nativeFrameQueueRef = useRef<NativeCapturedFrame[]>([]);
   const isDrainingNativeQueueRef = useRef<boolean>(false);
   const processingNativeFrameIdsRef = useRef<Set<string>>(new Set());
+  const pendingNativeFramesRef = useRef<NativeCapturedFrame[]>([]);
+  const retryAttemptCountRef = useRef<number>(0);
+  const retryTimerRef = useRef<number | null>(null);
   // First-time-only 1-minute auto-start safety net for web screen capture (never fires after manual pause)
   const hasEverStartedRecordingRef = useRef<boolean>(false);
   const firstAutoStartTimerRef = useRef<number | null>(null);
@@ -2651,18 +2655,136 @@ function StudyQuizMainApp() {
     [processSingleNativeFrame]
   );
 
-  const drainNativePendingFrames = useCallback(async () => {
-    if (!isNativeAndroidOverlayAvailable()) return;
-    try {
-      const frames = await nativeFloatingOverlay.getPendingFrames();
-      setPendingNativeFrames(frames);
-      for (const frame of frames) {
-        enqueueNativeCapturedFrame(frame);
+  useEffect(() => {
+    pendingNativeFramesRef.current = pendingNativeFrames;
+    if (pendingNativeFrames.length === 0) {
+      retryAttemptCountRef.current = 0;
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
       }
-    } catch {
-      // ignore cleanly
     }
-  }, [enqueueNativeCapturedFrame]);
+  }, [pendingNativeFrames]);
+
+  const drainNativePendingFrames = useCallback(
+    async (forceManual = false) => {
+      if (forceManual) {
+        retryAttemptCountRef.current = 0;
+        if (retryTimerRef.current) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        setCaptureError(null);
+      }
+
+      const mergedMap = new Map<string, NativeCapturedFrame>();
+      for (const f of pendingNativeFramesRef.current) {
+        if (f?.frameId && f?.base64) mergedMap.set(f.frameId, f);
+      }
+
+      if (isNativeAndroidOverlayAvailable()) {
+        try {
+          const diskFrames = await nativeFloatingOverlay.getPendingFrames();
+          for (const f of diskFrames) {
+            if (f?.frameId && f?.base64) mergedMap.set(f.frameId, f);
+          }
+        } catch {
+          // Fallback to in-memory frames
+        }
+      }
+
+      const framesToProcess = Array.from(mergedMap.values());
+      setPendingNativeFrames(framesToProcess);
+      if (framesToProcess.length === 0) return;
+
+      // On manual 1-tap retry, clear any stale stuck queue flag immediately
+      if (forceManual && nativeFrameQueueRef.current.length === 0) {
+        isDrainingNativeQueueRef.current = false;
+        processingNativeFrameIdsRef.current.clear();
+      }
+
+      setIsRetryingPendingSlides(true);
+      try {
+        for (const frame of framesToProcess) {
+          enqueueNativeCapturedFrame(frame);
+        }
+        const waitStart = Date.now();
+        while (isDrainingNativeQueueRef.current && Date.now() - waitStart < 25_000) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      } finally {
+        setIsRetryingPendingSlides(false);
+      }
+    },
+    [enqueueNativeCapturedFrame]
+  );
+
+  // Automatic background exponential-backoff retry (3s -> 6s -> 12s -> 20s) + instant online recovery
+  useEffect(() => {
+    if (pendingNativeFrames.length === 0) return;
+
+    const scheduleNextAutoRetry = () => {
+      if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const attempt = retryAttemptCountRef.current;
+      const delayMs = Math.min(20_000, 3_000 * Math.pow(2, Math.min(attempt, 3)));
+      retryTimerRef.current = window.setTimeout(() => {
+        retryAttemptCountRef.current += 1;
+        void drainNativePendingFrames(false);
+      }, delayMs);
+    };
+
+    scheduleNextAutoRetry();
+
+    const handleBackOnline = () => {
+      retryAttemptCountRef.current = 0;
+      void drainNativePendingFrames(true);
+    };
+
+    window.addEventListener('online', handleBackOnline);
+    return () => {
+      window.removeEventListener('online', handleBackOnline);
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [pendingNativeFrames.length, drainNativePendingFrames]);
+
+  // 5-Minute Stale 0-Question Empty Quiz Auto-Delete Sweep
+  useEffect(() => {
+    const EMPTY_QUIZ_TTL_MS = 5 * 60 * 1000;
+    const cleanupStaleEmptyQuizzes = () => {
+      const now = Date.now();
+      const hasPendingExtraction =
+        isCapturingScreen ||
+        pendingNativeFramesRef.current.length > 0 ||
+        isDrainingNativeQueueRef.current;
+
+      const staleIds = quizzesRef.current
+        .filter((q) => {
+          if (q.isCommunity || q.isWeakPractice) return false;
+          if (Array.isArray(q.questions) && q.questions.length > 0) return false;
+          if (hasPendingExtraction && q.id === captureTargetQuizIdRef.current) return false;
+          const createdMs = Date.parse(q.createdAt || q.updatedAt || '');
+          if (!Number.isFinite(createdMs)) return true;
+          return now - createdMs >= EMPTY_QUIZ_TTL_MS;
+        })
+        .map((q) => q.id);
+
+      if (staleIds.length === 0) return;
+
+      const staleSet = new Set(staleIds);
+      setQuizzes((prev) => prev.filter((q) => !staleSet.has(q.id)));
+      for (const id of staleIds) {
+        void api.deleteQuiz(id).catch(() => {});
+      }
+    };
+
+    cleanupStaleEmptyQuizzes();
+    const interval = window.setInterval(cleanupStaleEmptyQuizzes, 60_000);
+    return () => window.clearInterval(interval);
+  }, [isCapturingScreen]);
 
   // Apply quizzes that FloatingOverlayService already extracted LIVE in the background while YouTube was fullscreen
   const applyNativeSyncedQuiz = useCallback(
@@ -3854,8 +3976,13 @@ function StudyQuizMainApp() {
     firebaseUser?.displayName?.trim() ||
     cachedSession?.displayName?.trim() ||
     'Student';
-  const captureQuizTitle =
-    mergedQuizzes.find((q) => q.id === captureTargetQuizId)?.title ?? activeQuiz?.title ?? null;
+  const captureQuizObj =
+    mergedQuizzes.find((q) => q.id === captureTargetQuizId) ?? activeQuiz ?? null;
+  const captureQuizTitle = captureQuizObj?.title ?? null;
+  const activeOrbQuestionCount = Math.max(
+    finderExtractedCount,
+    captureQuizObj?.questions.length ?? 0
+  );
 
   const hasOptimisticOrLiveSession = Boolean(firebaseUser || cachedSession);
   const waitingForLocalAuthCheck = !authReady && !cachedSession;
@@ -4158,7 +4285,8 @@ function StudyQuizMainApp() {
           isCapturing={isCapturingScreen}
           isPaused={isScreenScanPaused}
           isAnalyzing={activeJobsCount > 0}
-          extractedCount={finderExtractedCount}
+          isRetryingPendingSlides={isRetryingPendingSlides}
+          extractedCount={activeOrbQuestionCount}
           capturedSlidesCount={nativeCapturedSlidesCount}
           skippedUnchangedCount={finderSkippedUnchanged}
           pendingSlidesCount={pendingNativeFrames.length}
@@ -4585,7 +4713,8 @@ function StudyQuizMainApp() {
         isCapturing={isCapturingScreen}
         isPaused={isScreenScanPaused}
         isAnalyzing={activeJobsCount > 0}
-        extractedCount={finderExtractedCount}
+        isRetryingPendingSlides={isRetryingPendingSlides}
+        extractedCount={activeOrbQuestionCount}
         capturedSlidesCount={nativeCapturedSlidesCount}
         skippedUnchangedCount={finderSkippedUnchanged}
         pendingSlidesCount={pendingNativeFrames.length}
