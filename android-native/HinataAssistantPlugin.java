@@ -53,7 +53,10 @@ public class HinataAssistantPlugin extends Plugin {
     public static final String PREFS_NAME = "hinata_assist_prefs";
     public static final String PREF_API_BASE_URL = "api_base_url";
     public static final String PREF_PERMISSIONS_SETUP_DONE = "permissions_setup_done";
-    public static final String DEFAULT_API_BASE_URL = "https://studyquiz-ai-api.onrender.com";
+    public static final String DEFAULT_API_BASE_URL =
+        "https://ais-pre-t2ddydp2sfh2gcp5a6gs64-129876694118.asia-southeast1.run.app";
+    public static final String FALLBACK_API_BASE_URL =
+        "https://studyquiz-ai-api.onrender.com";
 
     private static final long ASSIST_SCREENSHOT_TTL_MS = 15_000L;
 
@@ -126,8 +129,12 @@ public class HinataAssistantPlugin extends Plugin {
     /**
      * Stores the RAM screenshot delivered by Android's VoiceInteractionSession.onHandleScreenshot().
      * Never writes anything to external storage or device gallery.
+     * Also immediately pre-connects & warms up StudyQuiz AI the exact instant the Home button is held!
      */
     public static void deliverAssistLaunch(Context context, @Nullable Bitmap screenshot) {
+        if (context != null) {
+            HinataAssistActivity.prewarmServerStatic(context.getApplicationContext());
+        }
         Bitmap safeCopy = null;
         if (screenshot != null && !screenshot.isRecycled()) {
             try {

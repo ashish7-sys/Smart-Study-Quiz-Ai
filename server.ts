@@ -36,6 +36,7 @@ import {
   extractQuestionsWithGemini,
   generateStructuredQuizWithGemini,
   getAiRouterStatusSnapshot,
+  getGeminiClient,
   isDisallowedModelId,
   synthesizeHindiSpeechWithRouter,
   type StudyImageInput,
@@ -1263,7 +1264,18 @@ async function startServer() {
     }
   });
 
-  // Hinata Live Assistant — Screen Selection & Rich Formatted Study Q&A (independent of Question Finder)
+  // Hinata Live Assistant — Instant Connection Prewarm on Popup Open
+  app.get('/api/assistant/prewarm', (_req, res) => {
+    try {
+      // Warm up Gemini client initialization in memory immediately when popup opens
+      getGeminiClient();
+    } catch {
+      // ignore if key is configured per-route
+    }
+    res.json({ ok: true, ready: true, maxPopupImages: 10, timestamp: Date.now() });
+  });
+
+  // Hinata Live Assistant — Screen Selection & Rich Formatted Study Q&A (up to 10 images at once in popup!)
   app.post('/api/assistant/screen-ask', aiRateLimiter, async (req, res) => {
     try {
       const body = req.body ?? {};
@@ -1276,24 +1288,66 @@ async function startServer() {
       const question = rawQuestion.trim().slice(0, 2000);
       const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
       const rawMime = typeof body.mimeType === 'string' ? body.mimeType : 'image/jpeg';
-      const mimeType: 'image/jpeg' | 'image/png' | 'image/webp' =
+      const defaultMimeType: 'image/jpeg' | 'image/png' | 'image/webp' =
         rawMime === 'image/png' || rawMime === 'image/webp' ? rawMime : 'image/jpeg';
 
-      if (!question && !imageBase64) {
-        res.status(400).json({ error: 'Please select a screen region or ask a question.' });
-        return;
+      // Collect up to 10 attached popup images (from body.images[] and/or single body.imageBase64)
+      const MAX_POPUP_IMAGES = 10;
+      const images: StudyImageInput[] = [];
+      const seenHashes = new Set<string>();
+
+      if (Array.isArray(body.images)) {
+        for (let i = 0; i < body.images.length && images.length < MAX_POPUP_IMAGES; i += 1) {
+          const item = body.images[i] as Record<string, unknown> | null;
+          if (!item || typeof item !== 'object') continue;
+          const rawData =
+            typeof item.data === 'string' && item.data.trim()
+              ? item.data.trim()
+              : typeof item.imageBase64 === 'string' && item.imageBase64.trim()
+                ? item.imageBase64.trim()
+                : '';
+          const cleanData = rawData.replace(/^data:[^;]+;base64,/, '');
+          if (cleanData.length <= 20) continue;
+          const sig = `${cleanData.length}:${cleanData.slice(0, 48)}:${cleanData.slice(-48)}`;
+          if (seenHashes.has(sig)) continue;
+          seenHashes.add(sig);
+
+          const itemMimeRaw = typeof item.mimeType === 'string' ? item.mimeType : defaultMimeType;
+          const itemMime: 'image/jpeg' | 'image/png' | 'image/webp' =
+            itemMimeRaw === 'image/png' || itemMimeRaw === 'image/webp' ? itemMimeRaw : 'image/jpeg';
+          images.push({
+            mimeType: itemMime,
+            data: cleanData,
+            label:
+              typeof item.label === 'string' && item.label.trim()
+                ? item.label.trim().slice(0, 80)
+                : `Popup Image #${images.length + 1}`,
+          });
+        }
       }
 
-      const images: StudyImageInput[] =
-        imageBase64.length > 20
-          ? [
-              {
-                mimeType,
-                data: imageBase64.replace(/^data:[^;]+;base64,/, ''),
-                label: 'Selected Screen Region',
-              },
-            ]
-          : [];
+      if (imageBase64.length > 20 && images.length < MAX_POPUP_IMAGES) {
+        const cleanSingle = imageBase64.replace(/^data:[^;]+;base64,/, '');
+        const sig = `${cleanSingle.length}:${cleanSingle.slice(0, 48)}:${cleanSingle.slice(-48)}`;
+        if (!seenHashes.has(sig)) {
+          seenHashes.add(sig);
+          images.push({
+            mimeType: defaultMimeType,
+            data: cleanSingle,
+            label: images.length === 0 ? 'Selected Screen Region' : `Popup Image #${images.length + 1}`,
+          });
+        }
+      }
+
+      const extractedImageContext =
+        typeof body.extractedImageContext === 'string' && body.extractedImageContext.trim()
+          ? body.extractedImageContext.trim().slice(0, 24000)
+          : undefined;
+
+      if (!question && images.length === 0 && !extractedImageContext) {
+        res.status(400).json({ error: 'Please select a screen region, attach up to 10 images, or ask a question.' });
+        return;
+      }
 
       const history = Array.isArray(body.history)
         ? body.history
@@ -1310,11 +1364,14 @@ async function startServer() {
 
       const promptText =
         question ||
-        'Carefully read the selected screen region (question, formula, MCQ, diagram, or text) and explain the exact answer clearly in simple student-friendly language using rich formatting (bold, highlights, colors, and underlines for key points).';
+        (images.length > 1
+          ? `Carefully read all ${images.length} attached images/screen selections and solve or explain each question, formula, MCQ, diagram, or text clearly step-by-step using rich multi-color formatting ({{glow-green:...}}, {{cyan:...}}, {{gold:...}}, {{purple:...}}, {{pink:...}}, ==highlights==, and __underlines__).`
+          : 'Carefully read the selected screen region (question, formula, MCQ, diagram, or text) and explain the exact answer clearly in simple student-friendly language using rich multi-color formatting ({{glow-green:...}}, {{cyan:...}}, {{gold:...}}, {{purple:...}}, {{pink:...}}, ==highlights==, and __underlines__ for key points).');
 
       const chatResult = await chatWithStudyAiRouter({
         messages: [...history, { role: 'user', text: promptText }],
         images,
+        extractedImageContext,
         forceQuiz: false,
         fastAssistantMode: true,
         userName: typeof body.userName === 'string' ? body.userName.trim().slice(0, 60) : null,
@@ -1329,6 +1386,7 @@ async function startServer() {
         modelUsed: chatResult.modelUsed,
         modelLabel: chatResult.modelLabel,
         poolUsed: chatResult.poolUsed,
+        attachedImageCount: images.length,
       });
     } catch (err) {
       const formatted = formatApiError(err);

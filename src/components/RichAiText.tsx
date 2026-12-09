@@ -21,6 +21,91 @@ export function normalizeStrayHtmlFormatting(raw: string): string {
     .replace(/<\/?(?:span|font|div|p)\b[^>]*>/gi, '');
 }
 
+const LEAD_TERM_COLOR_CYCLE = [
+  'cyan',
+  'gold',
+  'green',
+  'purple',
+  'orange',
+  'pink',
+] as const;
+
+/**
+ * Automatically enriches plain Markdown bold labels, answers, formulas, exam tips,
+ * warnings, and bullet/numbered lead-ins with rich multi-color & glow tokens so
+ * Subject Section content (including all 600+ pre-seeded sections), Full Explain,
+ * Ask Specific Doubt, AI Chat, and Device Assistant Popup all render with rich
+ * color combinations.
+ */
+export function enrichMarkdownWithSemanticColors(raw: string): string {
+  if (!raw) return '';
+  let cycleIdx = 0;
+
+  // 1. Enrich semantic bold labels like **Correct Answer:**, **Answer:**, **Formula:**, **Exam Tip:**, **Exception:**
+  const withSemanticLabels = raw.replace(
+    /\*\*([^*\n]{2,72}?)\*\*/g,
+    (full, innerRaw: string) => {
+      const inner = innerRaw.trim();
+      if (!inner || inner.includes('{{') || inner.includes('}}')) {
+        return full;
+      }
+      if (
+        /^(?:correct\s+answer|verified\s+answer|final\s+answer|right\s+option|सही\s+उत्तर|उत्तर)\b/i.test(
+          inner
+        )
+      ) {
+        return `{{glow-green:${inner}}}`;
+      }
+      if (
+        /^(?:ans(?:wer)?|solution|conclusion|result|advantage|merit|महत्व|निष्कर्ष|लाभ)\s*[:：-]?$/i.test(
+          inner
+        )
+      ) {
+        return `{{green:${inner}}}`;
+      }
+      if (
+        /^(?:formula|equation|si\s+unit|unit|reaction|chemical\s+equation|derivation|सूत्र|मात्रक|समीकरण)\b/i.test(
+          inner
+        )
+      ) {
+        return `{{cyan:${inner}}}`;
+      }
+      if (
+        /^(?:exam\s+tip|board\s+tip|memory\s+trick|shortcut|note|remember|key\s+takeaway|परीक्षा\s+टिप|विशेष\s+नोट|याद\s+रखें)\b/i.test(
+          inner
+        )
+      ) {
+        return `{{purple:${inner}}}`;
+      }
+      if (
+        /^(?:common\s+mistake|mistake|warning|exception|trap|limitation|disadvantage|caution|सावधानी|अपवाद|गलती|सीमाएं)\b/i.test(
+          inner
+        )
+      ) {
+        return `{{pink:${inner}}}`;
+      }
+      if (
+        /^(?:definition|law|theorem|principle|rule|concept|परिभाषा|नियम|सिद्धांत)\b/i.test(
+          inner
+        )
+      ) {
+        return `{{gold:${inner}}}`;
+      }
+      return full;
+    }
+  );
+
+  // 2. Enrich bullet/numbered list lead-in terms (- **Term:** or 1. **Term:**) with a balanced multi-color cycle
+  return withSemanticLabels.replace(
+    /^(\s*(?:[-*•]|\d+[.)])\s+)\*\*([^*\n{}]{2,55}?)\*\*/gm,
+    (_full, prefix: string, term: string) => {
+      const color = LEAD_TERM_COLOR_CYCLE[cycleIdx % LEAD_TERM_COLOR_CYCLE.length];
+      cycleIdx += 1;
+      return `${prefix}{{${color}:${term.trim()}}}`;
+    }
+  );
+}
+
 /**
  * Full semantic color + glowing color allowlist (100% pure React classes, zero dangerouslySetInnerHTML).
  */
@@ -328,7 +413,9 @@ function renderMarkdownChunk(
   segmentKey: string,
   compact: boolean
 ): React.ReactNode[] {
-  const formatted = formatMathAndChemistry(normalizeStrayHtmlFormatting(chunk || ''));
+  const formatted = formatMathAndChemistry(
+    enrichMarkdownWithSemanticColors(normalizeStrayHtmlFormatting(chunk || ''))
+  );
   const lines = formatted.split(/\r?\n/);
   const nodes: React.ReactNode[] = [];
   let i = 0;

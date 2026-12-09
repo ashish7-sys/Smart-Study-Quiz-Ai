@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-09T10:44:40.343Z",
+  "updatedAt": "2026-12-09T12:02:27.621Z",
   "quizzes": [
     {
       "id": "quiz-mx8uz1p0-4tzf",
@@ -9499,13 +9499,13 @@
       "authorName": "Ashish kumar",
       "isCommunity": true,
       "isShared": true,
-      "sharedAt": "2026-12-08T09:40:03.447Z",
+      "sharedAt": "2026-12-09T11:49:52.185Z",
       "contentFingerprint": "c4afc59fb7af4effdfb5",
       "isWeakPractice": false,
       "isTransientSolve": false,
       "sourceSummary": "AI Quiz · Class 10 · Science · All Chapters · Hindi",
       "createdAt": "2026-12-04T12:30:33.180Z",
-      "updatedAt": "2026-12-08T09:40:03.447Z"
+      "updatedAt": "2026-12-09T11:49:52.185Z"
     }
   ]
 }

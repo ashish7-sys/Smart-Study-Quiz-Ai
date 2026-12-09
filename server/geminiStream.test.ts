@@ -152,9 +152,18 @@ test('streamFastStudyChat preserves partial streamed chunks if stream drops mid-
   );
 });
 
-test('parseVerifiedOptionTag and normalizeStrayHtmlFormatting handle independent fact-check tags and glow/html tokens', async () => {
+test('parseVerifiedOptionTag, normalizeStrayHtmlFormatting, and enrichMarkdownWithSemanticColors apply multi-color combinations across all views', async () => {
   const { parseVerifiedOptionTag } = await import('./gemini.ts');
-  const { normalizeStrayHtmlFormatting, stripRichAiMarkup } = await import('../src/components/RichAiText.tsx');
+  const {
+    normalizeStrayHtmlFormatting,
+    stripRichAiMarkup,
+    enrichMarkdownWithSemanticColors,
+  } = await import('../src/components/RichAiText.tsx');
+  const fs = await import('node:fs');
+  const reactAssistantSrc = fs.readFileSync('src/components/HinataLiveAssistant.tsx', 'utf8');
+  const androidAssistantSrc = fs.readFileSync('android-native/HinataAssistActivity.java', 'utf8');
+  assert.match(reactAssistantSrc, /MAX_POPUP_IMAGES\s*=\s*10/);
+  assert.match(androidAssistantSrc, /MAX_POPUP_IMAGES\s*=\s*10/);
 
   const parsed = parseVerifiedOptionTag('[[VERIFIED_OPTION:C]]\nOption C is scientifically verified.');
   assert.equal(parsed.verifiedCorrectIndex, 2);
@@ -165,5 +174,23 @@ test('parseVerifiedOptionTag and normalizeStrayHtmlFormatting handle independent
 
   const stripped = stripRichAiMarkup('Value is {{glow-green:Verified Correct}} and {{red:Wrong}} with ==mark==');
   assert.equal(stripped, 'Value is Verified Correct and Wrong with mark');
+
+  const enriched = enrichMarkdownWithSemanticColors(
+    [
+      '**Correct Answer:** Option B (Ohm)',
+      '**Formula:** V = I × R',
+      '**Exam Tip:** Always write SI units.',
+      '**Common Mistake:** Confusing resistance with resistivity.',
+      '- **First Law:** Incident ray, reflected ray, and normal lie in the same plane.',
+      '- **Second Law:** Angle of incidence equals angle of reflection.',
+    ].join('\n')
+  );
+  assert.match(enriched, /\{\{glow-green:Correct Answer:\}\}/);
+  assert.match(enriched, /\{\{cyan:Formula:\}\}/);
+  assert.match(enriched, /\{\{purple:Exam Tip:\}\}/);
+  assert.match(enriched, /\{\{pink:Common Mistake:\}\}/);
+  assert.match(enriched, /-\s+\{\{cyan:First Law:\}\}/);
+  assert.match(enriched, /-\s+\{\{gold:Second Law:\}\}/);
 });
+
 

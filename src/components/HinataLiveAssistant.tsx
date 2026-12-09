@@ -10,6 +10,7 @@ import {
   Settings2,
   Sparkles,
   Square,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react';
@@ -22,11 +23,20 @@ import {
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
 
+export const MAX_POPUP_IMAGES = 10;
+
+export interface StagedPopupImage {
+  id: string;
+  dataUrl: string;
+  base64: string;
+  mimeType: 'image/jpeg' | 'image/png';
+}
+
 interface AssistantTurn {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  imagePreview?: string;
+  imagePreviews?: string[];
   isLiveTranscript?: boolean;
   modelLabel?: string;
 }
@@ -102,14 +112,12 @@ export function HinataLiveAssistant({
   const isNative = isNativeHinataAssistantAvailable();
   const [turns, setTurns] = useState<AssistantTurn[]>([]);
   const [inputText, setInputText] = useState('');
-  const [stagedImage, setStagedImage] = useState<{
-    dataUrl: string;
-    base64: string;
-    mimeType: 'image/jpeg' | 'image/png';
-  } | null>(null);
+  const [stagedImages, setStagedImages] = useState<StagedPopupImage[]>([]);
   const [asking, setAsking] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [nativeStatus, setNativeStatus] = useState<HinataAssistantStatus | null>(null);
+  const [isPreConnected, setIsPreConnected] = useState(false);
+  const [preExtractingImages, setPreExtractingImages] = useState(false);
 
   // Interactive screen region selector ("Select from Screen" / drag-to-box)
   const [cropSourceUrl, setCropSourceUrl] = useState<string | null>(null);
@@ -121,6 +129,14 @@ export function HinataLiveAssistant({
   } | null>(null);
   const cropImgRef = useRef<HTMLImageElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const promptInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Background pre-extraction cache while user is typing
+  const preExtractedRef = useRef<{
+    signature: string;
+    combinedContext: string;
+    promise?: Promise<string>;
+  }>({ signature: '', combinedContext: '' });
 
   // Gemini Live API (gemini-3.8-live) real-time audio refs (useRef to avoid stale closures)
   const [liveState, setLiveState] = useState<'idle' | 'connecting' | 'connected'>('idle');
@@ -151,17 +167,121 @@ export function HinataLiveAssistant({
     moved: boolean;
   } | null>(null);
 
+  const focusPromptInput = useCallback(() => {
+    setTimeout(() => {
+      promptInputRef.current?.focus();
+    }, 80);
+  }, []);
+
+  const addStagedImages = useCallback(
+    (incoming: Array<{ dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' }>) => {
+      if (incoming.length === 0) return;
+      setStagedImages((prev) => {
+        const next = [...prev];
+        let added = 0;
+        for (const item of incoming) {
+          if (next.length >= MAX_POPUP_IMAGES) break;
+          if (!item.base64) continue;
+          if (next.some((existing) => existing.base64 === item.base64)) continue;
+          next.push({
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            dataUrl: item.dataUrl,
+            base64: item.base64,
+            mimeType: item.mimeType,
+          });
+          added += 1;
+        }
+        if (added === 0 && prev.length >= MAX_POPUP_IMAGES) {
+          setErrorMsg(`Maximum ${MAX_POPUP_IMAGES} images can be attached at one time in the popup.`);
+        }
+        return next;
+      });
+      focusPromptInput();
+    },
+    [focusPromptInput]
+  );
+
   const refreshNativeStatus = useCallback(async () => {
     if (!isNative) return;
     const st = await nativeHinataAssistant.getStatus();
     setNativeStatus(st);
   }, [isNative]);
 
+  // Pre-connect / pre-warm StudyQuiz AI server the exact instant the popup opens (before pressing Send!)
   useEffect(() => {
-    if (open) {
-      void refreshNativeStatus();
-    }
+    if (!open) return;
+    void refreshNativeStatus();
+    let cancelled = false;
+    const apiBase = getActiveApiBaseUrl();
+    const url = apiBase ? `${apiBase}/api/assistant/prewarm` : '/api/assistant/prewarm';
+    fetch(url, { method: 'GET' })
+      .then((res) => {
+        if (!cancelled && res.ok) {
+          setIsPreConnected(true);
+        }
+      })
+      .catch(() => {
+        // Ignore background prewarm network errors
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, refreshNativeStatus]);
+
+  // Background vision pre-extraction while the user is typing their question
+  useEffect(() => {
+    if (stagedImages.length === 0) {
+      preExtractedRef.current = { signature: '', combinedContext: '' };
+      setPreExtractingImages(false);
+      return;
+    }
+    const signature = stagedImages
+      .map((img) => `${img.base64.length}:${img.base64.slice(0, 32)}`)
+      .join('|');
+    if (preExtractedRef.current.signature === signature && preExtractedRef.current.combinedContext) {
+      return;
+    }
+
+    let cancelled = false;
+    setPreExtractingImages(true);
+    const apiBase = getActiveApiBaseUrl();
+    const url = apiBase ? `${apiBase}/api/chat/extract-images` : '/api/chat/extract-images';
+
+    const extractionPromise = fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        images: stagedImages.map((img) => ({
+          data: img.base64,
+          mimeType: img.mimeType,
+        })),
+      }),
+    })
+      .then(async (res) => {
+        const data = (await res.json().catch(() => ({}))) as { combinedContext?: string };
+        const ctx = typeof data.combinedContext === 'string' ? data.combinedContext.trim() : '';
+        if (!cancelled && ctx) {
+          preExtractedRef.current = { signature, combinedContext: ctx };
+        }
+        return ctx;
+      })
+      .catch(() => '')
+      .finally(() => {
+        if (!cancelled) {
+          setPreExtractingImages(false);
+        }
+      });
+
+    preExtractedRef.current = {
+      signature,
+      combinedContext: '',
+      promise: extractionPromise,
+    };
+
+    return () => {
+      cancelled = true;
+    };
+  }, [stagedImages]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -231,7 +351,9 @@ export function HinataLiveAssistant({
   const playPcm24kChunk = useCallback((base64Pcm: string) => {
     let ctx = outputAudioCtxRef.current;
     if (!ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       ctx = new AudioCtx({ sampleRate: 24000 });
       outputAudioCtxRef.current = ctx;
       nextStartTimeRef.current = ctx.currentTime;
@@ -311,13 +433,13 @@ export function HinataLiveAssistant({
             voiceName: 'Zephyr',
           })
         );
-        // If user already cropped/selected a screen region, immediately share it into Live API!
-        if (stagedImage?.base64) {
+        // Share all staged screen/gallery images into Live API
+        for (const img of stagedImages) {
           ws.send(
             JSON.stringify({
               type: 'image',
-              image: stagedImage.base64,
-              mimeType: stagedImage.mimeType,
+              image: img.base64,
+              mimeType: img.mimeType,
             })
           );
         }
@@ -333,7 +455,6 @@ export function HinataLiveAssistant({
           };
           if (msg.type === 'ready') {
             setLiveState('connected');
-            // Begin streaming 16kHz PCM mic audio into Gemini Live API
             const source = inCtx.createMediaStreamSource(stream);
             const processor = inCtx.createScriptProcessor(4096, 1, 1);
             processorRef.current = processor;
@@ -411,16 +532,25 @@ export function HinataLiveAssistant({
       );
       stopLiveVoice();
     }
-  }, [liveState, playPcm24kChunk, stagedImage, stopLiveVoice, stopScheduledPlayback, studentClass, userName]);
+  }, [
+    isNative,
+    liveState,
+    playPcm24kChunk,
+    stagedImages,
+    stopLiveVoice,
+    stopScheduledPlayback,
+    studentClass,
+    userName,
+  ]);
 
   const askRichExplanation = useCallback(
     async (
       promptText: string,
-      imgOverride?: { dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' } | null
+      imagesOverride?: Array<{ dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' }>
     ) => {
-      const targetImage = imgOverride !== undefined ? imgOverride : stagedImage;
+      const targetImages = imagesOverride !== undefined ? imagesOverride : stagedImages;
       const cleanQuestion = promptText.trim();
-      if (!cleanQuestion && !targetImage) return;
+      if (!cleanQuestion && targetImages.length === 0) return;
 
       setErrorMsg(null);
       setAsking(true);
@@ -428,32 +558,50 @@ export function HinataLiveAssistant({
       const userTurn: AssistantTurn = {
         id: `ast-u-${Date.now()}`,
         role: 'user',
-        text: cleanQuestion || 'Selected from screen — explain clearly',
-        imagePreview: targetImage?.dataUrl,
+        text:
+          cleanQuestion ||
+          (targetImages.length > 1
+            ? `Attached ${targetImages.length} images — explain clearly`
+            : 'Selected from screen — explain clearly'),
+        imagePreviews: targetImages.map((img) => img.dataUrl),
       };
       setTurns((prev) => [...prev, userTurn]);
       setInputText('');
-      if (imgOverride === undefined) {
-        setStagedImage(null);
+      if (imagesOverride === undefined) {
+        setStagedImages([]);
       }
 
-      // If Gemini Live voice session is currently open, also push image + question into Live API!
+      // If Gemini Live voice session is currently open, also push images + question into Live API!
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        if (targetImage?.base64) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'image',
-              image: targetImage.base64,
-              mimeType: targetImage.mimeType,
-              text: cleanQuestion || 'Explain this selected part of the screen clearly.',
-            })
-          );
+        if (targetImages.length > 0) {
+          targetImages.forEach((img, idx) => {
+            wsRef.current?.send(
+              JSON.stringify({
+                type: 'image',
+                image: img.base64,
+                mimeType: img.mimeType,
+                text:
+                  idx === targetImages.length - 1
+                    ? cleanQuestion || 'Explain the selected parts of the screen clearly.'
+                    : undefined,
+              })
+            );
+          });
         } else if (cleanQuestion) {
           wsRef.current.send(JSON.stringify({ type: 'text', text: cleanQuestion }));
         }
       }
 
       try {
+        // Use background pre-extracted vision context if available (or wait up to 700ms if almost ready)
+        let extractedImageContext = preExtractedRef.current.combinedContext || '';
+        if (!extractedImageContext && preExtractedRef.current.promise && targetImages.length > 0) {
+          extractedImageContext = await Promise.race([
+            preExtractedRef.current.promise,
+            new Promise<string>((r) => setTimeout(() => r(''), 700)),
+          ]);
+        }
+
         const apiBase = getActiveApiBaseUrl();
         const url = apiBase ? `${apiBase}/api/assistant/screen-ask` : '/api/assistant/screen-ask';
         const history = turns.slice(-6).map((t) => ({ role: t.role, text: t.text }));
@@ -462,8 +610,13 @@ export function HinataLiveAssistant({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             question: cleanQuestion,
-            imageBase64: targetImage?.base64,
-            mimeType: targetImage?.mimeType,
+            imageBase64: targetImages[0]?.base64,
+            mimeType: targetImages[0]?.mimeType,
+            images: targetImages.map((img) => ({
+              data: img.base64,
+              mimeType: img.mimeType,
+            })),
+            extractedImageContext: extractedImageContext || undefined,
             history,
             userName: userName || undefined,
             studentClass: studentClass || undefined,
@@ -490,32 +643,38 @@ export function HinataLiveAssistant({
         setErrorMsg(err instanceof Error ? err.message : 'Assistant request failed.');
       } finally {
         setAsking(false);
+        focusPromptInput();
       }
     },
-    [stagedImage, studentClass, turns, userName]
+    [focusPromptInput, stagedImages, studentClass, turns, userName]
   );
 
   // Consume incoming screenshot / cropped selection from Android Digital Assistant or Native Screen Selector
+  // Stage it into stagedImages (up to 10) and focus the text input so the user can type or attach more images!
   useEffect(() => {
     if (!pendingScreenImage) return;
     const dataUrl = `data:${pendingScreenImage.mimeType};base64,${pendingScreenImage.imageBase64}`;
     if (pendingScreenImage.autoOpenCropper) {
       setCropSourceUrl(dataUrl);
     } else {
-      const payload = {
-        dataUrl,
-        base64: pendingScreenImage.imageBase64,
-        mimeType: pendingScreenImage.mimeType,
-      };
-      setStagedImage(payload);
-      void askRichExplanation('Explain this selected part from my screen clearly.', payload);
+      addStagedImages([
+        {
+          dataUrl,
+          base64: pendingScreenImage.imageBase64,
+          mimeType: pendingScreenImage.mimeType,
+        },
+      ]);
     }
     onClearPendingScreenImage();
-  }, [pendingScreenImage, onClearPendingScreenImage, askRichExplanation]);
+  }, [pendingScreenImage, onClearPendingScreenImage, addStagedImages]);
 
   // "Select from Screen" button handler (Native Android overlay cropper OR Browser capture + interactive drag-to-box)
   const handleSelectFromScreen = async () => {
     setErrorMsg(null);
+    if (stagedImages.length >= MAX_POPUP_IMAGES) {
+      setErrorMsg(`Maximum ${MAX_POPUP_IMAGES} images already attached. Remove one to add another.`);
+      return;
+    }
 
     if (isNative) {
       const res = await nativeHinataAssistant.startScreenSelection();
@@ -559,15 +718,47 @@ export function HinataLiveAssistant({
     filePickerRef.current?.click();
   };
 
-  const handleImagePickedForCrop = (file: File | null) => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setCropSourceUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+  // Multi-image file picker handler (supports selecting up to 10 images at once)
+  const handleFilesPicked = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setErrorMsg(null);
+    const remainingSlots = MAX_POPUP_IMAGES - stagedImages.length;
+    if (remainingSlots <= 0) {
+      setErrorMsg(`Maximum ${MAX_POPUP_IMAGES} images can be attached at one time.`);
+      return;
+    }
+
+    const files = Array.from(fileList).slice(0, remainingSlots);
+    const readAsDataUrl = (file: File): Promise<string | null> =>
+      new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+
+    const dataUrls = await Promise.all(files.map(readAsDataUrl));
+    const validPayloads: Array<{
+      dataUrl: string;
+      base64: string;
+      mimeType: 'image/jpeg' | 'image/png';
+    }> = [];
+
+    for (const dataUrl of dataUrls) {
+      if (!dataUrl) continue;
+      const base64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
+      const mimeType: 'image/jpeg' | 'image/png' = dataUrl.startsWith('data:image/png')
+        ? 'image/png'
+        : 'image/jpeg';
+      validPayloads.push({ dataUrl, base64, mimeType });
+    }
+
+    if (validPayloads.length > 0) {
+      addStagedImages(validPayloads);
+    }
+    if (fileList.length > remainingSlots) {
+      setErrorMsg(`Attached ${remainingSlots} image(s). Maximum limit is ${MAX_POPUP_IMAGES} images.`);
+    }
   };
 
   const finishInteractiveCrop = () => {
@@ -613,13 +804,14 @@ export function HinataLiveAssistant({
     setCropSourceUrl(null);
     setDragBox(null);
 
-    const payload = {
-      dataUrl: croppedDataUrl,
-      base64,
-      mimeType: 'image/jpeg' as const,
-    };
-    setStagedImage(payload);
-    void askRichExplanation('Explain this selected part from my screen clearly.', payload);
+    // Stage the cropped screen selection and focus the input box so the user can type their question!
+    addStagedImages([
+      {
+        dataUrl: croppedDataUrl,
+        base64,
+        mimeType: 'image/jpeg',
+      },
+    ]);
   };
 
   const handleMinimizeClick = async () => {
@@ -684,9 +876,10 @@ export function HinataLiveAssistant({
         ref={filePickerRef}
         type="file"
         accept="image/*"
+        multiple
         className="hidden"
         onChange={(e) => {
-          handleImagePickedForCrop(e.target.files?.[0] ?? null);
+          void handleFilesPicked(e.target.files);
           e.target.value = '';
         }}
       />
@@ -718,12 +911,15 @@ export function HinataLiveAssistant({
 
       {/* INTERACTIVE "SELECT FROM SCREEN" GLOWING REGION CROPPER */}
       {cropSourceUrl && (
-        <div className="fixed inset-0 z-[110] flex flex-col bg-slate-950/95 backdrop-blur-md">
+        <div
+          className="fixed inset-0 z-[110] flex flex-col bg-slate-950/95 backdrop-blur-md"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="flex items-center justify-between border-b border-purple-500/30 px-4 py-3 text-white">
             <div className="flex items-center gap-2">
               <Crop className="h-4 w-4 text-cyan-300" />
               <span className="font-display text-sm font-bold">
-                Drag over any question or diagram to catch it
+                Drag over any question or diagram to catch it ({stagedImages.length}/{MAX_POPUP_IMAGES})
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -731,15 +927,15 @@ export function HinataLiveAssistant({
                 type="button"
                 onClick={() => {
                   const fullBase64 = cropSourceUrl.replace(/^data:[^;]+;base64,/, '');
-                  const payload = {
-                    dataUrl: cropSourceUrl,
-                    base64: fullBase64,
-                    mimeType: 'image/jpeg' as const,
-                  };
                   setCropSourceUrl(null);
                   setDragBox(null);
-                  setStagedImage(payload);
-                  void askRichExplanation('Explain this screen clearly.', payload);
+                  addStagedImages([
+                    {
+                      dataUrl: cropSourceUrl,
+                      base64: fullBase64,
+                      mimeType: 'image/jpeg',
+                    },
+                  ]);
                 }}
                 className="rounded-xl border border-cyan-400/50 bg-cyan-500/20 px-3 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30"
               >
@@ -750,6 +946,7 @@ export function HinataLiveAssistant({
                 onClick={() => {
                   setCropSourceUrl(null);
                   setDragBox(null);
+                  focusPromptInput();
                 }}
                 className="rounded-xl border border-white/20 bg-white/10 p-1.5 text-white hover:bg-white/20"
                 aria-label="Cancel screen selection"
@@ -826,6 +1023,8 @@ export function HinataLiveAssistant({
 
           <section
             aria-label="Hinata Live Study Assistant"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
             className="relative mx-auto flex max-h-[82dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-[28px] border-t border-x border-fuchsia-400/45 bg-gradient-to-b from-[#130d38] via-[#0c0826] to-[#070518] text-white shadow-[0_-12px_48px_rgba(168,85,247,0.45)]"
           >
             {/* Top Gemini-style iridescent glow line */}
@@ -846,7 +1045,7 @@ export function HinataLiveAssistant({
                     </h2>
                     <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold text-cyan-200">
                       <Sparkles className="h-2.5 w-2.5" />
-                      Live API
+                      {isPreConnected ? 'Connected · Ready' : 'Live API'}
                     </span>
                   </div>
                   <p className="truncate text-[11px] text-purple-200/75">
@@ -854,7 +1053,7 @@ export function HinataLiveAssistant({
                       ? liveSpeaking
                         ? 'Hinata is speaking live...'
                         : 'Listening live · speak or select from screen'
-                      : 'Voice Live API · Select from Screen · Rich Highlights'}
+                      : `Up to ${MAX_POPUP_IMAGES} Images · Select from Screen · Rich Color Highlights`}
                   </p>
                 </div>
               </div>
@@ -883,44 +1082,46 @@ export function HinataLiveAssistant({
             </div>
 
             {/* Android System Default Digital Assistant Setup Strip (1-tap setup for Home-button hold from ANY app) */}
-            {isNative && nativeStatus && (!nativeStatus.isDefaultAssistant || !nativeStatus.hasOverlayPermission) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/20 bg-cyan-950/35 px-4 py-2 text-[11px] text-cyan-100">
-                <span className="flex items-center gap-1.5">
-                  <Settings2 className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
-                  <span>
-                    Enable Home-button hold from any app (even when StudyQuiz AI is closed):
+            {isNative &&
+              nativeStatus &&
+              (!nativeStatus.isDefaultAssistant || !nativeStatus.hasOverlayPermission) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/20 bg-cyan-950/35 px-4 py-2 text-[11px] text-cyan-100">
+                  <span className="flex items-center gap-1.5">
+                    <Settings2 className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                    <span>
+                      Enable Home-button hold from any app (even when StudyQuiz AI is closed):
+                    </span>
                   </span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {!nativeStatus.hasOverlayPermission && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await nativeHinataAssistant.requestOverlayPermission();
-                        setTimeout(() => void refreshNativeStatus(), 1200);
-                      }}
-                      className="rounded-lg bg-fuchsia-600 px-2.5 py-1 font-bold text-white hover:bg-fuchsia-500"
-                    >
-                      Allow Sticker Overlay
-                    </button>
-                  )}
-                  {!nativeStatus.isDefaultAssistant && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await nativeHinataAssistant.openDefaultAssistantSettings();
-                        setTimeout(() => void refreshNativeStatus(), 1500);
-                      }}
-                      className="rounded-lg bg-cyan-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-cyan-400"
-                    >
-                      Set Default Assistant
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {!nativeStatus.hasOverlayPermission && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await nativeHinataAssistant.requestOverlayPermission();
+                          setTimeout(() => void refreshNativeStatus(), 1200);
+                        }}
+                        className="rounded-lg bg-fuchsia-600 px-2.5 py-1 font-bold text-white hover:bg-fuchsia-500"
+                      >
+                        Allow Sticker Overlay
+                      </button>
+                    )}
+                    {!nativeStatus.isDefaultAssistant && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await nativeHinataAssistant.openDefaultAssistantSettings();
+                          setTimeout(() => void refreshNativeStatus(), 1500);
+                        }}
+                        className="rounded-lg bg-cyan-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-cyan-400"
+                      >
+                        Set Default Assistant
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {/* Quick Action Bar: Select from Screen + Live Voice + Image Pick */}
+            {/* Quick Action Bar: Select from Screen + Live Voice + Multi-Photo Pick (Up to 10) */}
             <div className="flex flex-wrap items-center gap-2 border-b border-purple-500/20 px-4 py-2.5">
               <button
                 type="button"
@@ -964,7 +1165,7 @@ export function HinataLiveAssistant({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-purple-400/30 bg-purple-900/40 px-2.5 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-800/55"
               >
                 <ImagePlus className="h-3.5 w-3.5 text-purple-300" />
-                <span>Photo Crop</span>
+                <span>Attach Photos ({stagedImages.length}/{MAX_POPUP_IMAGES})</span>
               </button>
             </div>
 
@@ -978,14 +1179,14 @@ export function HinataLiveAssistant({
                     className="h-24 w-24 object-contain drop-shadow-[0_8px_22px_rgba(168,85,247,0.45)]"
                   />
                   <p className="mt-2 font-display text-sm font-bold text-white">
-                    Tap &ldquo;Select from Screen&rdquo; or talk live with Hinata!
+                    Tap &ldquo;Select from Screen&rdquo;, attach up to 10 images, or talk live!
                   </p>
                   <p className="mt-1 max-w-sm text-xs leading-relaxed text-purple-200/75">
                     Draw a box around any question, formula, or diagram on screen — Hinata explains
-                    it with <strong className="text-cyan-300">color highlights</strong>,{' '}
-                    <strong className="text-amber-300">bold key points</strong>, and{' '}
-                    <strong className="text-fuchsia-300">underlines</strong>, or talks live via
-                    Gemini 3.8 Live API.
+                    it with <strong className="text-emerald-300">glowing green answers</strong>,{' '}
+                    <strong className="text-cyan-300">cyan concepts</strong>,{' '}
+                    <strong className="text-amber-300">gold highlights</strong>, and{' '}
+                    <strong className="text-fuchsia-300">underlines</strong>.
                   </p>
                 </div>
               )}
@@ -1002,12 +1203,17 @@ export function HinataLiveAssistant({
                         : 'border border-purple-400/25 bg-[#191246]/95 text-slate-100'
                     }`}
                   >
-                    {turn.imagePreview && (
-                      <img
-                        src={turn.imagePreview}
-                        alt="Selected region"
-                        className="mb-2 max-h-40 rounded-xl border border-white/20 object-contain"
-                      />
+                    {turn.imagePreviews && turn.imagePreviews.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        {turn.imagePreviews.map((src, idx) => (
+                          <img
+                            key={`${turn.id}-img-${idx}`}
+                            src={src}
+                            alt={`Attached ${idx + 1}`}
+                            className="max-h-28 rounded-xl border border-white/20 object-contain"
+                          />
+                        ))}
+                      </div>
                     )}
                     {turn.role === 'assistant' ? (
                       <div className="dark">
@@ -1051,7 +1257,7 @@ export function HinataLiveAssistant({
               {asking && (
                 <div className="flex items-center gap-2 text-xs text-purple-200">
                   <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
-                  <span>Hinata is analyzing with colored highlights &amp; underlines...</span>
+                  <span>Hinata is analyzing with rich colored highlights &amp; underlines...</span>
                 </div>
               )}
 
@@ -1063,27 +1269,69 @@ export function HinataLiveAssistant({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Staged Screen Crop Preview */}
-            {stagedImage && (
-              <div className="flex items-center justify-between gap-2 border-t border-purple-500/20 bg-purple-950/50 px-4 py-2">
-                <div className="flex items-center gap-2">
-                  <img
-                    src={stagedImage.dataUrl}
-                    alt="Staged screen selection"
-                    className="h-11 w-14 rounded-lg border border-cyan-400/40 object-cover"
-                  />
-                  <span className="text-[11px] font-semibold text-cyan-200">
-                    Screen selection attached
+            {/* Staged Multi-Image Strip (Up to 10 Images) */}
+            {stagedImages.length > 0 && (
+              <div className="border-t border-purple-500/25 bg-purple-950/60 px-3.5 py-2">
+                <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                  <span className="flex items-center gap-1.5 font-bold text-cyan-200">
+                    <span>
+                      Attached ({stagedImages.length}/{MAX_POPUP_IMAGES})
+                    </span>
+                    {preExtractingImages && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-normal text-purple-200/80">
+                        <Loader2 className="h-2.5 w-2.5 animate-spin text-cyan-300" />
+                        pre-scanning...
+                      </span>
+                    )}
                   </span>
+                  <div className="flex items-center gap-2">
+                    {stagedImages.length < MAX_POPUP_IMAGES && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectFromScreen()}
+                        className="rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-bold text-cyan-200 hover:bg-cyan-500/25"
+                      >
+                        + Screen
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setStagedImages([])}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/25"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" />
+                      Clear all
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setStagedImage(null)}
-                  className="rounded-lg p-1 text-purple-200 hover:bg-white/10"
-                  aria-label="Remove attached selection"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {stagedImages.map((img, idx) => (
+                    <div
+                      key={img.id}
+                      className="relative h-14 w-16 shrink-0 overflow-hidden rounded-xl border border-cyan-400/45 bg-slate-900"
+                    >
+                      <img
+                        src={img.dataUrl}
+                        alt={`Staged ${idx + 1}`}
+                        className="h-full w-full object-cover"
+                      />
+                      <span className="absolute bottom-0.5 left-1 rounded bg-slate-950/80 px-1 text-[9px] font-bold text-cyan-200">
+                        #{idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStagedImages((prev) => prev.filter((item) => item.id !== img.id))
+                        }
+                        aria-label={`Remove image ${idx + 1}`}
+                        className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-rose-600/90 text-white hover:bg-rose-500"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1093,13 +1341,23 @@ export function HinataLiveAssistant({
                 e.preventDefault();
                 void askRichExplanation(inputText);
               }}
+              onClick={(e) => e.stopPropagation()}
               className="flex items-center gap-2 border-t border-purple-500/25 bg-[#0a0721] px-3 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]"
             >
               <input
+                ref={promptInputRef}
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder="Ask Hinata anything or tap Select from Screen..."
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.focus();
+                }}
+                placeholder={
+                  stagedImages.length > 0
+                    ? `Type your question for ${stagedImages.length} attached image(s) or press Send...`
+                    : 'Ask Hinata anything or tap Select from Screen...'
+                }
                 className="flex-1 rounded-2xl border border-purple-400/35 bg-[#161042] px-3.5 py-2.5 text-xs text-white placeholder:text-purple-200/55 focus:border-cyan-400 focus:outline-none"
               />
               <button
@@ -1120,7 +1378,7 @@ export function HinataLiveAssistant({
               </button>
               <button
                 type="submit"
-                disabled={asking || (!inputText.trim() && !stagedImage)}
+                disabled={asking || (!inputText.trim() && stagedImages.length === 0)}
                 aria-label="Send to Hinata Assistant"
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-purple-600 text-white shadow-[0_0_16px_rgba(217,70,239,0.45)] transition hover:brightness-110 disabled:opacity-45"
               >

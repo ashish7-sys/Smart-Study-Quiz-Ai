@@ -768,17 +768,18 @@ REFERENCE EXAMPLE OF AN EXCELLENT INLINE SVG DIAGRAM (Physics — Reflection of 
 `.trim();
 
 const SUBJECTS_RICH_VISUAL_CAPACITY_RULES = `
-RICH STUDY VISUAL FORMATTING CAPACITY (OPTIONAL — USE NATURALLY WHERE HELPFUL, NEVER FORCE):
-The StudyQuiz AI reader supports rich educational color & emphasis markup (identical to AI Chat). You MAY use these naturally where they genuinely make revision clearer and easier to remember — do NOT overuse them on every sentence or clutter plain text:
+RICH STUDY VISUAL FORMATTING CAPACITY (APPLY MULTI-COLOR COMBINATIONS NATURALLY FOR MAXIMUM CLARITY):
+The StudyQuiz AI reader supports rich educational multi-color, glow, highlight & underline markup (identical across Subjects, AI Chat, Full Explain, Ask Specific Doubt, and Device Assistant Popup). Use a vibrant, well-balanced combination of these tokens so key laws, formulas, verified facts, and exam tips stand out immediately:
 - **bold** for important terms and headings inside points.
 - ==highlight== for must-remember textbook definitions or high-yield exam takeaways.
 - __underline__ for key laws, rules, or core phrases students should underline in board exams.
-- Optional semantic color badges (use sparingly and purposefully):
-  * {{gold:Law / Theorem / Core Principle}}
-  * {{cyan:Scientific Term / Process / Definition Keyword}}
-  * {{green:Verified Fact / Result / Advantage}}
-  * {{pink:Common Exam Mistake / Exception / Warning}}
-  * {{purple:Board Exam Tip / Memory Cue}}
+- Semantic color & glow badges (combine thoughtfully across sections):
+  * {{glow-green:Verified Correct Answer / Final Result / Key Conclusion}} and {{green:Verified Fact / Advantage}}
+  * {{glow-cyan:Core Scientific Term / Key Formula Name}} and {{cyan:Scientific Term / Process / Definition Keyword}}
+  * {{glow-gold:Fundamental Law / Theorem / Board Rule}} and {{gold:Law / Theorem / Core Principle}}
+  * {{glow-purple:High-Yield Board Exam Tip / Memory Trick}} and {{purple:Board Exam Tip / Memory Cue}}
+  * {{orange:Step / Mechanism / Application / Example Lead-in}}
+  * {{pink:Common Exam Mistake / Exception / Warning}} and {{red:Incorrect Assumption / Trap to Avoid}}
 - {{formula:V = I × R}} for crisp highlighted formulas, SI equations, or chemical reactions.
 - {{quote:Exact textbook statement or law}} for short authoritative statements.
 - > Blockquote callouts for Exam Tips, Important Notes, or Disclaimers.

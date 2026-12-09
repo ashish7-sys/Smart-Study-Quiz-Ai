@@ -4601,6 +4601,10 @@ function StudyQuizMainApp() {
               onTestFloatingOrb={() => {
                 setOrbVisible(true);
               }}
+              onOpenHinataAssistant={() => {
+                setHinataAssistantMinimized(false);
+                setHinataAssistantOpen(true);
+              }}
               appVersionName={installedVersionName}
               checkingForUpdate={checkingForUpdate}
               updateStatusMessage={updateStatusMessage}

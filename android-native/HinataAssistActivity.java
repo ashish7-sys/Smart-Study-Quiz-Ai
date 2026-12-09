@@ -2,6 +2,7 @@ package com.studyquiz.ai;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -56,6 +57,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -120,6 +122,8 @@ public class HinataAssistActivity extends Activity {
     public static final String MODE_RESUME_FROM_STICKER = "resume_sticker";
     public static final String MODE_CROPPED_IMAGE = "cropped_image";
 
+    public static final int MAX_POPUP_IMAGES = 10;
+
     private static final int REQ_MEDIA_PROJECTION = 49021;
     private static final int REQ_RECORD_AUDIO = 49022;
     private static final int REQ_OVERLAY_FOR_MINIMISE = 49023;
@@ -127,9 +131,15 @@ public class HinataAssistActivity extends Activity {
     private static final int REQ_PICK_GALLERY_IMAGE = 49025;
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
 
-    // In-RAM session history & background request state preserved while minimized to Chubby Hinata sticker!
+    // In-RAM session history & up to 10 attached images preserved while minimized to Chubby Hinata sticker!
     private static final List<SessionTurn> sSessionTurns = new ArrayList<>();
-    private static String sStagedCropBase64 = null;
+    private static final List<String> sStagedImagesBase64 = new ArrayList<>();
+    private static volatile String sPreExtractedImageSignature = null;
+    private static volatile String sPreExtractedImageContext = null;
+    private static volatile Call sActivePreExtractCall = null;
+    private static volatile String sWarmConnectedApiBase = null;
+    private static volatile long sLastPrewarmMs = 0L;
+
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
     // Use HTTP/1.1 + generous timeouts + retryOnConnectionFailure to prevent Cloudflare/Render
     // HTTP/2 GOAWAY/RST_STREAM EOFExceptions & cold-start SocketTimeoutExceptions on mobile networks.
@@ -158,20 +168,81 @@ public class HinataAssistActivity extends Activity {
         final String role; // "user" | "assistant"
         final String text;
         @Nullable final String imageBase64;
+        final List<String> imagesBase64;
+
         SessionTurn(String role, String text) {
-            this(role, text, null);
+            this(role, text, Collections.emptyList());
         }
-        SessionTurn(String role, String text, @Nullable String imageBase64) {
+
+        SessionTurn(String role, String text, @Nullable String singleImageBase64) {
+            this(
+                role,
+                text,
+                (singleImageBase64 != null && !singleImageBase64.isEmpty())
+                    ? Collections.singletonList(singleImageBase64)
+                    : Collections.emptyList()
+            );
+        }
+
+        SessionTurn(String role, String text, @Nullable List<String> imagesList) {
             this.role = role;
             this.text = text;
-            this.imageBase64 = imageBase64;
+            List<String> copy = new ArrayList<>();
+            if (imagesList != null) {
+                for (String b64 : imagesList) {
+                    if (b64 != null && !b64.isEmpty() && copy.size() < MAX_POPUP_IMAGES) {
+                        copy.add(b64);
+                    }
+                }
+            }
+            this.imagesBase64 = Collections.unmodifiableList(copy);
+            this.imageBase64 = copy.isEmpty() ? null : copy.get(0);
         }
+    }
+
+    private static List<String> getStagedImagesSnapshot() {
+        synchronized (sSessionTurns) {
+            return new ArrayList<>(sStagedImagesBase64);
+        }
+    }
+
+    private static boolean isStagedImagesEmpty() {
+        synchronized (sSessionTurns) {
+            return sStagedImagesBase64.isEmpty();
+        }
+    }
+
+    private static String computeImagesSignature(List<String> images) {
+        if (images == null || images.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append(images.size()).append(':');
+        for (String b64 : images) {
+            if (b64 == null) continue;
+            int len = b64.length();
+            sb.append(len).append('_');
+            if (len > 32) {
+                sb.append(b64.substring(0, 16)).append(b64.substring(len - 16));
+            } else {
+                sb.append(b64);
+            }
+            sb.append('|');
+        }
+        return sb.toString();
     }
 
     public static void clearSessionState() {
         synchronized (sSessionTurns) {
             sSessionTurns.clear();
-            sStagedCropBase64 = null;
+            sStagedImagesBase64.clear();
+            sPreExtractedImageSignature = null;
+            sPreExtractedImageContext = null;
+        }
+        Call preCall = sActivePreExtractCall;
+        sActivePreExtractCall = null;
+        if (preCall != null) {
+            try {
+                preCall.cancel();
+            } catch (Throwable ignored) {}
         }
         sResponseReadyUnread = false;
     }
@@ -236,10 +307,12 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout thinkingBar;
     private TextView thinkLabelView;
 
-    // Prompt bar ("Ask Hinata")
+    // Prompt bar ("Ask Hinata") + Multi-image attachment strip (up to 10 images!)
     private LinearLayout promptCard;
-    private LinearLayout cropThumbChip;
-    private ImageView cropThumbImage;
+    private LinearLayout stagedImagesContainer;
+    private TextView stagedImagesCountLabel;
+    private HorizontalScrollView thumbStripScroll;
+    private LinearLayout thumbStripRow;
     private EditText promptInput;
     private FrameLayout liveMicBtn;
     private MicIconView liveMicIcon;
@@ -264,8 +337,14 @@ public class HinataAssistActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        try {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            );
+        } catch (Throwable ignored) {}
         getWindow().setSoftInputMode(
-            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         );
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -275,6 +354,9 @@ public class HinataAssistActivity extends Activity {
 
         sActiveActivityRef = new WeakReference<>(this);
         sResponseReadyUnread = false;
+
+        // Pre-connect & warm up StudyQuiz AI immediately on popup launch so 0ms is wasted when user presses Send!
+        prewarmServerStatic(getApplicationContext());
 
         // Hide any floating Hinata sticker & clear badge while the overlay sheet is open
         if (HinataAssistantService.isStickerVisible()) {
@@ -288,27 +370,144 @@ public class HinataAssistActivity extends Activity {
         initTextToSpeech();
         buildOverlayUi();
         handleLaunchIntent(getIntent());
-        prewarmServerInBackground();
     }
 
     /**
-     * Silently pings /api/health the instant the overlay opens so cloud servers wake up
-     * while the student is still circling or typing — cutting perceived AI latency dramatically.
+     * Connects to StudyQuiz AI the exact instant the popup opens (or when Home button is held),
+     * using the shared sHttpClient connection pool so a warm keep-alive TLS socket is ready
+     * BEFORE the student finishes typing or selecting images!
      */
-    private void prewarmServerInBackground() {
-        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(getApplicationContext());
+    public static void prewarmServerStatic(@Nullable Context context) {
+        if (context == null) return;
+        long now = System.currentTimeMillis();
+        if (now - sLastPrewarmMs < 8_000L && sWarmConnectedApiBase != null) {
+            return;
+        }
+        sLastPrewarmMs = now;
+        final Context appCtx = context.getApplicationContext();
+        final String storedBase = HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
+
+        List<String> candidates = new ArrayList<>();
+        if (HinataAssistantPlugin.isValidPublicHttpsUrl(sWarmConnectedApiBase)) {
+            candidates.add(sWarmConnectedApiBase);
+        }
+        if (HinataAssistantPlugin.isValidPublicHttpsUrl(storedBase) && !candidates.contains(storedBase)) {
+            candidates.add(storedBase);
+        }
+        if (!candidates.contains(HinataAssistantPlugin.DEFAULT_API_BASE_URL)) {
+            candidates.add(HinataAssistantPlugin.DEFAULT_API_BASE_URL);
+        }
+        if (!candidates.contains(HinataAssistantPlugin.FALLBACK_API_BASE_URL)) {
+            candidates.add(HinataAssistantPlugin.FALLBACK_API_BASE_URL);
+        }
+
+        for (final String candidate : candidates) {
+            new Thread(() -> {
+                try {
+                    Request req = new Request.Builder()
+                        .url(candidate + "/api/assistant/prewarm")
+                        .header("Accept", "application/json")
+                        .get()
+                        .build();
+                    try (Response resp = sHttpClient.newCall(req).execute()) {
+                        String bodyStr = resp.body() != null ? resp.body().string().trim() : "";
+                        if (resp.isSuccessful() && bodyStr.startsWith("{")) {
+                            sWarmConnectedApiBase = candidate;
+                            HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidate);
+                            return;
+                        }
+                    }
+                    // Fallback health check for servers without /api/assistant/prewarm
+                    Request healthReq = new Request.Builder()
+                        .url(candidate + "/api/health")
+                        .header("Accept", "application/json")
+                        .get()
+                        .build();
+                    try (Response resp2 = sHttpClient.newCall(healthReq).execute()) {
+                        String bodyStr2 = resp2.body() != null ? resp2.body().string().trim() : "";
+                        if (resp2.isSuccessful() && bodyStr2.startsWith("{")) {
+                            if (sWarmConnectedApiBase == null) {
+                                sWarmConnectedApiBase = candidate;
+                                HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidate);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "HinataFastPreConnect").start();
+        }
+    }
+
+    /**
+     * Pre-extracts attached image vision context in the background while the user is typing their question,
+     * so pressing Send delivers an almost instantaneous answer!
+     */
+    private void startBackgroundPreExtractionForStagedImages() {
+        final List<String> snapshot = getStagedImagesSnapshot();
+        final String sig = computeImagesSignature(snapshot);
+        if (snapshot.isEmpty() || sig.isEmpty()) {
+            synchronized (sSessionTurns) {
+                sPreExtractedImageSignature = null;
+                sPreExtractedImageContext = null;
+            }
+            return;
+        }
+        if (sig.equals(sPreExtractedImageSignature) && sPreExtractedImageContext != null) {
+            return;
+        }
+
+        Call prevCall = sActivePreExtractCall;
+        if (prevCall != null) {
+            try {
+                prevCall.cancel();
+            } catch (Throwable ignored) {}
+        }
+
+        synchronized (sSessionTurns) {
+            sPreExtractedImageSignature = sig;
+            sPreExtractedImageContext = null;
+        }
+
+        final Context appCtx = getApplicationContext();
         new Thread(() -> {
             try {
+                String base = sWarmConnectedApiBase != null
+                    ? sWarmConnectedApiBase
+                    : HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
+                JSONObject payload = new JSONObject();
+                JSONArray imgsArr = new JSONArray();
+                for (int i = 0; i < snapshot.size(); i++) {
+                    JSONObject imgObj = new JSONObject();
+                    imgObj.put("mimeType", "image/jpeg");
+                    imgObj.put("data", snapshot.get(i));
+                    imgObj.put("label", "Popup Image #" + (i + 1));
+                    imgsArr.put(imgObj);
+                }
+                payload.put("images", imgsArr);
+                payload.put("prompt", "Extract all visible questions, options, formulas, diagrams, and text accurately.");
+
                 Request req = new Request.Builder()
-                    .url(apiBase + "/api/health")
+                    .url(base + "/api/chat/extract-images")
                     .header("Accept", "application/json")
-                    .get()
+                    .post(RequestBody.create(payload.toString(), JSON_MEDIA))
                     .build();
-                try (Response ignored = sHealthClient.newCall(req).execute()) {
-                    // Warmed up silently
+                Call call = sHttpClient.newCall(req);
+                sActivePreExtractCall = call;
+                try (Response resp = call.execute()) {
+                    String bodyStr = resp.body() != null ? resp.body().string().trim() : "";
+                    if (resp.isSuccessful() && bodyStr.startsWith("{")) {
+                        JSONObject json = new JSONObject(bodyStr);
+                        String extractedText = json.optString("extractedText", "").trim();
+                        if (!extractedText.isEmpty()) {
+                            synchronized (sSessionTurns) {
+                                if (sig.equals(sPreExtractedImageSignature)) {
+                                    sPreExtractedImageContext = extractedText;
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (Throwable ignored) {}
-        }, "HinataPrewarm").start();
+        }, "HinataBgVisionPreExtract").start();
     }
 
     @Override
@@ -317,6 +516,13 @@ public class HinataAssistActivity extends Activity {
         setIntent(intent);
         sActiveActivityRef = new WeakReference<>(this);
         sResponseReadyUnread = false;
+        try {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            );
+        } catch (Throwable ignored) {}
+        prewarmServerStatic(getApplicationContext());
         handleLaunchIntent(intent);
     }
 
@@ -442,14 +648,28 @@ public class HinataAssistActivity extends Activity {
             isInitialFreshScreenStillCurrent = false;
             recycleLocalBitmap();
             HinataAssistantPlugin.clearCachedAssistBitmapOnly();
+            exitScreenSelectionMode();
             String croppedB64 = intent.getStringExtra(EXTRA_CROPPED_BASE64);
             if (croppedB64 != null && !croppedB64.isEmpty()) {
                 attachCroppedBase64(croppedB64);
-                exitScreenSelectionMode();
-                renderSessionTurns();
-                hideSoftKeyboard();
-                return;
             }
+            renderSessionTurns();
+            refreshCroppedChipFromState();
+            updateChromeVisibility();
+            // Restore normal focusability after returning from live screen crop overlay so tapping
+            // the text box immediately accepts keyboard input without needing a second tap or closing!
+            try {
+                getWindow().clearFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                );
+            } catch (Throwable ignored) {}
+            if (promptInput != null) {
+                promptInput.setEnabled(true);
+                promptInput.setFocusable(true);
+                promptInput.setFocusableInTouchMode(true);
+            }
+            return;
         }
 
         if (MODE_RESUME_FROM_STICKER.equals(mode)) {
@@ -474,7 +694,9 @@ public class HinataAssistActivity extends Activity {
         isInitialFreshScreenStillCurrent = (localAssistBitmap != null && !localAssistBitmap.isRecycled());
         synchronized (sSessionTurns) {
             sSessionTurns.clear();
-            sStagedCropBase64 = null;
+            sStagedImagesBase64.clear();
+            sPreExtractedImageSignature = null;
+            sPreExtractedImageContext = null;
         }
         refreshCroppedChipFromState();
         renderSessionTurns();
@@ -490,6 +712,51 @@ public class HinataAssistActivity extends Activity {
         playPopupEntranceAnimation();
     }
 
+    /**
+     * Ensures tapping the text box ALWAYS focuses promptInput and opens the soft keyboard cleanly,
+     * especially right after using "Select from Screen" or attaching images.
+     */
+    private void focusPromptInputForTyping() {
+        if (isSelectingOnScreen) {
+            exitScreenSelectionMode();
+        }
+        try {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            );
+            getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            );
+        } catch (Throwable ignored) {}
+
+        if (promptInput == null) return;
+        promptInput.setEnabled(true);
+        promptInput.setFocusable(true);
+        promptInput.setFocusableInTouchMode(true);
+        promptInput.requestFocus();
+
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT);
+            }
+        } catch (Throwable ignored) {}
+
+        promptInput.postDelayed(() -> {
+            try {
+                if (promptInput != null && !isFinishing() && !isDestroyed()) {
+                    promptInput.requestFocus();
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(promptInput, 0);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, 75L);
+    }
+
     private void buildOverlayUi() {
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(0x550D030A);
@@ -498,7 +765,6 @@ public class HinataAssistActivity extends Activity {
         // Prevent EditText from automatically grabbing focus and popping the keyboard on launch/reply
         rootLayout.setFocusable(true);
         rootLayout.setFocusableInTouchMode(true);
-        rootLayout.requestFocus();
 
         // 1. Frozen RAM screenshot backdrop (only visible during screen selection)
         frozenBgImageView = new ImageView(this);
@@ -509,14 +775,24 @@ public class HinataAssistActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        // Tap outside backdrop to dismiss/minimise when not cropping
+        // Tap outside backdrop to dismiss/minimise when not cropping.
+        // CRITICAL FIX: Never cut/close the popup if the keyboard is open or if the user has attached images/draft text!
         View outsideScrim = new View(this);
         outsideScrim.setBackgroundColor(Color.TRANSPARENT);
         outsideScrim.setOnClickListener(v -> {
             if (isSelectingOnScreen) return;
+            // If soft keyboard is currently open, tapping outside only hides the keyboard — NEVER closes the popup!
+            if (lastKnownKeyboardInsetPx > dp(80) || currentImeBottomInset > dp(80)) {
+                hideSoftKeyboard();
+                return;
+            }
             hideSoftKeyboard();
+            boolean hasDraftText = promptInput != null
+                && promptInput.getText() != null
+                && !promptInput.getText().toString().trim().isEmpty();
+            boolean hasAttachedImages = !isStagedImagesEmpty();
             synchronized (sSessionTurns) {
-                if (!sSessionTurns.isEmpty() || sRequestInFlight || liveActive) {
+                if (!sSessionTurns.isEmpty() || sRequestInFlight || liveActive || hasAttachedImages || hasDraftText) {
                     minimiseToHinataSticker();
                 } else {
                     closeCompletely();
@@ -541,6 +817,8 @@ public class HinataAssistActivity extends Activity {
         bottomColumn.setOrientation(LinearLayout.VERTICAL);
         bottomColumn.setClipChildren(false);
         bottomColumn.setClipToPadding(false);
+        // Consume touches inside bottomColumn so taps near the prompt bar NEVER leak through to outsideScrim!
+        bottomColumn.setClickable(true);
         bottomColumn.setPadding(dp(10), dp(8), dp(10), dp(14));
         FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -589,6 +867,7 @@ public class HinataAssistActivity extends Activity {
         answerCardContainer = new FrameLayout(this);
         answerCardContainer.setClipChildren(false);
         answerCardContainer.setClipToPadding(false);
+        answerCardContainer.setClickable(true);
         answerCardContainer.setBackground(new NeonCrimsonGlassDrawable(this, 26f, false, true));
         int screenH = getResources().getDisplayMetrics().heightPixels;
         int targetSheetCardH = Math.max(dp(340), Math.round(screenH * 0.75f) - dp(164));
@@ -742,58 +1021,91 @@ public class HinataAssistActivity extends Activity {
         promptCard.setOrientation(LinearLayout.VERTICAL);
         promptCard.setClipChildren(false);
         promptCard.setClipToPadding(false);
+        promptCard.setClickable(true);
         promptCard.setPadding(dp(12), dp(11), dp(12), dp(11));
         promptCard.setBackground(new NeonCrimsonGlassDrawable(this, 34f, false, false));
 
-        // Attached image thumbnail chip inside top of prompt bar (screen crop OR gallery photo)
-        cropThumbChip = new LinearLayout(this);
-        cropThumbChip.setOrientation(LinearLayout.HORIZONTAL);
-        cropThumbChip.setGravity(Gravity.CENTER_VERTICAL);
-        cropThumbChip.setPadding(dp(6), dp(4), dp(10), dp(4));
-        GradientDrawable thumbChipBg = new GradientDrawable();
-        thumbChipBg.setColor(0xCC2A0B1B);
-        thumbChipBg.setStroke(dp(1), 0x88FF2E7E);
-        thumbChipBg.setCornerRadius(dp(16));
-        cropThumbChip.setBackground(thumbChipBg);
-        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+        // Multi-image attachment strip inside top of prompt bar (up to 10 images from screen crop OR gallery!)
+        stagedImagesContainer = new LinearLayout(this);
+        stagedImagesContainer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams stripContainerLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        chipLp.bottomMargin = dp(8);
-        chipLp.leftMargin = dp(4);
-        cropThumbChip.setLayoutParams(chipLp);
-        cropThumbChip.setVisibility(View.GONE);
+        stripContainerLp.bottomMargin = dp(8);
+        stagedImagesContainer.setLayoutParams(stripContainerLp);
+        stagedImagesContainer.setVisibility(View.GONE);
 
-        cropThumbImage = new ImageView(this);
-        cropThumbImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        LinearLayout.LayoutParams tImgLp = new LinearLayout.LayoutParams(dp(74), dp(42));
-        tImgLp.rightMargin = dp(8);
-        cropThumbImage.setLayoutParams(tImgLp);
-        cropThumbChip.addView(cropThumbImage);
+        LinearLayout stripHeaderRow = new LinearLayout(this);
+        stripHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        stripHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+        stripHeaderRow.setPadding(dp(4), 0, dp(4), dp(4));
 
-        TextView clearThumbBtn = new TextView(this);
-        clearThumbBtn.setText("×");
-        clearThumbBtn.setTextColor(Color.WHITE);
-        clearThumbBtn.setTextSize(17f);
-        clearThumbBtn.setPadding(dp(6), dp(2), dp(6), dp(2));
-        clearThumbBtn.setOnClickListener(v -> {
-            sStagedCropBase64 = null;
+        stagedImagesCountLabel = new TextView(this);
+        stagedImagesCountLabel.setText("Attached (0/10)");
+        stagedImagesCountLabel.setTextColor(0xFF67E8F9);
+        stagedImagesCountLabel.setTextSize(11.5f);
+        stagedImagesCountLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        stripHeaderRow.addView(stagedImagesCountLabel, new LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1f
+        ));
+
+        TextView addMoreScreenBtn = new TextView(this);
+        addMoreScreenBtn.setText("+ Screen");
+        addMoreScreenBtn.setTextColor(0xFFF0ABFC);
+        addMoreScreenBtn.setTextSize(11.5f);
+        addMoreScreenBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        addMoreScreenBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
+        addMoreScreenBtn.setOnClickListener(v -> triggerSelectFromScreen(true));
+        stripHeaderRow.addView(addMoreScreenBtn);
+
+        TextView clearAllThumbsBtn = new TextView(this);
+        clearAllThumbsBtn.setText("Clear all");
+        clearAllThumbsBtn.setTextColor(0xFFFDA4AF);
+        clearAllThumbsBtn.setTextSize(11.5f);
+        clearAllThumbsBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        clearAllThumbsBtn.setPadding(dp(8), dp(2), dp(4), dp(2));
+        clearAllThumbsBtn.setOnClickListener(v -> {
+            synchronized (sSessionTurns) {
+                sStagedImagesBase64.clear();
+                sPreExtractedImageSignature = null;
+                sPreExtractedImageContext = null;
+            }
             refreshCroppedChipFromState();
         });
-        cropThumbChip.addView(clearThumbBtn);
-        promptCard.addView(cropThumbChip);
+        stripHeaderRow.addView(clearAllThumbsBtn);
+        stagedImagesContainer.addView(stripHeaderRow);
 
-        // Input row: [ + (Gallery) | Ask Hinata | Vector Mic | Coral-Magenta-Violet ArrowUp Send ]
+        thumbStripScroll = new HorizontalScrollView(this);
+        thumbStripScroll.setHorizontalScrollBarEnabled(false);
+        thumbStripRow = new LinearLayout(this);
+        thumbStripRow.setOrientation(LinearLayout.HORIZONTAL);
+        thumbStripRow.setGravity(Gravity.CENTER_VERTICAL);
+        thumbStripScroll.addView(thumbStripRow, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        stagedImagesContainer.addView(thumbStripScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        promptCard.addView(stagedImagesContainer);
+
+        // Input row: [ + (Gallery up to 10) | Ask Hinata | Vector Mic | Coral-Magenta-Violet ArrowUp Send ]
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
         inputRow.setClipChildren(false);
         inputRow.setClipToPadding(false);
+        inputRow.setClickable(true);
+        inputRow.setOnClickListener(v -> focusPromptInputForTyping());
 
         FrameLayout plusGalleryBtn = new FrameLayout(this);
         plusGalleryBtn.setBackground(new NeonCrimsonGlassDrawable(this, 22f, true, false));
         plusGalleryBtn.setClickable(true);
-        plusGalleryBtn.setContentDescription("Pick image from Gallery");
+        plusGalleryBtn.setContentDescription("Attach up to 10 images from Gallery");
         plusGalleryBtn.addView(new PlusIconView(this), new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
         plusGalleryBtn.setOnClickListener(v -> openGalleryImagePicker());
         LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(44), dp(44));
@@ -808,8 +1120,20 @@ public class HinataAssistActivity extends Activity {
         promptInput.setTextSize(16.5f);
         promptInput.setBackgroundColor(Color.TRANSPARENT);
         promptInput.setMaxLines(3);
+        promptInput.setFocusable(true);
+        promptInput.setFocusableInTouchMode(true);
         promptInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
         promptInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+        promptInput.setOnClickListener(v -> focusPromptInputForTyping());
+        promptInput.setOnTouchListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && isSelectingOnScreen) {
+                exitScreenSelectionMode();
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                focusPromptInputForTyping();
+            }
+            return false;
+        });
         promptInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 submitPrompt(promptInput.getText().toString());
@@ -1149,31 +1473,111 @@ public class HinataAssistActivity extends Activity {
                 cropped.recycle();
             }
         }
-        // Keep the white corner bracket visible briefly while user types or taps Send!
-        updateChromeVisibility();
+        // CRITICAL FIX: Immediately exit screen selection mode once the region is cropped & attached,
+        // so cropOverlayView never stays on top intercepting touches or blocking promptInput keyboard typing!
+        exitScreenSelectionMode();
     }
 
     private void attachCroppedBase64(String b64) {
-        sStagedCropBase64 = b64;
+        if (b64 == null || b64.isEmpty()) return;
+        boolean added = false;
+        synchronized (sSessionTurns) {
+            if (sStagedImagesBase64.size() >= MAX_POPUP_IMAGES) {
+                Toast.makeText(
+                    this,
+                    "Maximum " + MAX_POPUP_IMAGES + " images can be attached at one time in the popup.",
+                    Toast.LENGTH_SHORT
+                ).show();
+                return;
+            }
+            // Avoid accidental duplicate of the exact last image
+            if (sStagedImagesBase64.isEmpty()
+                || !sStagedImagesBase64.get(sStagedImagesBase64.size() - 1).equals(b64)) {
+                sStagedImagesBase64.add(b64);
+                added = true;
+            }
+        }
         refreshCroppedChipFromState();
+        if (added) {
+            startBackgroundPreExtractionForStagedImages();
+        }
+    }
+
+    private void removeStagedImageAt(int index) {
+        synchronized (sSessionTurns) {
+            if (index >= 0 && index < sStagedImagesBase64.size()) {
+                sStagedImagesBase64.remove(index);
+            }
+        }
+        refreshCroppedChipFromState();
+        startBackgroundPreExtractionForStagedImages();
     }
 
     private void refreshCroppedChipFromState() {
-        if (sStagedCropBase64 == null || sStagedCropBase64.isEmpty()) {
-            cropThumbChip.setVisibility(View.GONE);
-            cropThumbImage.setImageBitmap(null);
+        if (stagedImagesContainer == null || thumbStripRow == null || stagedImagesCountLabel == null) {
             return;
         }
-        try {
-            byte[] bytes = Base64.decode(sStagedCropBase64, Base64.DEFAULT);
-            Bitmap thumb = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (thumb != null) {
-                cropThumbImage.setImageBitmap(thumb);
-                cropThumbChip.setVisibility(View.VISIBLE);
-                return;
-            }
-        } catch (Throwable ignored) {}
-        cropThumbChip.setVisibility(View.GONE);
+        List<String> snapshot = getStagedImagesSnapshot();
+        thumbStripRow.removeAllViews();
+        if (snapshot.isEmpty()) {
+            stagedImagesContainer.setVisibility(View.GONE);
+            return;
+        }
+
+        stagedImagesCountLabel.setText("Attached (" + snapshot.size() + "/" + MAX_POPUP_IMAGES + ")");
+        for (int i = 0; i < snapshot.size(); i++) {
+            final int removeIdx = i;
+            String b64 = snapshot.get(i);
+            try {
+                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                Bitmap thumb = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (thumb == null) continue;
+
+                LinearLayout chip = new LinearLayout(this);
+                chip.setOrientation(LinearLayout.HORIZONTAL);
+                chip.setGravity(Gravity.CENTER_VERTICAL);
+                chip.setPadding(dp(5), dp(4), dp(7), dp(4));
+                GradientDrawable chipBg = new GradientDrawable();
+                chipBg.setColor(0xCC2A0B1B);
+                chipBg.setStroke(dp(1), 0x88FF2E7E);
+                chipBg.setCornerRadius(dp(14));
+                chip.setBackground(chipBg);
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                cLp.rightMargin = dp(6);
+                chip.setLayoutParams(cLp);
+
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(thumb);
+                LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(64), dp(40));
+                ivLp.rightMargin = dp(6);
+                iv.setLayoutParams(ivLp);
+                chip.addView(iv);
+
+                TextView idxTag = new TextView(this);
+                idxTag.setText("#" + (i + 1));
+                idxTag.setTextColor(0xFFFDE68A);
+                idxTag.setTextSize(11f);
+                idxTag.setTypeface(Typeface.DEFAULT_BOLD);
+                idxTag.setPadding(0, 0, dp(4), 0);
+                chip.addView(idxTag);
+
+                TextView delBtn = new TextView(this);
+                delBtn.setText("×");
+                delBtn.setTextColor(Color.WHITE);
+                delBtn.setTextSize(16f);
+                delBtn.setPadding(dp(4), 0, dp(4), 0);
+                delBtn.setOnClickListener(v -> removeStagedImageAt(removeIdx));
+                chip.addView(delBtn);
+
+                thumbStripRow.addView(chip);
+            } catch (Throwable ignored) {}
+        }
+
+        stagedImagesContainer.setVisibility(thumbStripRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
     }
 
     private void triggerSelectFromScreen(boolean forceLiveCurrentScreen) {
@@ -1232,12 +1636,25 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void openGalleryImagePicker() {
+        int currentCount = getStagedImagesSnapshot().size();
+        if (currentCount >= MAX_POPUP_IMAGES) {
+            Toast.makeText(
+                this,
+                "Maximum " + MAX_POPUP_IMAGES + " images already attached in the popup.",
+                Toast.LENGTH_SHORT
+            ).show();
+            return;
+        }
         try {
             isPickingGalleryImage = true;
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(Intent.createChooser(intent, "Select image from Gallery"), REQ_PICK_GALLERY_IMAGE);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(
+                Intent.createChooser(intent, "Select up to " + (MAX_POPUP_IMAGES - currentCount) + " images"),
+                REQ_PICK_GALLERY_IMAGE
+            );
         } catch (Throwable e) {
             isPickingGalleryImage = false;
             Toast.makeText(this, "Could not open Gallery picker.", Toast.LENGTH_SHORT).show();
@@ -1274,23 +1691,52 @@ public class HinataAssistActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_GALLERY_IMAGE) {
             isPickingGalleryImage = false;
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                Uri uri = data.getData();
-                Bitmap picked = decodeSampledUriBitmap(uri, 1280);
-                if (picked != null) {
-                    String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 960, 74);
-                    if (!picked.isRecycled()) {
-                        picked.recycle();
+            if (resultCode == RESULT_OK && data != null) {
+                List<Uri> pickedUris = new ArrayList<>();
+                ClipData clipData = data.getClipData();
+                if (clipData != null && clipData.getItemCount() > 0) {
+                    for (int i = 0; i < clipData.getItemCount(); i++) {
+                        Uri u = clipData.getItemAt(i).getUri();
+                        if (u != null) pickedUris.add(u);
                     }
-                    if (b64 != null && !b64.isEmpty()) {
-                        exitScreenSelectionMode();
-                        attachCroppedBase64(b64);
-                        Toast.makeText(this, "Image attached — ask your question or tap Send!", Toast.LENGTH_SHORT).show();
-                    } else {
-                        Toast.makeText(this, "Could not read selected image.", Toast.LENGTH_SHORT).show();
+                } else if (data.getData() != null) {
+                    pickedUris.add(data.getData());
+                }
+
+                int addedCount = 0;
+                for (Uri uri : pickedUris) {
+                    if (getStagedImagesSnapshot().size() >= MAX_POPUP_IMAGES) {
+                        break;
                     }
-                } else {
-                    Toast.makeText(this, "Could not open selected image.", Toast.LENGTH_SHORT).show();
+                    Bitmap picked = decodeSampledUriBitmap(uri, 1280);
+                    if (picked != null) {
+                        String b64 = HinataAssistantPlugin.encodeBitmapJpeg(picked, 960, 74);
+                        if (!picked.isRecycled()) {
+                            picked.recycle();
+                        }
+                        if (b64 != null && !b64.isEmpty()) {
+                            synchronized (sSessionTurns) {
+                                if (sStagedImagesBase64.size() < MAX_POPUP_IMAGES) {
+                                    sStagedImagesBase64.add(b64);
+                                    addedCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (addedCount > 0) {
+                    exitScreenSelectionMode();
+                    refreshCroppedChipFromState();
+                    startBackgroundPreExtractionForStagedImages();
+                    int totalNow = getStagedImagesSnapshot().size();
+                    Toast.makeText(
+                        this,
+                        "Attached " + totalNow + "/" + MAX_POPUP_IMAGES + " image(s) — type your question or tap Send!",
+                        Toast.LENGTH_SHORT
+                    ).show();
+                } else if (!pickedUris.isEmpty()) {
+                    Toast.makeText(this, "Maximum 10 images limit reached or could not read image.", Toast.LENGTH_SHORT).show();
                 }
             }
             return;
@@ -1330,11 +1776,10 @@ public class HinataAssistActivity extends Activity {
         if (isInitialFreshScreenStillCurrent && localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
             String fullB64 = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 960, 74);
             if (fullB64 != null) {
-                sStagedCropBase64 = fullB64;
-                refreshCroppedChipFromState();
+                attachCroppedBase64(fullB64);
                 // Brief 110ms beat so user clearly sees "Summarise screen" glow Neon Purple before thinking bar appears
                 mainHandler.postDelayed(
-                    () -> submitPrompt("Summarize this screen clearly with key points highlighted and underlined."),
+                    () -> submitPrompt("Summarize this screen clearly with key points colored, highlighted, and underlined."),
                     110L
                 );
                 return;
@@ -1345,38 +1790,54 @@ public class HinataAssistActivity extends Activity {
 
     private void submitPrompt(String rawPrompt) {
         String prompt = rawPrompt != null ? rawPrompt.trim() : "";
-        String imgB64 = sStagedCropBase64;
-        if (prompt.isEmpty() && (imgB64 == null || imgB64.isEmpty())) {
+        List<String> attachedImages = getStagedImagesSnapshot();
+        if (prompt.isEmpty() && attachedImages.isEmpty()) {
             triggerSelectFromScreen(false);
             return;
         }
 
         // Capture ONLY prior conversation history BEFORE adding the new user turn
         List<SessionTurn> priorTurns;
+        String preExtractedCtx = null;
+        String submittedSig = computeImagesSignature(attachedImages);
         synchronized (sSessionTurns) {
             int start = Math.max(0, sSessionTurns.size() - 6);
             priorTurns = new ArrayList<>(sSessionTurns.subList(start, sSessionTurns.size()));
+            if (!submittedSig.isEmpty() && submittedSig.equals(sPreExtractedImageSignature)) {
+                preExtractedCtx = sPreExtractedImageContext;
+            }
+            sStagedImagesBase64.clear();
+            sPreExtractedImageSignature = null;
+            sPreExtractedImageContext = null;
         }
 
         String effectivePrompt = prompt.isEmpty()
-            ? "Solve or explain this selected image/screen clearly step-by-step in simple Hinglish/English with key points bolded, colored, highlighted, and underlined."
+            ? (attachedImages.size() > 1
+                ? "Solve or explain all " + attachedImages.size() + " attached images/screen selections clearly step-by-step in simple Hinglish/English with key points bolded, multi-colored, highlighted, and underlined."
+                : "Solve or explain this selected image/screen clearly step-by-step in simple Hinglish/English with key points bolded, multi-colored, highlighted, and underlined.")
             : prompt;
 
         promptInput.setText("");
         hideSoftKeyboard();
-        sStagedCropBase64 = null;
         refreshCroppedChipFromState();
         exitScreenSelectionMode();
 
+        String displayUserLabel = prompt.isEmpty()
+            ? (attachedImages.size() > 1
+                ? "Explain " + attachedImages.size() + " attached images"
+                : "Explain selected image")
+            : prompt;
+
         synchronized (sSessionTurns) {
-            sSessionTurns.add(new SessionTurn("user", prompt.isEmpty() ? "Explain selected image" : prompt, imgB64));
+            sSessionTurns.add(new SessionTurn("user", displayUserLabel, attachedImages));
         }
-        sendScreenAskRequest(effectivePrompt, imgB64, priorTurns);
+        sendScreenAskRequest(effectivePrompt, attachedImages, preExtractedCtx, priorTurns);
     }
 
     private void sendScreenAskRequest(
         String prompt,
-        @Nullable String imageBase64,
+        List<String> imagesBase64,
+        @Nullable String preExtractedContext,
         List<SessionTurn> priorTurns
     ) {
         cancelActiveRequest();
@@ -1391,9 +1852,18 @@ public class HinataAssistActivity extends Activity {
         updateChromeVisibility();
 
         final Context appCtx = getApplicationContext();
-        final String apiBase = HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
+        final String apiBase = sWarmConnectedApiBase != null
+            ? sWarmConnectedApiBase
+            : HinataAssistantPlugin.getStoredApiBaseUrl(appCtx);
         new Thread(() -> {
-            String finalReply = executeAskWithFallbackStatic(appCtx, apiBase, prompt, imageBase64, priorTurns);
+            String finalReply = executeAskWithFallbackStatic(
+                appCtx,
+                apiBase,
+                prompt,
+                imagesBase64,
+                preExtractedContext,
+                priorTurns
+            );
             if (sRequestCancelled) return;
 
             sRequestInFlight = false;
@@ -1457,7 +1927,8 @@ public class HinataAssistActivity extends Activity {
         Context appCtx,
         String apiBase,
         String prompt,
-        @Nullable String imageBase64,
+        @Nullable List<String> imagesBase64,
+        @Nullable String preExtractedContext,
         List<SessionTurn> priorTurns
     ) {
         if (!isDeviceOnline(appCtx)) {
@@ -1465,11 +1936,20 @@ public class HinataAssistActivity extends Activity {
         }
 
         List<String> candidateBases = new ArrayList<>();
+        if (HinataAssistantPlugin.isValidPublicHttpsUrl(sWarmConnectedApiBase)) {
+            candidateBases.add(sWarmConnectedApiBase.trim().replaceAll("/+$", ""));
+        }
         if (HinataAssistantPlugin.isValidPublicHttpsUrl(apiBase)) {
-            candidateBases.add(apiBase.trim().replaceAll("/+$", ""));
+            String cleanBase = apiBase.trim().replaceAll("/+$", "");
+            if (!candidateBases.contains(cleanBase)) {
+                candidateBases.add(cleanBase);
+            }
         }
         if (!candidateBases.contains(HinataAssistantPlugin.DEFAULT_API_BASE_URL)) {
             candidateBases.add(HinataAssistantPlugin.DEFAULT_API_BASE_URL);
+        }
+        if (!candidateBases.contains(HinataAssistantPlugin.FALLBACK_API_BASE_URL)) {
+            candidateBases.add(HinataAssistantPlugin.FALLBACK_API_BASE_URL);
         }
 
         String lastError = null;
@@ -1478,10 +1958,26 @@ public class HinataAssistActivity extends Activity {
             JSONObject screenAskBody = new JSONObject();
             screenAskBody.put("question", prompt);
             screenAskBody.put("prompt", prompt);
-            if (imageBase64 != null && !imageBase64.isEmpty()) {
-                screenAskBody.put("imageBase64", imageBase64);
-                screenAskBody.put("mimeType", "image/jpeg");
+            if (preExtractedContext != null && !preExtractedContext.isEmpty()) {
+                screenAskBody.put("extractedImageContext", preExtractedContext);
             }
+
+            JSONArray imgsArray = new JSONArray();
+            if (imagesBase64 != null && !imagesBase64.isEmpty()) {
+                screenAskBody.put("imageBase64", imagesBase64.get(0));
+                screenAskBody.put("mimeType", "image/jpeg");
+                for (int i = 0; i < imagesBase64.size() && i < MAX_POPUP_IMAGES; i++) {
+                    String b64 = imagesBase64.get(i);
+                    if (b64 == null || b64.isEmpty()) continue;
+                    JSONObject imgObj = new JSONObject();
+                    imgObj.put("mimeType", "image/jpeg");
+                    imgObj.put("data", b64);
+                    imgObj.put("label", "Popup Image #" + (i + 1));
+                    imgsArray.put(imgObj);
+                }
+                screenAskBody.put("images", imgsArray);
+            }
+
             JSONArray hist = new JSONArray();
             for (SessionTurn t : priorTurns) {
                 JSONObject item = new JSONObject();
@@ -1505,23 +2001,21 @@ public class HinataAssistActivity extends Activity {
             messages.put(userMsg);
             chatBody.put("messages", messages);
             chatBody.put("forceQuiz", false);
-
-            if (imageBase64 != null && !imageBase64.isEmpty()) {
-                JSONArray imgs = new JSONArray();
-                JSONObject imgObj = new JSONObject();
-                imgObj.put("mimeType", "image/jpeg");
-                imgObj.put("data", imageBase64);
-                imgObj.put("label", "Selected Screen Region");
-                imgs.put(imgObj);
-                chatBody.put("images", imgs);
+            chatBody.put("fastAssistantMode", true);
+            if (preExtractedContext != null && !preExtractedContext.isEmpty()) {
+                chatBody.put("extractedImageContext", preExtractedContext);
+            }
+            if (imgsArray.length() > 0) {
+                chatBody.put("images", imgsArray);
             }
 
             for (String candidateBase : candidateBases) {
                 if (sRequestCancelled) return "";
 
-                // 1. Primary endpoint: POST /api/assistant/screen-ask
+                // 1. Primary endpoint: POST /api/assistant/screen-ask (already pre-warmed on popup open!)
                 HttpAttempt primary = executePostWithWarmupRetry(candidateBase, "/api/assistant/screen-ask", screenAskBody);
                 if (primary.reply != null && !primary.reply.isEmpty()) {
+                    sWarmConnectedApiBase = candidateBase;
                     if (!candidateBase.equals(apiBase)) {
                         HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidateBase);
                     }
@@ -1536,9 +2030,9 @@ public class HinataAssistActivity extends Activity {
                     !sRequestCancelled
                         && (primary.statusCode == 404 || primary.nonJson || primary.networkFailed || primary.statusCode >= 500)
                 ) {
-                    updateThinkingStatusUi("Connecting to StudyQuiz AI...");
                     HttpAttempt fallback = executePostWithWarmupRetry(candidateBase, "/api/chat", chatBody);
                     if (fallback.reply != null && !fallback.reply.isEmpty()) {
+                        sWarmConnectedApiBase = candidateBase;
                         if (!candidateBase.equals(apiBase)) {
                             HinataAssistantPlugin.saveStoredApiBaseUrl(appCtx, candidateBase);
                         }
@@ -1725,20 +2219,40 @@ public class HinataAssistActivity extends Activity {
                 bubble.setBackground(uBg);
                 bubble.setPadding(dp(16), dp(11), dp(16), dp(11));
 
-                if (turn.imageBase64 != null && !turn.imageBase64.isEmpty()) {
-                    try {
-                        byte[] imgBytes = Base64.decode(turn.imageBase64, Base64.DEFAULT);
-                        Bitmap thumb = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
-                        if (thumb != null) {
-                            ImageView iv = new ImageView(this);
-                            iv.setImageBitmap(thumb);
-                            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                            LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(140), dp(84));
-                            ivLp.bottomMargin = dp(6);
-                            iv.setLayoutParams(ivLp);
-                            bubble.addView(iv);
-                        }
-                    } catch (Throwable ignored) {}
+                if (!turn.imagesBase64.isEmpty()) {
+                    HorizontalScrollView userImgScroll = new HorizontalScrollView(this);
+                    userImgScroll.setHorizontalScrollBarEnabled(false);
+                    LinearLayout userImgRow = new LinearLayout(this);
+                    userImgRow.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int idx = 0; idx < turn.imagesBase64.size(); idx++) {
+                        String b64 = turn.imagesBase64.get(idx);
+                        try {
+                            byte[] imgBytes = Base64.decode(b64, Base64.DEFAULT);
+                            Bitmap thumb = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
+                            if (thumb != null) {
+                                ImageView iv = new ImageView(this);
+                                iv.setImageBitmap(thumb);
+                                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                                LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(
+                                    turn.imagesBase64.size() > 1 ? dp(104) : dp(140),
+                                    turn.imagesBase64.size() > 1 ? dp(70) : dp(84)
+                                );
+                                if (idx < turn.imagesBase64.size() - 1) {
+                                    ivLp.rightMargin = dp(6);
+                                }
+                                iv.setLayoutParams(ivLp);
+                                userImgRow.addView(iv);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    userImgScroll.addView(userImgRow);
+                    LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    );
+                    scrollLp.bottomMargin = dp(6);
+                    userImgScroll.setLayoutParams(scrollLp);
+                    bubble.addView(userImgScroll);
                 }
 
                 TextView tv = new TextView(this);
@@ -1987,7 +2501,9 @@ public class HinataAssistActivity extends Activity {
         updateLiveMicUi(true);
         updateChromeVisibility();
 
-        String httpBase = HinataAssistantPlugin.getStoredApiBaseUrl(this);
+        String httpBase = sWarmConnectedApiBase != null
+            ? sWarmConnectedApiBase
+            : HinataAssistantPlugin.getStoredApiBaseUrl(this);
         String wsUrl = httpBase.replaceFirst("^http", "ws") + "/ws/live-assistant";
 
         Request req = new Request.Builder().url(wsUrl).build();
@@ -1999,17 +2515,26 @@ public class HinataAssistActivity extends Activity {
                     init.put("type", "init");
                     webSocket.send(init.toString());
 
-                    // Send attached cropped screenshot (or full assist screenshot) immediately to Gemini Live!
-                    String img = sStagedCropBase64;
-                    if ((img == null || img.isEmpty()) && localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
-                        img = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 1024, 75);
-                    }
-                    if (img != null && !img.isEmpty()) {
-                        JSONObject frame = new JSONObject();
-                        frame.put("type", "image");
-                        frame.put("data", img);
-                        frame.put("mimeType", "image/jpeg");
-                        webSocket.send(frame.toString());
+                    // Send attached cropped screenshots (or full assist screenshot) immediately to Gemini Live!
+                    List<String> staged = getStagedImagesSnapshot();
+                    if (!staged.isEmpty()) {
+                        for (String img : staged) {
+                            if (img == null || img.isEmpty()) continue;
+                            JSONObject frame = new JSONObject();
+                            frame.put("type", "image");
+                            frame.put("data", img);
+                            frame.put("mimeType", "image/jpeg");
+                            webSocket.send(frame.toString());
+                        }
+                    } else if (localAssistBitmap != null && !localAssistBitmap.isRecycled()) {
+                        String img = HinataAssistantPlugin.encodeBitmapJpeg(localAssistBitmap, 1024, 75);
+                        if (img != null && !img.isEmpty()) {
+                            JSONObject frame = new JSONObject();
+                            frame.put("type", "image");
+                            frame.put("data", img);
+                            frame.put("mimeType", "image/jpeg");
+                            webSocket.send(frame.toString());
+                        }
                     }
                 } catch (Throwable ignored) {}
                 startMicAndSpeakerStreaming(webSocket);
@@ -2191,20 +2716,63 @@ public class HinataAssistActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Native Rich Formatting Renderer (Gold/Cyan/Green/Pink/Highlight/Underline)
+    // Native Rich Multi-Color + Glow + Highlight + Underline Renderer
     // -------------------------------------------------------------------------
     private static final Pattern RICH_TOKEN_PATTERN = Pattern.compile(
-        "\\{\\{(gold|amber|cyan|blue|green|emerald|pink|rose|red|purple|violet|formula|quote):([^}]+)\\}\\}"
+        "\\{\\{([a-zA-Z-]+):([^}]+)\\}\\}"
             + "|==([^=\\n]+)=="
             + "|__([^_\\n]+)__"
             + "|\\*\\*([^*\\n]+)\\*\\*"
             + "|`([^`\\n]+)`"
     );
 
+    private static String normalizeStrayHtmlFormattingNative(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        return raw
+            .replaceAll("(?i)<mark\\b[^>]*>([\\s\\S]*?)</mark>", "==$1==")
+            .replaceAll("(?i)<u\\b[^>]*>([\\s\\S]*?)</u>", "__$1__")
+            .replaceAll("(?i)<(?:b|strong)\\b[^>]*>([\\s\\S]*?)</(?:b|strong)>", "**$1**")
+            .replaceAll("(?i)<br\\s*/?>", "\n")
+            .replaceAll("(?i)</?(?:span|font|div|p)\\b[^>]*>", "");
+    }
+
+    /**
+     * Automatically upgrades plain Markdown bold lead-ins (**Term:**, **Correct Answer:**, **Formula:**, etc.)
+     * into vibrant multi-color + glow tokens when the model didn't wrap them in {{color:...}}.
+     */
+    private static String enrichMarkdownWithSemanticColorsNative(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String t = raw;
+        t = t.replaceAll(
+            "(?m)\\*\\*((?:Correct Answer|Verified Answer|Final Answer|सही उत्तर|सत्यापित उत्तर)[^*\\n]{0,40})\\*\\*",
+            "{{glow-green:$1}}"
+        );
+        t = t.replaceAll(
+            "(?m)\\*\\*((?:Answer|Solution|उत्तर|हल|Explanation|व्याख्या)\\s*:?)\\*\\*",
+            "{{emerald:$1}}"
+        );
+        t = t.replaceAll(
+            "(?m)\\*\\*((?:Formula|Equation|SI Unit|सूत्र|समीकरण|मात्रक)[^*\\n]{0,36})\\*\\*",
+            "{{cyan:$1}}"
+        );
+        t = t.replaceAll(
+            "(?m)\\*\\*((?:Exam Tip|Marking Tip|Key Insight|Why High-Value|Mnemonic|बोर्ड टिप|परीक्षा टिप|मुख्य बिंदु)[^*\\n]{0,40})\\*\\*",
+            "{{gold:$1}}"
+        );
+        t = t.replaceAll(
+            "(?m)\\*\\*((?:Common Mistake|Warning|Trap|Exception|अपवाद|सावधानी|गलती)[^*\\n]{0,40})\\*\\*",
+            "{{pink:$1}}"
+        );
+        return t;
+    }
+
     private static CharSequence formatRichAiSpannable(String raw) {
         if (raw == null || raw.isEmpty()) return "";
+        String cleaned = enrichMarkdownWithSemanticColorsNative(normalizeStrayHtmlFormattingNative(raw));
         SpannableStringBuilder out = new SpannableStringBuilder();
-        String[] lines = raw.split("\\r?\\n");
+        String[] lines = cleaned.split("\\r?\\n");
+        String[] bulletPalette = new String[] { "cyan", "gold", "emerald", "purple", "orange", "pink" };
+        int bulletColorIdx = 0;
 
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
@@ -2212,21 +2780,31 @@ public class HinataAssistActivity extends Activity {
             int lineStart = out.length();
 
             if (trimmed.startsWith("### ")) {
-                appendInlineRich(out, trimmed.substring(4));
+                appendInlineRich(out, trimmed.substring(4), 0);
                 out.setSpan(new StyleSpan(Typeface.BOLD), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new ForegroundColorSpan(0xFFF0ABFC), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new RelativeSizeSpan(1.06f), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
             } else if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
                 String head = trimmed.replaceFirst("^#{1,2}\\s+", "");
-                appendInlineRich(out, head);
+                appendInlineRich(out, head, 0);
                 out.setSpan(new StyleSpan(Typeface.BOLD), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new ForegroundColorSpan(0xFF67E8F9), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new RelativeSizeSpan(1.12f), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-            } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+            } else if (trimmed.startsWith("> ")) {
+                appendInlineRich(out, trimmed.substring(2), 0);
+                out.setSpan(new ForegroundColorSpan(0xFFFDE68A), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new BackgroundColorSpan(0x28F59E0B), lineStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")) {
+                String body = trimmed.replaceFirst("^[-*•]\\s+", "");
+                if (!body.contains("{{")) {
+                    String cTag = bulletPalette[bulletColorIdx % bulletPalette.length];
+                    bulletColorIdx++;
+                    body = body.replaceFirst("^\\*\\*([^*\\n]{2,55}:?)\\*\\*", "{{" + cTag + ":$1}}");
+                }
                 out.append("• ");
-                appendInlineRich(out, trimmed.substring(2));
+                appendInlineRich(out, body, 0);
             } else {
-                appendInlineRich(out, line);
+                appendInlineRich(out, line, 0);
             }
 
             if (i < lines.length - 1) {
@@ -2236,7 +2814,12 @@ public class HinataAssistActivity extends Activity {
         return out;
     }
 
-    private static void appendInlineRich(SpannableStringBuilder out, String text) {
+    private static void appendInlineRich(SpannableStringBuilder out, String text, int depth) {
+        if (text == null || text.isEmpty()) return;
+        if (depth > 3) {
+            out.append(text);
+            return;
+        }
         Matcher m = RICH_TOKEN_PATTERN.matcher(text);
         int last = 0;
         while (m.find()) {
@@ -2247,7 +2830,7 @@ public class HinataAssistActivity extends Activity {
             if (m.group(1) != null && m.group(2) != null) {
                 String tag = m.group(1).toLowerCase(Locale.US);
                 String inner = m.group(2);
-                out.append(inner);
+                appendInlineRich(out, inner, depth + 1);
                 int spanEnd = out.length();
                 out.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 if ("formula".equals(tag)) {
@@ -2257,22 +2840,29 @@ public class HinataAssistActivity extends Activity {
                 } else if ("quote".equals(tag)) {
                     out.setSpan(new StyleSpan(Typeface.ITALIC), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                     out.setSpan(new ForegroundColorSpan(0xFFFDE68A), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else if ("highlight".equals(tag)) {
+                    out.setSpan(new BackgroundColorSpan(0x55FACC15), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    out.setSpan(new ForegroundColorSpan(0xFFFEF08A), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 } else {
                     out.setSpan(new ForegroundColorSpan(colorForTag(tag)), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    int bgGlow = bgGlowColorForTag(tag);
+                    if (bgGlow != 0) {
+                        out.setSpan(new BackgroundColorSpan(bgGlow), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
                 }
             } else if (m.group(3) != null) {
-                out.append(m.group(3));
+                appendInlineRich(out, m.group(3), depth + 1);
                 int spanEnd = out.length();
                 out.setSpan(new BackgroundColorSpan(0x55FACC15), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new ForegroundColorSpan(0xFFFEF08A), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
             } else if (m.group(4) != null) {
-                out.append(m.group(4));
+                appendInlineRich(out, m.group(4), depth + 1);
                 int spanEnd = out.length();
                 out.setSpan(new UnderlineSpan(), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                 out.setSpan(new ForegroundColorSpan(0xFFE0F2FE), spanStart, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
             } else if (m.group(5) != null) {
-                out.append(m.group(5));
+                appendInlineRich(out, m.group(5), depth + 1);
                 out.setSpan(new StyleSpan(Typeface.BOLD), spanStart, out.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
             } else if (m.group(6) != null) {
                 out.append(m.group(6));
@@ -2291,30 +2881,74 @@ public class HinataAssistActivity extends Activity {
         switch (tag) {
             case "gold":
             case "amber":
-                return 0xFFFCD34D;
+            case "glow-gold":
+                return 0xFFFDE047;
+            case "orange":
+            case "glow-orange":
+                return 0xFFFB923C;
             case "cyan":
-            case "blue":
+            case "glow-cyan":
                 return 0xFF67E8F9;
+            case "blue":
+            case "glow-blue":
+                return 0xFF7DD3FC;
             case "green":
             case "emerald":
+            case "glow-green":
                 return 0xFF6EE7B7;
+            case "neon":
+            case "glow-neon":
+                return 0xFFBEF264;
             case "pink":
             case "rose":
+            case "glow-pink":
+                return 0xFFF472B6;
             case "red":
+            case "glow-red":
                 return 0xFFFDA4AF;
             case "purple":
             case "violet":
+            case "glow-purple":
                 return 0xFFF0ABFC;
+            case "black":
+                return 0xFFE2E8F0;
             default:
                 return 0xFFFFFFFF;
         }
     }
 
+    private static int bgGlowColorForTag(String tag) {
+        if ("black".equals(tag)) return 0x660F172A;
+        if (!tag.startsWith("glow-")) return 0;
+        switch (tag) {
+            case "glow-green":
+                return 0x3810B981;
+            case "glow-cyan":
+            case "glow-blue":
+                return 0x3806B6D4;
+            case "glow-gold":
+                return 0x38FACC15;
+            case "glow-orange":
+                return 0x38F97316;
+            case "glow-red":
+            case "glow-pink":
+                return 0x38F43F5E;
+            case "glow-purple":
+                return 0x38D946EF;
+            case "glow-neon":
+                return 0x3884CC16;
+            case "glow-white":
+                return 0x28FFFFFF;
+            default:
+                return 0;
+        }
+    }
+
     private static String stripRichMarkup(String raw) {
         if (raw == null) return "";
-        String t = raw;
+        String t = normalizeStrayHtmlFormattingNative(raw);
         for (int i = 0; i < 3; i++) {
-            t = t.replaceAll("\\{\\{[a-zA-Z]+:([\\s\\S]*?)\\}\\}", "$1");
+            t = t.replaceAll("\\{\\{[a-zA-Z-]+:([\\s\\S]*?)\\}\\}", "$1");
             t = t.replaceAll("==([\\s\\S]*?)==", "$1");
             t = t.replaceAll("__([\\s\\S]*?)__", "$1");
             t = t.replaceAll("\\*\\*([\\s\\S]*?)\\*\\*", "$1");
