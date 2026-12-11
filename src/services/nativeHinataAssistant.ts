@@ -28,6 +28,15 @@ export interface HinataAssistLaunchEvent {
   mimeType?: 'image/jpeg' | 'image/png';
 }
 
+export interface HinataAiChatHandoffEvent {
+  hasHandoff: boolean;
+  prompt: string;
+  images: Array<{
+    data: string;
+    mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
+  }>;
+}
+
 interface HinataAssistantPluginInterface {
   getStatus(): Promise<HinataAssistantStatus>;
   requestAllRuntimePermissions(): Promise<{
@@ -45,6 +54,7 @@ interface HinataAssistantPluginInterface {
   stopSticker(): Promise<{ stopped: boolean }>;
   startScreenSelection(): Promise<{ started: boolean; needsProjection?: boolean }>;
   consumePendingAssistLaunch(): Promise<HinataAssistLaunchEvent>;
+  consumePendingAiChatHandoff(): Promise<HinataAiChatHandoffEvent>;
   readClipboard(): Promise<{ text: string }>;
   addListener(
     eventName: 'hinataOpenSheet',
@@ -57,6 +67,10 @@ interface HinataAssistantPluginInterface {
   addListener(
     eventName: 'hinataStickerClosed',
     listenerFunc: () => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'hinataOpenAiChat',
+    listenerFunc: (data: HinataAiChatHandoffEvent) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -225,6 +239,22 @@ export const nativeHinataAssistant = {
     }
   },
 
+  async consumePendingAiChatHandoff(): Promise<HinataAiChatHandoffEvent> {
+    if (!isNativeHinataAssistantAvailable()) {
+      return { hasHandoff: false, prompt: '', images: [] };
+    }
+    try {
+      const res = await HinataAssistantNative.consumePendingAiChatHandoff();
+      return {
+        hasHandoff: Boolean(res?.hasHandoff),
+        prompt: typeof res?.prompt === 'string' ? res.prompt : '',
+        images: Array.isArray(res?.images) ? res.images : [],
+      };
+    } catch {
+      return { hasHandoff: false, prompt: '', images: [] };
+    }
+  },
+
   async readClipboard(): Promise<string> {
     if (!isNativeHinataAssistantAvailable()) return '';
     try {
@@ -259,6 +289,17 @@ export const nativeHinataAssistant = {
     if (!isNativeHinataAssistantAvailable()) return null;
     try {
       return await HinataAssistantNative.addListener('hinataStickerClosed', cb);
+    } catch {
+      return null;
+    }
+  },
+
+  async onOpenAiChat(
+    cb: (data: HinataAiChatHandoffEvent) => void
+  ): Promise<PluginListenerHandle | null> {
+    if (!isNativeHinataAssistantAvailable()) return null;
+    try {
+      return await HinataAssistantNative.addListener('hinataOpenAiChat', cb);
     } catch {
       return null;
     }

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./styles/subjectChapter.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
@@ -823,4 +824,76 @@
     0 10px 28px -8px rgba(236, 72, 153, 0.45),
     inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
+
+/* ============================================================================
+   WARP SCAN EFFECT — Device Assistant "Just a sec..." Active Processing Beam
+   ============================================================================ */
+@keyframes warp-scan-sweep {
+  0% {
+    transform: translateX(-115%) skewX(-18deg);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translateX(185%) skewX(-18deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-115%) skewX(-18deg);
+    opacity: 0.85;
+  }
+}
+
+@keyframes warp-scan-core-pulse {
+  0%, 100% {
+    transform: scale(0.88);
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.75), 0 0 18px rgba(168, 85, 247, 0.55);
+  }
+  50% {
+    transform: scale(1.18);
+    box-shadow: 0 0 14px rgba(103, 232, 249, 0.98), 0 0 28px rgba(236, 72, 153, 0.8);
+  }
+}
+
+.warp-scan-bar {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(110deg, rgba(40, 8, 28, 0.94) 0%, rgba(18, 8, 38, 0.96) 52%, rgba(44, 10, 34, 0.94) 100%);
+  border: 1px solid rgba(236, 72, 153, 0.55);
+  box-shadow:
+    0 0 24px -4px rgba(168, 85, 247, 0.45),
+    0 0 14px -4px rgba(34, 211, 238, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.warp-scan-beam {
+  position: absolute;
+  inset: -4px auto -4px 0;
+  width: 44%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(6, 182, 212, 0) 0%,
+    rgba(34, 211, 238, 0.28) 28%,
+    rgba(168, 85, 247, 0.55) 47%,
+    rgba(244, 114, 182, 0.72) 51%,
+    rgba(103, 232, 249, 0.65) 55%,
+    rgba(6, 182, 212, 0) 100%
+  );
+  animation: warp-scan-sweep 1.85s ease-in-out infinite;
+}
+
+.warp-scan-laser-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 51%;
+  width: 2px;
+  background: linear-gradient(180deg, rgba(103, 232, 249, 0.25), #f0abfc 35%, #67e8f9 65%, rgba(236, 72, 153, 0.25));
+  box-shadow: 0 0 12px 2px rgba(103, 232, 249, 0.85);
+}
+
+.warp-scan-dot {
+  animation: warp-scan-core-pulse 1.15s ease-in-out infinite;
+}
+
 

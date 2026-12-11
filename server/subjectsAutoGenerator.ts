@@ -3,6 +3,7 @@ import {
   getSubjectsForClassAndBoard,
   LEARNING_SECTION_META,
   LEARNING_SECTIONS_ORDER,
+  PRIORITY_GENERATION_SEQUENCE,
 } from '../src/data/subjectsSyllabus.ts';
 import type { BoardId, LearningSectionType } from '../src/types.ts';
 import {
@@ -66,16 +67,17 @@ export interface SubjectsAutopilotStatus {
   modelsHealth: ReturnType<typeof getModelFallbackHealth>;
 }
 
-const PRIORITY_QUEUE_PLAN: Array<{ classId: string; classLabel: string; boardId: BoardId }> = [
-  { classId: 'class-10', classLabel: 'Class 10', boardId: 'bseb' },
-  { classId: 'class-10', classLabel: 'Class 10', boardId: 'cbse' },
-  { classId: 'class-10', classLabel: 'Class 10', boardId: 'icse' },
-];
+export const PRIORITY_QUEUE_PLAN: Array<{ classId: string; classLabel: string; boardId: BoardId }> =
+  PRIORITY_GENERATION_SEQUENCE.map((item) => ({
+    classId: item.classId,
+    classLabel: item.classLabel,
+    boardId: item.boardId,
+  }));
 
 export function buildGlobalAutopilotQueue(): AutopilotQueueItem[] {
   const items: AutopilotQueueItem[] = [];
   for (const plan of PRIORITY_QUEUE_PLAN) {
-    const subjects = getSubjectsForClassAndBoard(plan.classId, plan.boardId);
+    const subjects = getSubjectsForClassAndBoard(plan.classId, plan.boardId, plan.classLabel);
     for (const subj of subjects) {
       const groups =
         subj.hasParts && subj.parts
@@ -176,6 +178,15 @@ class SubjectsAutonomousGenerator {
     return true;
   }
 
+  public ensureRunning(): void {
+    if (!this.paused && !this.running) {
+      const hasRemaining = this.queue.some((item) => !this.isSectionAlreadyComplete(item.sectionId));
+      if (hasRemaining) {
+        this.start();
+      }
+    }
+  }
+
   public start(): void {
     this.paused = false;
     if (this.running) return;
@@ -187,7 +198,7 @@ class SubjectsAutonomousGenerator {
 
     this.running = true;
     this.state = 'running';
-    this.lastMessage = 'Autonomous multi-model fallback generation active (Bihar Board Class 10 first).';
+    this.lastMessage = 'AI IS GENERATING';
 
     void this.loop();
   }
@@ -212,13 +223,15 @@ class SubjectsAutonomousGenerator {
           continue;
         }
 
-        // Find the next ungenerated section in priority order (Class 10 Bihar Board first)
+        // Find the next ungenerated section in exact 5-track priority order:
+        // 1. Class 10th BSEB (Hindi + [ENG]) -> 2. CLASS 11 JEE -> 3. CLASS 11 JEE ADVANCE -> 4. CLASS 12TH JEE -> 5. CLASS 12TH JEE ADVANCE
         const nextItem = this.queue.find((item) => !this.isSectionAlreadyComplete(item.sectionId));
         if (!nextItem) {
           this.state = 'completed';
           this.currentTask = null;
           this.cooldownUntil = null;
-          this.lastMessage = 'All curriculum chapters and 7 learning sections are 100% generated and synced!';
+          this.lastMessage =
+            'All 5 priority tracks (Class 10th BSEB + Class 11/12 JEE & JEE Advance) are 100% generated and synced!';
           this.exportSeedNow();
           break;
         }
@@ -246,11 +259,12 @@ class SubjectsAutonomousGenerator {
           this.asciiUpgradedIds.add(nextItem.sectionId);
         }
 
-        this.lastMessage = `${needsAsciiUpgrade ? 'Upgrading SVG diagram in' : 'Generating'} ${nextItem.boardId.toUpperCase()} ${nextItem.classLabel} · ${nextItem.subjectName} Ch ${nextItem.chapterNumber} (${nextItem.sectionTitle})`;
+        const trackModeTag =
+          nextItem.classId === 'class-10' ? 'Hindi + [ENG]' : 'Bilingual Hindi + English IIT-JEE';
+        this.lastMessage = `${needsAsciiUpgrade ? 'Upgrading SVG diagram in' : 'Generating'} ${nextItem.classLabel} (${trackModeTag}) · ${nextItem.subjectName} Ch ${nextItem.chapterNumber}: ${nextItem.chapterName}`;
 
         try {
-          // Run generation + save atomically; keep verification lightweight (skipVerification: true during bulk fill
-          // to double throughput & save half the free-tier RPM, while manual Verify & single-section Generate still run Model E)
+          // Run generation + save atomically; V3 pipeline generates all 7 sections of the chapter at once!
           const saved = await generateAndSaveChapterSection({
             classId: nextItem.classId,
             classLabel: nextItem.classLabel,
@@ -266,19 +280,19 @@ class SubjectsAutonomousGenerator {
 
           if (saved.content && saved.content.trim().length >= 40) {
             this.lastCompletedTask = {
-              chapterName: nextItem.chapterName,
-              sectionTitle: nextItem.sectionTitle,
-              modelLabel: saved.modelLabel || saved.modelUsed || 'StudyQuiz AI',
+              chapterName: `${nextItem.classLabel} · ${nextItem.chapterName}`,
+              sectionTitle: 'Full 7-Section Chapter V3',
+              modelLabel: saved.modelLabel || saved.modelUsed || 'StudyQuiz Multi-Model Pool',
               savedAt: saved.updatedAt || new Date().toISOString(),
             };
-            this.scheduleSeedExport();
+            this.exportSeedNow();
           }
 
-          // Gentle pacing pause to keep free-tier RPM smooth across fallback models
-          await this.sleepInterruptible(1400);
+          // Gentle pacing pause between chapters
+          await this.sleepInterruptible(900);
         } catch (err) {
           if (err instanceof AllModelsCoolingDownError) {
-            const waitMs = Math.min(180_000, Math.max(15_000, err.retryAfterMs));
+            const waitMs = Math.min(90_000, Math.max(10_000, err.retryAfterMs));
             this.state = 'cooling_down';
             this.cooldownUntil = new Date(Date.now() + waitMs).toISOString();
             this.lastMessage = `All models cooling down after quota limits — automatically resuming in ${Math.ceil(waitMs / 1000)}s.`;

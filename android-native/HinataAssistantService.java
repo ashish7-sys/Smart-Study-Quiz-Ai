@@ -1025,8 +1025,8 @@ public class HinataAssistantService extends Service {
         private int hitTestMode(float x, float y) {
             if (!hasSelection) return MODE_DRAW;
             float d = getResources().getDisplayMetrics().density;
-            float cornerHit = 36f * d;
-            float edgeHit = 24f * d;
+            float cornerHit = 42f * d;
+            float edgeHit = 28f * d;
 
             if (dist(x, y, minX, minY) <= cornerHit) return MODE_TL;
             if (dist(x, y, maxX, minY) <= cornerHit) return MODE_TR;
@@ -1082,11 +1082,26 @@ public class HinataAssistantService extends Service {
             drawCornerBracket(canvas, right, bottom, len, r, false, false);
 
             if (hasSelection) {
-                float dotR = 6.5f * d;
+                float dotR = 7.5f * d;
                 drawHandleDot(canvas, left, top, dotR);
                 drawHandleDot(canvas, right, top, dotR);
                 drawHandleDot(canvas, left, bottom, dotR);
                 drawHandleDot(canvas, right, bottom, dotR);
+
+                // Midpoint edge grab pills so user can also pull Top / Bottom / Left / Right edges smoothly
+                float midX = (left + right) / 2f;
+                float midY = (top + bottom) / 2f;
+                float halfBar = Math.min(18f * d, (right - left) * 0.22f);
+                float halfVBar = Math.min(18f * d, (bottom - top) * 0.22f);
+                float barThick = 3.2f * d;
+                if (halfBar > 6f * d) {
+                    canvas.drawRoundRect(midX - halfBar, top - barThick, midX + halfBar, top + barThick, barThick, barThick, handleFillPaint);
+                    canvas.drawRoundRect(midX - halfBar, bottom - barThick, midX + halfBar, bottom + barThick, barThick, barThick, handleFillPaint);
+                }
+                if (halfVBar > 6f * d) {
+                    canvas.drawRoundRect(left - barThick, midY - halfVBar, left + barThick, midY + halfVBar, barThick, barThick, handleFillPaint);
+                    canvas.drawRoundRect(right - barThick, midY - halfVBar, right + barThick, midY + halfVBar, barThick, barThick, handleFillPaint);
+                }
             }
         }
 

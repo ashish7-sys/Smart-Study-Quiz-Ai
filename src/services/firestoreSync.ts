@@ -682,6 +682,12 @@ export function subscribeCloudSharedQuizzes(
 
       for (const d of snapshot.docs) {
         const data = d.data();
+        if (
+          String(d.id).startsWith('challenge_') ||
+          String(data.studentClass || '').startsWith('SQC|')
+        ) {
+          continue;
+        }
         const questions = Array.isArray(data.questions)
           ? (data.questions as Partial<QuizQuestion>[]).map((item, idx) =>
               normalizeQuizQuestion(item, idx)
@@ -737,6 +743,162 @@ export function subscribeCloudSharedQuizzes(
     }
   );
 }
+
+export async function publishFriendChallengeToCloud(
+  challenge: import('../types').FriendChallenge
+): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return false;
+  if (!challenge?.quiz?.questions?.length) return false;
+
+  const cleanCode = challenge.code
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_');
+  const docId = `challenge_${cleanCode}`.slice(0, 64);
+  if (docId.length < 8) return false;
+
+  const uid = sanitizeId(user.uid, 'user');
+  const safeSourceQuizId = sanitizeId(challenge.quiz.id || docId, 'challenge');
+  const sanitizedQuestions = challenge.quiz.questions
+    .slice(0, MAX_QUESTIONS)
+    .map((q) => sanitizeQuestionForCloud(q, true));
+  if (sanitizedQuestions.length === 0) return false;
+
+  const ms = challenge.markingScheme;
+  const cs = challenge.challengerScore;
+  const scorePart = cs
+    ? `${cs.score}:${cs.maxScore}:${cs.scorePercent}:${cs.accuracyPercent}:${cs.durationSeconds}`
+    : '';
+  const encodedMeta = clampString(
+    `SQC|${ms.correctMarks}|${ms.negativeMarks}|${ms.durationMinutes}|${ms.timerMode}|${
+      ms.instantFeedback ? 1 : 0
+    }|${ms.presetId}|${scorePart}`,
+    60,
+    'SQC|1|0|20|timed|0|board|'
+  );
+
+  const payload = {
+    id: docId,
+    sourceQuizId: safeSourceQuizId,
+    authorId: uid,
+    authorName: clampString(challenge.challengerName, 60, 'Student'),
+    studentClass: encodedMeta,
+    title: clampString(challenge.quiz.title, 140, 'Friend Challenge Quiz'),
+    subject: clampString(challenge.quiz.subject, 80, 'General'),
+    language: clampString(challenge.quiz.language, 40, 'Hindi'),
+    contentFingerprint: docId,
+    sourceSummary: clampString(
+      `Friend Challenge by ${challenge.challengerName} (${challenge.code.toUpperCase()})`,
+      120,
+      'Friend Challenge'
+    ),
+    visibility: 'public' as const,
+    questionCount: sanitizedQuestions.length,
+    questions: sanitizedQuestions,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'sharedQuizzes', docId), payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchFriendChallengeFromCloud(
+  rawCode: string
+): Promise<import('../types').FriendChallenge | null> {
+  const clean = rawCode.trim().toUpperCase();
+  const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
+  const docId = `challenge_${normalized.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`.slice(0, 64);
+
+  try {
+    const snap = await getDoc(doc(db, 'sharedQuizzes', docId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const questions = Array.isArray(data.questions)
+      ? (data.questions as Partial<QuizQuestion>[]).map((item, idx) =>
+          normalizeQuizQuestion(item, idx)
+        )
+      : [];
+    if (questions.length === 0) return null;
+
+    const metaParts = String(data.studentClass || '').split('|');
+    const isSqc = metaParts[0] === 'SQC';
+    const correctMarks = isSqc ? Number(metaParts[1]) || 1 : 1;
+    const negativeMarks = isSqc ? Number(metaParts[2]) || 0 : 0;
+    const durationMinutes = isSqc
+      ? Number(metaParts[3]) || Math.max(10, questions.length * 2)
+      : Math.max(10, questions.length * 2);
+    const timerMode: 'timed' | 'untimed' =
+      isSqc && metaParts[4] === 'untimed' ? 'untimed' : 'timed';
+    const instantFeedback = isSqc && metaParts[5] === '1';
+    const presetId = (isSqc && metaParts[6] ? metaParts[6] : 'board') as import('../types').ExamMarkingScheme['presetId'];
+
+    let challengerScore: import('../types').FriendChallenge['challengerScore'] = null;
+    const leaderboard: import('../types').FriendChallenge['leaderboard'] = [];
+    const challengerName = String(data.authorName || 'Student');
+    const createdAtIso = toIsoString(data.createdAt);
+
+    if (isSqc && metaParts[7]) {
+      const sp = metaParts[7].split(':');
+      if (sp.length >= 5) {
+        challengerScore = {
+          score: Number(sp[0]) || 0,
+          maxScore: Number(sp[1]) || questions.length * correctMarks,
+          scorePercent: Number(sp[2]) || 0,
+          accuracyPercent: Number(sp[3]) || 0,
+          durationSeconds: Number(sp[4]) || 60,
+        };
+        leaderboard.push({
+          playerName: challengerName,
+          ...challengerScore,
+          completedAt: createdAtIso,
+        });
+      }
+    }
+
+    return {
+      code: normalized,
+      challengerName,
+      challengerScore,
+      markingScheme: {
+        presetId,
+        label: presetId === 'board' ? 'Board Exam' : 'Exam Mode',
+        correctMarks,
+        negativeMarks,
+        timerMode,
+        durationMinutes,
+        instantFeedback,
+      },
+      quiz: {
+        id: `challenge-${normalized.toLowerCase()}`,
+        title: String(data.title || 'Friend Challenge Quiz'),
+        subject: String(data.subject || 'General'),
+        language: String(data.language || 'Hindi'),
+        pinned: false,
+        captureCount: 1,
+        questions,
+        attemptHistory: [],
+        bestScorePercent: null,
+        authorName: challengerName,
+        isCommunity: false,
+        isShared: false,
+        sourceSummary: String(data.sourceSummary || `Friend Challenge (${normalized})`),
+        createdAt: createdAtIso,
+        updatedAt: toIsoString(data.updatedAt),
+      },
+      leaderboard,
+      createdAt: createdAtIso,
+    };
+  } catch {
+    return null;
+  }
+}
+
 
 // ============================================================================
 // Shared Cloud Video Material Cache (/videoStudyCache/{videoKey})
@@ -1277,7 +1439,9 @@ function hydrateChapterSectionDoc(
     sectionType?: LearningSectionType;
   }
 ): ChapterSectionRecord | null {
+  if (!sectionId.startsWith('v3__')) return null;
   if (typeof d.content !== 'string' || d.content.trim().length < 20) return null;
+  if (!d.content.includes('<!-- SQ_SCHEMA_V3_JSON:')) return null;
   const sectionType = (d.sectionType as LearningSectionType) || fallback?.sectionType;
   if (!sectionType || !LEARNING_SECTIONS_ORDER.includes(sectionType)) return null;
 
@@ -1295,7 +1459,7 @@ function hydrateChapterSectionDoc(
   return {
     id: sectionId,
     classId: String(d.classId || fallback?.classId || 'class-10'),
-    classLabel: String(d.classLabel || 'Class 10'),
+    classLabel: String(d.classLabel || 'Class 10th BSEB'),
     boardId: (d.boardId as BoardId) || fallback?.boardId || 'bseb',
     subjectId: String(d.subjectId || fallback?.subjectId || 'science'),
     partId: typeof d.partId === 'string' && d.partId ? d.partId : fallback?.partId ?? null,
@@ -1331,6 +1495,7 @@ function hydrateChapterSectionDoc(
     createdAt: toIsoString(d.createdAt),
     updatedAt: toIsoString(d.updatedAt),
     version: Math.max(1, Number(d.version) || 1),
+    schemaVersion: 3,
   };
 }
 
@@ -1381,16 +1546,18 @@ export async function fetchCloudBoardSections(params: {
   boardId: BoardId;
 }): Promise<ChapterSectionRecord[]> {
   try {
+    // Query strictly on `status in [...]` to satisfy Firestore `allow list` rule using the built-in single-field index
+    // (avoids both PERMISSION_DENIED and missing composite-index FAILED_PRECONDITION errors).
     const q = query(
       collection(db, 'subjectChapterSections'),
-      where('classId', '==', params.classId),
-      where('boardId', '==', params.boardId),
+      where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
       limit(650)
     );
     const snap = await getDocs(q);
     const results: ChapterSectionRecord[] = [];
     for (const d of snap.docs) {
       const data = d.data() as Record<string, unknown>;
+      if (data.classId !== params.classId || data.boardId !== params.boardId) continue;
       const hydrated = hydrateChapterSectionDoc(d.id, data, {
         classId: params.classId,
         boardId: params.boardId,
@@ -1407,7 +1574,8 @@ export async function fetchCloudBoardSections(params: {
 
 /**
  * Real-time global subscription for a chapter's 7 learning sections.
- * Whenever ANY user or backend syncs a newly generated section, all open devices receive it live!
+ * Subscribes directly to the 7 deterministic document IDs so zero composite Firestore indexes
+ * are needed and updates arrive live across all open devices!
  */
 export function subscribeCloudChapterSections(
   params: {
@@ -1419,37 +1587,46 @@ export function subscribeCloudChapterSections(
   },
   onSections: (sections: Partial<Record<LearningSectionType, ChapterSectionRecord>>) => void
 ): Unsubscribe {
-  const q = query(
-    collection(db, 'subjectChapterSections'),
-    where('classId', '==', params.classId),
-    where('boardId', '==', params.boardId),
-    where('chapterId', '==', params.chapterId),
-    where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-    limit(20)
-  );
+  const unsubscribers: Unsubscribe[] = [];
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const out: Partial<Record<LearningSectionType, ChapterSectionRecord>> = {};
-      for (const d of snapshot.docs) {
-        const data = d.data() as Record<string, unknown>;
-        if (data.subjectId !== params.subjectId) continue;
-        const docPart = typeof data.partId === 'string' && data.partId ? data.partId : null;
-        if ((params.partId ?? null) !== docPart) continue;
-        const hydrated = hydrateChapterSectionDoc(d.id, data, params);
+  for (const sectionType of LEARNING_SECTIONS_ORDER) {
+    const sectionId = buildSectionRecordId({
+      classId: params.classId,
+      boardId: params.boardId,
+      subjectId: params.subjectId,
+      partId: params.partId,
+      chapterId: params.chapterId,
+      sectionType,
+    });
+    const ref = doc(db, 'subjectChapterSections', sectionId);
+    const unsub = onSnapshot(
+      ref,
+      (snap) => {
+        if (!snap.exists()) return;
+        const hydrated = hydrateChapterSectionDoc(sectionId, snap.data() as Record<string, unknown>, {
+          ...params,
+          sectionType,
+        });
         if (hydrated) {
-          out[hydrated.sectionType] = hydrated;
+          onSections({ [sectionType]: hydrated });
         }
+      },
+      () => {
+        // Non-fatal: backend API & built-in seed cache remain active
       }
-      if (Object.keys(out).length > 0) {
-        onSections(out);
+    );
+    unsubscribers.push(unsub);
+  }
+
+  return () => {
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
       }
-    },
-    () => {
-      // Non-fatal: backend API & built-in seed cache remain active
     }
-  );
+  };
 }
 
 export async function syncCloudChapterSection(
@@ -1457,6 +1634,9 @@ export async function syncCloudChapterSection(
   section: ChapterSectionRecord
 ): Promise<boolean> {
   if (!user || !user.emailVerified || !section?.content?.trim()) return false;
+  if (!section.id?.startsWith('v3__') || !section.content.includes('<!-- SQ_SCHEMA_V3_JSON:')) {
+    return false;
+  }
   if (section.status !== 'SAVED' && section.status !== 'VERIFIED' && section.status !== 'NEEDS_REVIEW') {
     return false;
   }

@@ -448,6 +448,7 @@ export interface ChapterSectionRecord {
   createdAt: string;
   updatedAt: string;
   version: number;
+  schemaVersion?: number;
   versionHistory?: ChapterSectionVersion[];
 }
 
@@ -617,5 +618,8 @@ export interface SubjectsAutopilotStatus {
   seedExportedCount: number;
   seedExportedAt: string | null;
 }
+
+export * from './types/subjectsV3';
+
 
 

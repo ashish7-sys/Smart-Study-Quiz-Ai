@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import {
   buildChapterRecordKey,
+  doesClassRequireBoard,
   getBoardDefinition,
   getSubjectChaptersCount,
   getSubjectsForClassAndBoard,
@@ -79,13 +80,23 @@ import {
   exportCompleteChapterZipPackage,
   exportSingleSectionPdf,
 } from '../utils/chapterPdfZipExport';
+import {
+  attachCurriculumScopeToQuiz,
+  filterQuizzesForCurriculumLevel,
+  stripCurriculumScopeTag,
+  type QuizCurriculumLevel,
+} from '../utils/quizCurriculumMatcher';
+import { isV3SectionContent, stripV3MetadataComment } from '../types/subjectsV3';
 import { ClassBoardSelectModal } from './ClassBoardSelectModal';
 import { RichAiText } from './RichAiText';
+import { SubjectV3SectionRenderer } from './SubjectQuestionsSection';
 
 interface SubjectsWorkspaceProps {
   studentClassFromProfile: string | null;
   userName: string | null;
   firebaseUser: FirebaseUser | null;
+  quizzes?: QuizFile[];
+  onPlayQuiz?: (quizId: string) => void;
   onSaveProfileClass?: (formattedClass: string) => void;
   onBackHome: () => void;
   onAskFromAi: (context: ChapterAiContext) => void;
@@ -190,24 +201,117 @@ function getStatusMeta(status: SectionGenerationStatus): {
   }
 }
 
-function getSubjectIconTone(accent: string): string {
+interface VibrantCardPalette {
+  cardClass: string;
+  badgeClass: string;
+  titleAccentClass: string;
+  barClass: string;
+  pillClass: string;
+}
+
+const VIBRANT_CARD_PALETTES: VibrantCardPalette[] = [
+  {
+    // 0: Cyan-Sky Electric
+    cardClass:
+      'border-cyan-400/50 bg-gradient-to-br from-[#06283d]/95 via-[#0b1d3b]/95 to-[#121236]/95 hover:border-cyan-300/85 shadow-[0_8px_26px_rgba(6,182,212,0.22)]',
+    badgeClass:
+      'border-cyan-300/55 bg-gradient-to-br from-cyan-500/35 to-sky-600/30 text-cyan-200 shadow-[0_0_16px_rgba(34,211,238,0.32)]',
+    titleAccentClass: 'text-cyan-100 group-hover:text-cyan-200',
+    barClass: 'from-cyan-400 via-sky-400 to-blue-500',
+    pillClass: 'border-cyan-400/40 bg-cyan-500/20 text-cyan-200',
+  },
+  {
+    // 1: Emerald-Teal Neon
+    cardClass:
+      'border-emerald-400/50 bg-gradient-to-br from-[#062e24]/95 via-[#09232d]/95 to-[#101434]/95 hover:border-emerald-300/85 shadow-[0_8px_26px_rgba(16,185,129,0.22)]',
+    badgeClass:
+      'border-emerald-300/55 bg-gradient-to-br from-emerald-500/35 to-teal-600/30 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.32)]',
+    titleAccentClass: 'text-emerald-100 group-hover:text-emerald-200',
+    barClass: 'from-emerald-400 via-teal-400 to-cyan-400',
+    pillClass: 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200',
+  },
+  {
+    // 2: Amber-Orange Solar
+    cardClass:
+      'border-amber-400/50 bg-gradient-to-br from-[#361d06]/95 via-[#2c1516]/95 to-[#190f2e]/95 hover:border-amber-300/85 shadow-[0_8px_26px_rgba(245,158,11,0.22)]',
+    badgeClass:
+      'border-amber-300/55 bg-gradient-to-br from-amber-500/35 to-orange-600/30 text-amber-200 shadow-[0_0_16px_rgba(251,191,36,0.32)]',
+    titleAccentClass: 'text-amber-100 group-hover:text-amber-200',
+    barClass: 'from-amber-400 via-orange-500 to-rose-500',
+    pillClass: 'border-amber-400/40 bg-amber-500/20 text-amber-200',
+  },
+  {
+    // 3: Rose-Crimson Ruby
+    cardClass:
+      'border-rose-400/50 bg-gradient-to-br from-[#3a0a22]/95 via-[#2b0c2c]/95 to-[#160d33]/95 hover:border-rose-300/85 shadow-[0_8px_26px_rgba(244,63,94,0.24)]',
+    badgeClass:
+      'border-rose-300/55 bg-gradient-to-br from-rose-500/35 to-pink-600/30 text-rose-200 shadow-[0_0_16px_rgba(251,113,133,0.32)]',
+    titleAccentClass: 'text-rose-100 group-hover:text-rose-200',
+    barClass: 'from-rose-400 via-pink-500 to-fuchsia-500',
+    pillClass: 'border-rose-400/40 bg-rose-500/20 text-rose-200',
+  },
+  {
+    // 4: Purple-Violet Cosmic
+    cardClass:
+      'border-purple-400/50 bg-gradient-to-br from-[#2a0d45]/95 via-[#20103d]/95 to-[#121134]/95 hover:border-purple-300/85 shadow-[0_8px_26px_rgba(168,85,247,0.24)]',
+    badgeClass:
+      'border-purple-300/55 bg-gradient-to-br from-purple-500/35 to-violet-600/30 text-purple-200 shadow-[0_0_16px_rgba(192,132,252,0.32)]',
+    titleAccentClass: 'text-purple-100 group-hover:text-purple-200',
+    barClass: 'from-purple-400 via-fuchsia-500 to-pink-500',
+    pillClass: 'border-purple-400/40 bg-purple-500/20 text-purple-200',
+  },
+  {
+    // 5: Royal Blue-Indigo Sapphire
+    cardClass:
+      'border-blue-400/50 bg-gradient-to-br from-[#0b1f46]/95 via-[#13183e]/95 to-[#191036]/95 hover:border-blue-300/85 shadow-[0_8px_26px_rgba(59,130,246,0.24)]',
+    badgeClass:
+      'border-blue-300/55 bg-gradient-to-br from-blue-500/35 to-indigo-600/30 text-blue-200 shadow-[0_0_16px_rgba(96,165,250,0.32)]',
+    titleAccentClass: 'text-blue-100 group-hover:text-blue-200',
+    barClass: 'from-blue-400 via-indigo-400 to-violet-500',
+    pillClass: 'border-blue-400/40 bg-blue-500/20 text-blue-200',
+  },
+  {
+    // 6: Fuchsia-Magenta Neon
+    cardClass:
+      'border-fuchsia-400/50 bg-gradient-to-br from-[#370a3b]/95 via-[#270d39]/95 to-[#150e34]/95 hover:border-fuchsia-300/85 shadow-[0_8px_26px_rgba(217,70,239,0.24)]',
+    badgeClass:
+      'border-fuchsia-300/55 bg-gradient-to-br from-fuchsia-500/35 to-rose-600/30 text-fuchsia-200 shadow-[0_0_16px_rgba(232,121,249,0.32)]',
+    titleAccentClass: 'text-fuchsia-100 group-hover:text-fuchsia-200',
+    barClass: 'from-fuchsia-400 via-pink-500 to-amber-400',
+    pillClass: 'border-fuchsia-400/40 bg-fuchsia-500/20 text-fuchsia-200',
+  },
+  {
+    // 7: Teal-Lime Matrix
+    cardClass:
+      'border-teal-400/50 bg-gradient-to-br from-[#062d2d]/95 via-[#0b2334]/95 to-[#131436]/95 hover:border-teal-300/85 shadow-[0_8px_26px_rgba(20,184,166,0.24)]',
+    badgeClass:
+      'border-teal-300/55 bg-gradient-to-br from-teal-500/35 to-emerald-600/30 text-teal-200 shadow-[0_0_16px_rgba(45,212,191,0.32)]',
+    titleAccentClass: 'text-teal-100 group-hover:text-teal-200',
+    barClass: 'from-teal-400 via-emerald-400 to-lime-400',
+    pillClass: 'border-teal-400/40 bg-teal-500/20 text-teal-200',
+  },
+];
+
+function getVibrantPaletteByAccentOrIndex(accent?: string, index = 0): VibrantCardPalette {
   switch (accent) {
     case 'cyan':
-      return 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35';
-    case 'blue':
-      return 'bg-blue-500/15 text-blue-300 border-blue-400/35';
-    case 'purple':
-      return 'bg-purple-500/15 text-purple-300 border-purple-400/35';
+      return VIBRANT_CARD_PALETTES[0];
     case 'emerald':
-      return 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35';
+      return VIBRANT_CARD_PALETTES[1];
     case 'amber':
-      return 'bg-amber-500/15 text-amber-300 border-amber-400/35';
-    case 'indigo':
-      return 'bg-indigo-500/15 text-indigo-300 border-indigo-400/35';
+      return VIBRANT_CARD_PALETTES[2];
     case 'rose':
-      return 'bg-rose-500/15 text-rose-300 border-rose-400/35';
+      return VIBRANT_CARD_PALETTES[3];
+    case 'purple':
+    case 'violet':
+      return VIBRANT_CARD_PALETTES[4];
+    case 'blue':
+    case 'indigo':
+      return VIBRANT_CARD_PALETTES[5];
+    case 'fuchsia':
+      return VIBRANT_CARD_PALETTES[6];
     default:
-      return 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-400/35';
+      return VIBRANT_CARD_PALETTES[index % VIBRANT_CARD_PALETTES.length];
   }
 }
 
@@ -215,6 +319,8 @@ export function SubjectsWorkspace({
   studentClassFromProfile,
   userName,
   firebaseUser,
+  quizzes = [],
+  onPlayQuiz,
   onSaveProfileClass,
   onBackHome,
   onAskFromAi,
@@ -289,11 +395,20 @@ export function SubjectsWorkspace({
   const [showModelsInfo, setShowModelsInfo] = useState(false);
   const [modelAssignments, setModelAssignments] = useState<SubjectsModelTaskAssignment[]>([]);
 
-  // Bottom action modals: MAKE QUIZ & EXPORT
+  // Bottom action modals: MAKE QUIZ, GLOBAL QUIZ LIST & EXPORT
   const [quizModalOpen, setQuizModalOpen] = useState(false);
+  const [quizTargetLevel, setQuizTargetLevel] = useState<QuizCurriculumLevel>('chapter');
+  const [quizListModalTarget, setQuizListModalTarget] = useState<{
+    level: QuizCurriculumLevel;
+    title: string;
+    subtitle: string;
+    subjectId: string;
+    partId: string | null;
+    chapterId: string | null;
+  } | null>(null);
   const [quizFocus, setQuizFocus] = useState<ChapterQuizFocus>('mixed');
   const [quizDifficulty, setQuizDifficulty] = useState<ChapterQuizDifficulty>('board_exam');
-  const [quizCount, setQuizCount] = useState<number>(10);
+  const [quizCount, setQuizCount] = useState<number>(50);
   const [quizLanguage, setQuizLanguage] = useState<string>('auto');
   const [quizBusy, setQuizBusy] = useState(false);
   const [quizError, setQuizError] = useState<string | null>(null);
@@ -304,7 +419,8 @@ export function SubjectsWorkspace({
   const [exportStatusMsg, setExportStatusMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [autopilotStatus, setAutopilotStatus] = useState<SubjectsAutopilotStatus | null>(null);
-  const lastAutopilotCompletedRef = useRef<number>(0);
+  const [generatingChapterId, setGeneratingChapterId] = useState<string | null>(null);
+  const lastAutopilotCompletedRef = useRef<number>(-1);
 
   const pollTimerRef = useRef<number | null>(null);
 
@@ -403,7 +519,7 @@ export function SubjectsWorkspace({
     }
   }, [needsClassSelection, classId, boardId, refreshSyllabus]);
 
-  // Gently poll global shared curriculum library sync status while Subjects is open
+  // Poll continuous autonomous generator & sync newly generated chapters live across all devices
   useEffect(() => {
     let cancelled = false;
     const pollAutopilot = async () => {
@@ -411,22 +527,36 @@ export function SubjectsWorkspace({
       if (cancelled || !status) return;
       setAutopilotStatus(status);
       if (
-        lastAutopilotCompletedRef.current > 0 &&
+        lastAutopilotCompletedRef.current >= 0 &&
         status.completedSections > lastAutopilotCompletedRef.current
       ) {
         void refreshSyllabus();
+        void api
+          .getSubjectsLibrarySnapshot({ boardId, classId, limit: 800 })
+          .then((snap) => {
+            if (!snap?.sections?.length) return;
+            localOfflineStore.saveCachedChapterSections(snap.sections);
+            if (firebaseUser) {
+              for (const sec of snap.sections.slice(0, 14)) {
+                if (sec?.content?.trim()) {
+                  void syncCloudChapterSection(firebaseUser, sec);
+                }
+              }
+            }
+          })
+          .catch(() => null);
       }
       lastAutopilotCompletedRef.current = status.completedSections;
     };
     void pollAutopilot();
     const timer = window.setInterval(() => {
       void pollAutopilot();
-    }, 14_000);
+    }, 5_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [refreshSyllabus]);
+  }, [boardId, classId, firebaseUser, refreshSyllabus]);
 
   const selectedSubject: SubjectDefinition | null = useMemo(
     () => subjects.find((s) => s.id === selectedSubjectId) ?? null,
@@ -659,6 +789,15 @@ export function SubjectsWorkspace({
           ...prev,
           [target.chapterId]: mergedBundle.progress,
         }));
+
+        if (firebaseUser) {
+          for (const secType of LEARNING_SECTIONS_ORDER) {
+            const sec = mergedBundle.sections[secType];
+            if (sec?.content?.trim()) {
+              void syncCloudChapterSection(firebaseUser, sec);
+            }
+          }
+        }
 
         // Global Firestore curriculum sync for ALL users (signed-in AND guests/fresh installs)
         if (!silent) {
@@ -904,9 +1043,15 @@ export function SubjectsWorkspace({
     setActiveSectionType(null);
 
     await api.saveSubjectsPreference(sel);
+    const requiresBoard = doesClassRequireBoard(sel.classId, sel.classLabel);
     const boardShort = getBoardDefinition(sel.boardId).shortName;
-    onSaveProfileClass?.(`${sel.classLabel} (${boardShort})`);
-    showToast(`Saved ${sel.classLabel} · ${boardShort} syllabus`);
+    if (requiresBoard) {
+      onSaveProfileClass?.(`${sel.classLabel} (${boardShort})`);
+      showToast(`Saved ${sel.classLabel} · ${boardShort} syllabus`);
+    } else {
+      onSaveProfileClass?.(sel.classLabel);
+      showToast(`Saved ${sel.classLabel} (Bilingual Hindi + English IIT-JEE syllabus)`);
+    }
   };
 
   const handleOpenSubject = (subject: SubjectDefinition) => {
@@ -963,12 +1108,18 @@ export function SubjectsWorkspace({
         forceRegenerate,
       });
       setBundle(res.bundle);
+      localOfflineStore.saveCachedChapterBundle(res.bundle);
       setChapterProgressMap((prev) => ({
         ...prev,
         [selectedChapterId]: res.bundle.progress,
       }));
-      if (firebaseUser && res.section?.content?.trim()) {
-        void syncCloudChapterSection(firebaseUser, res.section);
+      if (firebaseUser) {
+        for (const secType of LEARNING_SECTIONS_ORDER) {
+          const sec = res.bundle.sections[secType];
+          if (sec?.content?.trim()) {
+            void syncCloudChapterSection(firebaseUser, sec);
+          }
+        }
       }
       const meta = LEARNING_SECTION_META[sectionType];
       if (res.section.status === 'FAILED') {
@@ -1061,7 +1212,7 @@ export function SubjectsWorkspace({
       return {
         sectionType: secType,
         title: LEARNING_SECTION_META[secType].title,
-        excerpt: rec.content.trim().slice(0, 1400),
+        excerpt: stripV3MetadataComment(rec.content).trim().slice(0, 1400),
       };
     }).filter((x): x is NonNullable<typeof x> => Boolean(x));
 
@@ -1084,32 +1235,177 @@ export function SubjectsWorkspace({
   };
 
   const handleGenerateChapterQuiz = async () => {
-    if (!bundle || quizBusy) return;
+    if (quizBusy || !selectedSubject) return;
+    if (quizTargetLevel === 'chapter' && !bundle) return;
     setQuizBusy(true);
     setQuizError(null);
     try {
+      const targetSubjectId =
+        quizTargetLevel === 'chapter' && bundle ? bundle.subject.id : selectedSubject.id;
+      const targetPartId =
+        quizTargetLevel === 'subject'
+          ? null
+          : quizTargetLevel === 'part'
+            ? selectedPart?.id ?? null
+            : bundle?.part?.id ?? selectedPartId ?? null;
+      const targetChapterId =
+        quizTargetLevel === 'subject'
+          ? '__ALL_SUBJECT__'
+          : quizTargetLevel === 'part'
+            ? '__ALL_PART__'
+            : bundle!.chapter.id;
+
       const res = await api.generateChapterQuiz({
-        classId: bundle.classId,
-        classLabel: bundle.classLabel,
-        boardId: bundle.board.id,
-        subjectId: bundle.subject.id,
-        partId: bundle.part?.id ?? null,
-        chapterId: bundle.chapter.id,
+        classId: bundle?.classId || classId,
+        classLabel: bundle?.classLabel || classLabel,
+        boardId: bundle?.board.id || boardId,
+        subjectId: targetSubjectId,
+        partId: targetPartId,
+        chapterId: targetChapterId,
         focus: quizFocus,
         difficulty: quizDifficulty,
         questionCount: quizCount,
         language: quizLanguage,
         userName,
       });
+
+      const scopedQuiz = attachCurriculumScopeToQuiz(res.quiz, {
+        level: quizTargetLevel,
+        classId: bundle?.classId || classId,
+        boardId: bundle?.board.id || boardId,
+        subjectId: targetSubjectId,
+        partId: targetPartId,
+        chapterId:
+          quizTargetLevel === 'chapter' && bundle ? bundle.chapter.id : null,
+      });
+
       setQuizModalOpen(false);
-      onQuizGenerated(res.quiz, { openImmediately: true });
+      onQuizGenerated(scopedQuiz, { openImmediately: true });
     } catch (err) {
       setQuizError(
-        err instanceof Error ? err.message : 'Failed to generate chapter quiz. Please retry.'
+        err instanceof Error ? err.message : 'Failed to generate quiz. Please retry.'
       );
     } finally {
       setQuizBusy(false);
     }
+  };
+
+  // Filtered global & personal quizzes for the 3 hierarchy levels:
+  // 1. Whole Subject (e.g. Science or Mathematics)
+  const subjectLevelQuizzes = useMemo(() => {
+    if (!selectedSubject) return [];
+    return filterQuizzesForCurriculumLevel(quizzes, {
+      level: 'subject',
+      classId,
+      boardId,
+      classLabel,
+      subjectId: selectedSubject.id,
+      partId: null,
+      chapterId: null,
+    });
+  }, [boardId, classId, classLabel, quizzes, selectedSubject]);
+
+  // 2. Sub-Subject / Part (e.g. Physics inside Science)
+  const partLevelQuizzes = useMemo(() => {
+    if (!selectedSubject || !selectedPart) return [];
+    return filterQuizzesForCurriculumLevel(quizzes, {
+      level: 'part',
+      classId,
+      boardId,
+      classLabel,
+      subjectId: selectedSubject.id,
+      partId: selectedPart.id,
+      chapterId: null,
+    });
+  }, [boardId, classId, classLabel, quizzes, selectedPart, selectedSubject]);
+
+  // 3. Specific Chapter
+  const chapterLevelQuizzes = useMemo(() => {
+    const chId = bundle?.chapter.id || selectedChapterId;
+    const subjId = bundle?.subject.id || selectedSubjectId;
+    if (!subjId || !chId) return [];
+    return filterQuizzesForCurriculumLevel(quizzes, {
+      level: 'chapter',
+      classId,
+      boardId,
+      classLabel,
+      subjectId: subjId,
+      partId: bundle?.part?.id ?? selectedPartId ?? null,
+      chapterId: chId,
+    });
+  }, [boardId, bundle, classId, classLabel, quizzes, selectedChapterId, selectedPartId, selectedSubjectId]);
+
+  const activeModalQuizList = useMemo(() => {
+    if (!quizListModalTarget) return [];
+    return filterQuizzesForCurriculumLevel(quizzes, {
+      level: quizListModalTarget.level,
+      classId,
+      boardId,
+      classLabel,
+      subjectId: quizListModalTarget.subjectId,
+      partId: quizListModalTarget.partId,
+      chapterId: quizListModalTarget.chapterId,
+    });
+  }, [boardId, classId, classLabel, quizListModalTarget, quizzes]);
+
+  const renderHierarchyQuizButton = (params: {
+    level: QuizCurriculumLevel;
+    title: string;
+    subtitle: string;
+    subjectId: string;
+    partId: string | null;
+    chapterId: string | null;
+    matchingQuizzes: QuizFile[];
+  }) => {
+    const count = params.matchingQuizzes.length;
+    const shared50Count = params.matchingQuizzes.filter((q) => q.questions.length >= 50).length;
+    return (
+      <button
+        type="button"
+        onClick={() =>
+          setQuizListModalTarget({
+            level: params.level,
+            title: params.title,
+            subtitle: params.subtitle,
+            subjectId: params.subjectId,
+            partId: params.partId,
+            chapterId: params.chapterId,
+          })
+        }
+        className="group relative flex w-full items-center justify-between gap-3.5 overflow-hidden rounded-2xl border border-amber-300/60 bg-gradient-to-r from-[#3b0a28]/95 via-[#35124b]/95 to-[#0b2a3d]/95 p-4 text-left shadow-[0_10px_30px_rgba(245,158,11,0.25)] transition-all hover:scale-[1.008] hover:border-amber-200 active:scale-[0.995]"
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-amber-300/65 bg-gradient-to-br from-amber-400/35 via-rose-500/35 to-fuchsia-600/35 text-amber-200 shadow-[0_0_20px_rgba(251,191,36,0.4)]">
+            <FileCheck2 className="h-6 w-6" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="bg-gradient-to-r from-amber-200 via-rose-200 to-cyan-200 bg-clip-text font-display text-base font-black tracking-wider text-transparent uppercase sm:text-lg">
+                QUIZ
+              </span>
+              <span className="rounded-full border border-amber-300/50 bg-amber-400/20 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-[0_0_12px_rgba(251,191,36,0.28)]">
+                {count} {count === 1 ? 'Quiz' : 'Quizzes'} Saved
+              </span>
+              {shared50Count > 0 && (
+                <span className="rounded-full border border-cyan-300/50 bg-cyan-400/20 px-2 py-0.5 text-[10px] font-extrabold text-cyan-100">
+                  {shared50Count} Global 50+ Qs
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 truncate text-xs font-medium text-amber-100/85">
+              {params.subtitle}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="hidden rounded-xl border border-rose-300/45 bg-gradient-to-r from-rose-500/30 to-amber-500/30 px-3 py-1.5 text-[11px] font-extrabold text-white sm:inline-flex">
+            Open Quizzes
+          </span>
+          <ChevronRight className="h-5 w-5 shrink-0 text-amber-200 transition-transform group-hover:translate-x-1 group-hover:text-white" />
+        </div>
+      </button>
+    );
   };
 
   const handleExportMasterPdf = async () => {
@@ -1335,95 +1631,108 @@ export function SubjectsWorkspace({
         {/* SCREEN 1: SUBJECTS LIST / GRID                                   */}
         {/* ================================================================ */}
         {step === 'subjects' && (
-          <div className="space-y-3">
-            {/* Hero summary strip matching mockup */}
-            <div className="subjects-hero-card rounded-2xl p-4">
+          <div className="space-y-3.5">
+            {/* Hero summary strip with AI IS GENERATING & colorful progress box */}
+            <div className="rounded-3xl border border-fuchsia-400/40 bg-gradient-to-br from-[#1b0b38]/95 via-[#130d35]/95 to-[#0b1936]/95 p-4 shadow-[0_12px_34px_rgba(168,85,247,0.22)]">
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <p className="text-[11px] font-bold tracking-wider text-fuchsia-200/90 uppercase">
+                  <p className="bg-gradient-to-r from-cyan-300 via-fuchsia-300 to-amber-300 bg-clip-text text-[11px] font-black tracking-wider text-transparent uppercase">
                     {boardDef.shortName} Verified Syllabus
                   </p>
                   <h2 className="mt-0.5 font-display text-base font-extrabold text-white sm:text-lg">
                     {classLabel} Complete Subjects
                   </h2>
-                  <p className="mt-0.5 text-xs text-indigo-100/75">
+                  <p className="mt-0.5 text-xs text-indigo-100/80">
                     {subjects.length} subjects configured · 7 complete AI learning sections per chapter
                   </p>
                 </div>
                 {loadingSyllabus && (
-                  <Loader2 className="h-5 w-5 shrink-0 animate-spin text-fuchsia-300" />
+                  <Loader2 className="h-5 w-5 shrink-0 animate-spin text-cyan-300" />
                 )}
               </div>
 
               {autopilotStatus && autopilotStatus.priorityBoardTotal > 0 && (
-                <div className="mt-3.5 rounded-xl border border-fuchsia-400/25 bg-[#12092d]/70 px-3.5 py-2.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
-                    <span className="inline-flex items-center gap-1.5 text-fuchsia-100">
+                <div className="mt-3.5 rounded-2xl border border-cyan-400/45 bg-gradient-to-r from-[#081c36]/95 via-[#1c0c3b]/95 to-[#310a26]/95 px-4 py-3 shadow-[0_6px_24px_rgba(34,211,238,0.18)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold">
+                    <span className="inline-flex items-center gap-2">
                       <span
-                        className={`h-2 w-2 rounded-full ${
+                        className={`h-2.5 w-2.5 rounded-full ${
                           autopilotStatus.state === 'completed'
-                            ? 'bg-emerald-400'
+                            ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
                             : autopilotStatus.state === 'running'
-                              ? 'bg-cyan-400 animate-pulse'
-                              : 'bg-amber-400'
+                              ? 'bg-cyan-400 animate-ping'
+                              : 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
                         }`}
                       />
-                      <span>
+                      <span className="bg-gradient-to-r from-cyan-200 via-amber-200 to-pink-200 bg-clip-text font-display text-xs font-black tracking-widest text-transparent uppercase sm:text-sm">
                         {autopilotStatus.state === 'completed'
-                          ? 'Shared Study Library Complete'
-                          : 'Shared Study Library · Auto-Syncing Globally'}
+                          ? 'ALL CHAPTERS READY'
+                          : 'AI IS GENERATING'}
                       </span>
                     </span>
-                    <span className="text-fuchsia-200/90 tabular-nums">
-                      {autopilotStatus.priorityBoardCompleted}/{autopilotStatus.priorityBoardTotal} ready
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                      <span className="rounded-lg border border-cyan-400/45 bg-cyan-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.2)]">
+                        10th BSEB: {autopilotStatus.priorityBoardCompleted}/{autopilotStatus.priorityBoardTotal}
+                      </span>
+                      <span className="rounded-lg border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-fuchsia-200 shadow-[0_0_12px_rgba(217,70,239,0.2)]">
+                        Total: {autopilotStatus.completedSections}/{autopilotStatus.totalQueuedSections}
+                      </span>
+                    </div>
                   </div>
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                  <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10 p-0.5">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-fuchsia-500 to-rose-500 transition-all duration-700"
+                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-emerald-400 via-amber-400 to-rose-500 shadow-[0_0_14px_rgba(34,211,238,0.5)] transition-all duration-700"
                       style={{
                         width: `${Math.max(
-                          autopilotStatus.priorityBoardCompleted > 0 ? 3 : 0,
-                          autopilotStatus.priorityBoardPercent
+                          autopilotStatus.completedSections > 0 ? 4 : 2,
+                          autopilotStatus.completionPercent
                         )}%`,
                       }}
                     />
                   </div>
-                  <p className="mt-1.5 truncate text-[11px] text-indigo-200/70">
+                  <p className="mt-2 truncate text-[11px] font-medium text-cyan-100/85">
                     {autopilotStatus.currentTask
-                      ? `Now preparing: ${autopilotStatus.currentTask.subjectName} · Ch ${autopilotStatus.currentTask.chapterNumber} (${autopilotStatus.currentTask.sectionTitle})`
-                      : 'Every generated chapter syncs automatically for all students and fresh installs.'}
+                      ? `Now preparing: ${autopilotStatus.currentTask.classLabel} · ${autopilotStatus.currentTask.subjectName} · Ch ${autopilotStatus.currentTask.chapterNumber}: ${autopilotStatus.currentTask.chapterName}`
+                      : autopilotStatus.lastMessage}
                   </p>
+                  {boardId !== 'bseb' && (
+                    <p className="mt-1 text-[10px] font-semibold text-amber-300/95">
+                      On-Demand Mode ({boardDef.shortName}): Click &quot;Generate&quot; on any chapter to build it with AI and sync immediately across all devices.
+                    </p>
+                  )}
                 </div>
               )}
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {subjects.map((subject) => {
+              {subjects.map((subject, idx) => {
                 const totalChapters = getSubjectChaptersCount(subject);
                 const prog = getSubjectProgressPercent(subject);
                 const pct = prog.total > 0 ? Math.round((prog.saved / prog.total) * 100) : 0;
+                const palette = getVibrantPaletteByAccentOrIndex(subject.accent, idx);
                 return (
                   <button
                     key={subject.id}
                     type="button"
                     onClick={() => handleOpenSubject(subject)}
-                    className="subjects-nav-card group flex w-full items-center gap-3.5 rounded-2xl p-4 text-left transition-all hover:scale-[1.01] active:scale-[0.99]"
+                    className={`group flex w-full items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.012] active:scale-[0.99] ${palette.cardClass}`}
                   >
                     <div
-                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${getSubjectIconTone(subject.accent)}`}
+                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${palette.badgeClass}`}
                     >
                       {renderSubjectIcon(subject.icon, 'h-6 w-6')}
                     </div>
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-display text-base font-extrabold tracking-wide text-white">
+                        <span
+                          className={`truncate font-display text-base font-extrabold tracking-wide ${palette.titleAccentClass}`}
+                        >
                           {subject.name}
                         </span>
-                        <ChevronRight className="h-4 w-4 shrink-0 text-fuchsia-200/70 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
+                        <ChevronRight className="h-4 w-4 shrink-0 text-white/75 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
                       </div>
-                      <p className="mt-0.5 truncate text-xs text-indigo-200/75">
+                      <p className="mt-0.5 truncate text-xs text-slate-200/80">
                         {subject.hasParts && subject.parts
                           ? `${subject.parts.length} parts · ${totalChapters} chapters`
                           : `${totalChapters} chapters`}
@@ -1431,11 +1740,11 @@ export function SubjectsWorkspace({
                       <div className="mt-2 flex items-center gap-2">
                         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-fuchsia-500 to-rose-500 transition-all"
-                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full bg-gradient-to-r ${palette.barClass} transition-all`}
+                            style={{ width: `${Math.max(pct, prog.saved > 0 ? 6 : 0)}%` }}
                           />
                         </div>
-                        <span className="text-[10px] font-bold text-indigo-200/75">
+                        <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-extrabold ${palette.pillClass}`}>
                           {prog.saved > 0 ? `${pct}%` : `${totalChapters} Ch`}
                         </span>
                       </div>
@@ -1451,48 +1760,62 @@ export function SubjectsWorkspace({
         {/* SCREEN 2: SUBJECT PARTS (e.g., Science -> Physics/Chem/Bio)      */}
         {/* ================================================================ */}
         {step === 'parts' && selectedSubject?.parts && (
-          <div className="space-y-3">
-            <div className="subjects-hero-card rounded-2xl p-4">
-              <p className="text-xs font-medium text-indigo-100/80">
+          <div className="space-y-3.5">
+            <div className="rounded-2xl border border-cyan-400/35 bg-gradient-to-r from-[#111b3a]/95 via-[#1c0f38]/95 to-[#2b0c2e]/95 p-4">
+              <p className="text-xs font-medium text-cyan-100/90">
                 {selectedSubject.description}
               </p>
             </div>
 
+            {/* LEVEL 1 GLOBAL QUIZ BUTTON — ABOVE SUB-SUBJECTS (e.g., Science QUIZ above Physics/Chemistry/Biology) */}
+            {renderHierarchyQuizButton({
+              level: 'subject',
+              title: `${selectedSubject.displayName} · Complete Subject Quizzes`,
+              subtitle: `Global 50+ question quizzes for full ${selectedSubject.displayName} (${selectedSubject.parts.map((p) => p.displayName).join(', ')})`,
+              subjectId: selectedSubject.id,
+              partId: null,
+              chapterId: null,
+              matchingQuizzes: subjectLevelQuizzes,
+            })}
+
             <div className="space-y-3">
-              {selectedSubject.parts.map((part) => {
+              {selectedSubject.parts.map((part, idx) => {
                 const prog = getPartProgressPercent(part);
                 const pct = prog.total > 0 ? Math.round((prog.saved / prog.total) * 100) : 0;
+                const palette = getVibrantPaletteByAccentOrIndex(part.accent, idx);
                 return (
                   <button
                     key={part.id}
                     type="button"
                     onClick={() => handleOpenPart(part)}
-                    className="subjects-nav-card group flex w-full items-center gap-4 rounded-2xl p-4 text-left transition-all hover:scale-[1.005] active:scale-[0.995]"
+                    className={`group flex w-full items-center gap-4 rounded-2xl border p-4 text-left transition-all hover:scale-[1.008] active:scale-[0.995] ${palette.cardClass}`}
                   >
                     <div
-                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${getSubjectIconTone(part.accent)}`}
+                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${palette.badgeClass}`}
                     >
                       {renderSubjectIcon(part.icon, 'h-6 w-6')}
                     </div>
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-display text-base font-extrabold tracking-wide text-white">
+                        <span
+                          className={`truncate font-display text-base font-extrabold tracking-wide ${palette.titleAccentClass}`}
+                        >
                           {part.name}
                         </span>
-                        <ChevronRight className="h-5 w-5 shrink-0 text-fuchsia-200/70 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
+                        <ChevronRight className="h-5 w-5 shrink-0 text-white/75 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
                       </div>
-                      <p className="mt-0.5 truncate text-xs text-indigo-200/75">
+                      <p className="mt-0.5 truncate text-xs text-slate-200/80">
                         {part.chapters.length} chapters · {part.description}
                       </p>
                       <div className="mt-2 flex items-center gap-2">
                         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-fuchsia-500 to-rose-500 transition-all"
-                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full bg-gradient-to-r ${palette.barClass} transition-all`}
+                            style={{ width: `${Math.max(pct, prog.saved > 0 ? 6 : 0)}%` }}
                           />
                         </div>
-                        <span className="text-[10px] font-bold text-indigo-200/80">
+                        <span className={`rounded-md border px-2 py-0.5 text-[10px] font-extrabold ${palette.pillClass}`}>
                           {prog.saved}/{prog.total} sections
                         </span>
                       </div>
@@ -1508,16 +1831,16 @@ export function SubjectsWorkspace({
         {/* SCREEN 3: CHAPTERS LIST WITH SEARCH & PROGRESS                   */}
         {/* ================================================================ */}
         {step === 'chapters' && selectedSubject && (
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             {/* Search bar */}
             <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-indigo-300/65" />
+              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-cyan-300/75" />
               <input
                 type="text"
                 value={chapterSearch}
                 onChange={(e) => setChapterSearch(e.target.value)}
                 placeholder={`Search ${activeChapters.length} chapters or topics...`}
-                className="w-full rounded-2xl border border-purple-400/25 bg-[#160f35]/90 py-3 pr-9 pl-10 text-sm text-white placeholder:text-indigo-300/50 focus:border-fuchsia-400/70 focus:outline-none"
+                className="w-full rounded-2xl border border-cyan-400/35 bg-[#111436]/95 py-3 pr-9 pl-10 text-sm text-white placeholder:text-indigo-200/55 focus:border-cyan-300 focus:outline-none"
               />
               {chapterSearch && (
                 <button
@@ -1531,6 +1854,27 @@ export function SubjectsWorkspace({
               )}
             </div>
 
+            {/* LEVEL 2 GLOBAL QUIZ BUTTON — BEFORE / ABOVE ALL CHAPTER NAMES */}
+            {selectedPart
+              ? renderHierarchyQuizButton({
+                  level: 'part',
+                  title: `${selectedPart.displayName} · Complete Sub-Subject Quizzes`,
+                  subtitle: `Global 50+ question quizzes covering all ${selectedPart.chapters.length} chapters of ${selectedPart.displayName}`,
+                  subjectId: selectedSubject.id,
+                  partId: selectedPart.id,
+                  chapterId: null,
+                  matchingQuizzes: partLevelQuizzes,
+                })
+              : renderHierarchyQuizButton({
+                  level: 'subject',
+                  title: `${selectedSubject.displayName} · Complete Subject Quizzes`,
+                  subtitle: `Global 50+ question quizzes covering all ${activeChapters.length} chapters of ${selectedSubject.displayName}`,
+                  subjectId: selectedSubject.id,
+                  partId: null,
+                  chapterId: null,
+                  matchingQuizzes: subjectLevelQuizzes,
+                })}
+
             {filteredChapters.length === 0 ? (
               <div className="rounded-2xl border border-purple-400/20 bg-[#150e31]/80 px-5 py-10 text-center">
                 <Search className="mx-auto h-7 w-7 text-indigo-300/45" />
@@ -1541,26 +1885,33 @@ export function SubjectsWorkspace({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {filteredChapters.map((chapter) => {
+                {filteredChapters.map((chapter, idx) => {
                   const prog = chapterProgressMap[chapter.id];
                   const savedCount = prog?.savedSections ?? 0;
                   const verifiedCount = prog?.verifiedSections ?? 0;
                   const pct = prog?.completionPercent ?? 0;
                   const statusMeta = getStatusMeta(prog?.overallStatus ?? 'NOT_GENERATED');
+                  const isGeneratingThisChapter = generatingChapterId === chapter.id;
+                  const palette = VIBRANT_CARD_PALETTES[idx % VIBRANT_CARD_PALETTES.length];
 
                   return (
-                    <button
+                    <div
                       key={chapter.id}
-                      type="button"
                       onClick={() => handleOpenChapter(chapter)}
-                      className={`group flex w-full items-center gap-3.5 rounded-2xl border p-4 text-left transition-all ${
-                        savedCount > 0
-                          ? 'border-fuchsia-400/45 bg-gradient-to-r from-[#2c0d3d]/95 via-[#250e3a]/95 to-[#1a0f3b]/95 shadow-[0_6px_24px_rgba(217,70,239,0.2)] hover:border-fuchsia-300/75'
-                          : 'border-purple-400/20 bg-[#170f38]/90 hover:border-fuchsia-400/45 hover:bg-[#21134a]/95'
-                      }`}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleOpenChapter(chapter);
+                        }
+                      }}
+                      className={`group flex w-full cursor-pointer items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.006] ${palette.cardClass}`}
                     >
-                      <div className="flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl border border-fuchsia-400/35 bg-gradient-to-br from-fuchsia-600/30 to-rose-600/25 font-display text-sm font-extrabold text-white">
-                        <span className="text-[9px] font-semibold text-fuchsia-200/80 uppercase">
+                      <div
+                        className={`flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl border font-display text-sm font-extrabold ${palette.badgeClass}`}
+                      >
+                        <span className="text-[9px] font-bold uppercase opacity-85">
                           Ch
                         </span>
                         <span className="-mt-0.5">{chapter.chapterNumber}</span>
@@ -1568,40 +1919,103 @@ export function SubjectsWorkspace({
 
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <p className="truncate font-display text-sm font-bold text-white sm:text-base">
+                          <p
+                            className={`truncate font-display text-sm font-extrabold sm:text-base ${palette.titleAccentClass}`}
+                          >
                             {chapter.name}
                           </p>
-                          <ChevronRight className="h-4 w-4 shrink-0 text-fuchsia-200/70 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
+                          <div className="flex shrink-0 items-center gap-2">
+                            {savedCount < 7 && (
+                              <button
+                                type="button"
+                                disabled={Boolean(generatingChapterId)}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  if (!selectedSubjectId || generatingChapterId) return;
+                                  setGeneratingChapterId(chapter.id);
+                                  showToast(`Generating all 7 sections for ${chapter.name} & syncing across all devices...`);
+                                  try {
+                                    const res = await api.generateChapterSection({
+                                      classId,
+                                      classLabel,
+                                      boardId,
+                                      subjectId: selectedSubjectId,
+                                      partId: selectedPartId,
+                                      chapterId: chapter.id,
+                                      sectionType: 'full_explanation',
+                                      forceRegenerate: false,
+                                    });
+                                    localOfflineStore.saveCachedChapterBundle(res.bundle);
+                                    setChapterProgressMap((prev) => ({
+                                      ...prev,
+                                      [chapter.id]: res.bundle.progress,
+                                    }));
+                                    if (firebaseUser) {
+                                      for (const secType of LEARNING_SECTIONS_ORDER) {
+                                        const sec = res.bundle.sections[secType];
+                                        if (sec?.content?.trim()) {
+                                          void syncCloudChapterSection(firebaseUser, sec);
+                                        }
+                                      }
+                                    }
+                                    showToast(`${chapter.name} generated & synced across all devices!`);
+                                  } catch (err) {
+                                    showToast(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Chapter generation failed. Tap chapter to retry.'
+                                    );
+                                  } finally {
+                                    setGeneratingChapterId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-300/60 bg-gradient-to-r from-[#0ea5e9] via-[#8b5cf6] to-[#ec4899] px-2.5 py-1 text-[11px] font-extrabold text-white shadow-[0_0_14px_rgba(236,72,153,0.45)] transition hover:brightness-110 disabled:opacity-60"
+                              >
+                                {isGeneratingThisChapter ? (
+                                  <>
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                    <span>Generating...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="h-3 w-3" />
+                                    <span>Generate</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            <ChevronRight className="h-4 w-4 shrink-0 text-white/75 transition-transform group-hover:translate-x-0.5 group-hover:text-white" />
+                          </div>
                         </div>
 
                         {chapter.hindiName && (
-                          <p className="truncate text-xs text-fuchsia-200/80">
+                          <p className="truncate text-xs font-medium text-amber-200/90">
                             {chapter.hindiName}
                           </p>
                         )}
 
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-                          <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <span className="inline-flex items-center gap-1.5 font-bold">
                             <span className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`} />
                             <span className={statusMeta.textClass}>{statusMeta.label}</span>
                           </span>
-                          <span className="text-indigo-200/70">
+                          <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${palette.pillClass}`}>
                             {savedCount}/7 sections
                             {verifiedCount > 0 ? ` · ${verifiedCount} verified` : ''}
                           </span>
                           {chapter.sectionLabel && (
-                            <span className="text-indigo-300/65">{chapter.sectionLabel}</span>
+                            <span className="text-indigo-200/75">{chapter.sectionLabel}</span>
                           )}
                         </div>
 
                         <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#ff2a5f] via-fuchsia-500 to-cyan-400 transition-all"
-                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full bg-gradient-to-r ${palette.barClass} transition-all`}
+                            style={{ width: `${Math.max(pct, savedCount > 0 ? 8 : 0)}%` }}
                           />
                         </div>
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
@@ -1610,7 +2024,7 @@ export function SubjectsWorkspace({
         )}
 
         {/* ================================================================ */}
-        {/* SCREEN 4: CHAPTER LEARNING WORKSPACE (7 SECTIONS + 3 ACTIONS)    */}
+        {/* SCREEN 4: CHAPTER LEARNING WORKSPACE (7 SECTIONS + QUIZ BUTTON)  */}
         {/* ================================================================ */}
         {step === 'chapter_workspace' && (
           <div className="space-y-4">
@@ -1646,29 +2060,29 @@ export function SubjectsWorkspace({
               </div>
             ) : bundle ? (
               <>
-                {/* Complete Study Package Hero Card (matches mockup) */}
-                <div className="subjects-hero-card rounded-3xl p-4 sm:p-5">
+                {/* Complete Study Package Hero Card */}
+                <div className="rounded-3xl border border-cyan-400/40 bg-gradient-to-br from-[#0e1b3d]/95 via-[#1c0f3b]/95 to-[#2f0a2b]/95 p-4 shadow-[0_12px_34px_rgba(34,211,238,0.18)] sm:p-5">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="flex items-start gap-3.5">
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-fuchsia-300/35 bg-gradient-to-br from-fuchsia-500/30 to-rose-600/35 shadow-[0_0_24px_rgba(236,72,153,0.3)]">
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-cyan-300/50 bg-gradient-to-br from-cyan-500/35 via-fuchsia-500/30 to-rose-600/35 shadow-[0_0_24px_rgba(34,211,238,0.3)]">
                         <BookOpen className="h-6 w-6 text-white" />
                       </div>
                       <div className="min-w-0">
-                        <h2 className="font-display text-base font-extrabold text-white sm:text-lg">
+                        <h2 className="bg-gradient-to-r from-cyan-200 via-white to-amber-200 bg-clip-text font-display text-base font-extrabold text-transparent sm:text-lg">
                           Complete Study Package
                         </h2>
-                        <p className="mt-0.5 text-xs text-indigo-100/80">
+                        <p className="mt-0.5 text-xs text-indigo-100/85">
                           {bundle.chapter.textbookReference}
                         </p>
-                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold">
-                          <span className="text-fuchsia-200">
+                        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                          <span className="rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-2 py-0.5 text-cyan-200">
                             {bundle.progress.savedSections}/7 Sections Saved
                           </span>
-                          <span className="text-emerald-300">
+                          <span className="rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-emerald-200">
                             {bundle.progress.verifiedSections}/7 Verified
                           </span>
                           {hasActiveBackgroundWork && (
-                            <span className="inline-flex items-center gap-1 text-cyan-300">
+                            <span className="inline-flex items-center gap-1 text-amber-300">
                               <Loader2 className="h-3 w-3 animate-spin" />
                               Generating progressively...
                             </span>
@@ -1694,7 +2108,7 @@ export function SubjectsWorkspace({
                           type="button"
                           disabled={batchStarting || hasActiveBackgroundWork}
                           onClick={() => void handleStartBatchGenerate(false)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#ff2a5f] via-[#e11d48] to-[#9333ea] px-4 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_22px_rgba(236,72,153,0.42)] transition hover:brightness-110 disabled:opacity-60"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#0ea5e9] via-[#9333ea] to-[#ff2a5f] px-4 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_22px_rgba(236,72,153,0.42)] transition hover:brightness-110 disabled:opacity-60"
                         >
                           {batchStarting || hasActiveBackgroundWork ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1713,18 +2127,18 @@ export function SubjectsWorkspace({
                     </div>
                   </div>
 
-                  {/* Progress bar */}
+                  {/* Rainbow Progress bar */}
                   <div className="mt-3.5 h-2 w-full overflow-hidden rounded-full bg-white/10">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-[#ff2a5f] via-fuchsia-500 to-emerald-400 transition-all duration-500"
+                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-emerald-400 via-amber-400 to-rose-500 transition-all duration-500"
                       style={{ width: `${bundle.progress.completionPercent}%` }}
                     />
                   </div>
                 </div>
 
-                {/* 7 Independently Accessible Learning Sections */}
-                <div className="overflow-hidden rounded-3xl border border-purple-400/25 bg-[#120b2c]/95 divide-y divide-purple-400/15">
-                  {LEARNING_SECTIONS_ORDER.map((sectionType) => {
+                {/* 7 Independently Accessible Learning Sections — Each Styled in Its Own Distinct Vibrant Color Card */}
+                <div className="space-y-2.5">
+                  {LEARNING_SECTIONS_ORDER.map((sectionType, idx) => {
                     const meta = LEARNING_SECTION_META[sectionType];
                     const rec = bundle.sections[sectionType];
                     const isBusy =
@@ -1736,11 +2150,12 @@ export function SubjectsWorkspace({
                       busySectionType === sectionType ? 'GENERATING' : rec.status
                     );
                     const hasContent = Boolean(rec.content && rec.content.trim().length > 0);
+                    const palette = getVibrantPaletteByAccentOrIndex(meta.accent, idx);
 
                     return (
                       <div
                         key={sectionType}
-                        className="group flex items-center gap-3 px-4 py-3.5 transition-colors hover:bg-purple-500/10"
+                        className={`group flex items-center gap-3 rounded-2xl border px-4 py-3.5 transition-all hover:scale-[1.006] ${palette.cardClass}`}
                       >
                         <button
                           type="button"
@@ -1748,7 +2163,7 @@ export function SubjectsWorkspace({
                           className="flex min-w-0 flex-1 items-center gap-3.5 text-left"
                         >
                           <div
-                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${getSectionAccentClasses(meta.accent)}`}
+                            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border ${palette.badgeClass}`}
                           >
                             {isBusy ? (
                               <Loader2 className="h-5 w-5 animate-spin" />
@@ -1759,25 +2174,29 @@ export function SubjectsWorkspace({
 
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
-                              <span className="truncate font-display text-sm font-bold text-white sm:text-base">
+                              <span
+                                className={`truncate font-display text-sm font-extrabold sm:text-base ${palette.titleAccentClass}`}
+                              >
                                 {meta.order}. {meta.title}
                               </span>
                             </div>
-                            <p className="mt-0.5 truncate text-[11px] text-indigo-200/70">
-                              {rec.errorMessage && rec.status === 'FAILED'
-                                ? rec.errorMessage
-                                : meta.subtitle}
-                            </p>
-                            <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] font-semibold">
+                            {rec.errorMessage && rec.status === 'FAILED' && (
+                              <p className="mt-0.5 truncate text-[11px] text-rose-200/90">
+                                {rec.errorMessage}
+                              </p>
+                            )}
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] font-bold">
                               <span className="inline-flex items-center gap-1">
                                 <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} />
                                 <span className={statusMeta.textClass}>{statusMeta.label}</span>
                               </span>
                               {rec.modelLabel && hasContent && (
-                                <span className="text-indigo-300/60">· {rec.modelLabel}</span>
+                                <span className={`rounded border px-1.5 py-0.2 ${palette.pillClass}`}>
+                                  {rec.modelLabel}
+                                </span>
                               )}
                               {rec.version > 0 && (
-                                <span className="text-indigo-300/60">· v{rec.version}</span>
+                                <span className="text-indigo-200/70">· v{rec.version}</span>
                               )}
                             </div>
                           </div>
@@ -1799,7 +2218,7 @@ export function SubjectsWorkspace({
                               type="button"
                               disabled={Boolean(busySectionType)}
                               onClick={() => void handleGenerateSingleSection(sectionType, false)}
-                              className="inline-flex items-center gap-1 rounded-xl border border-fuchsia-400/40 bg-fuchsia-600/25 px-2.5 py-1.5 text-[11px] font-bold text-fuchsia-100 hover:bg-fuchsia-600/40 disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded-xl border border-cyan-300/50 bg-gradient-to-r from-cyan-500/30 to-fuchsia-500/30 px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:brightness-110 disabled:opacity-50"
                             >
                               <Sparkles className="h-3 w-3" />
                               <span>Generate</span>
@@ -1810,7 +2229,7 @@ export function SubjectsWorkspace({
                             type="button"
                             onClick={() => handleOpenSectionDetail(sectionType)}
                             aria-label={`Open ${meta.title}`}
-                            className="flex h-8 w-8 items-center justify-center rounded-lg text-indigo-200/70 transition hover:bg-white/10 hover:text-white"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg text-white/75 transition hover:bg-white/10 hover:text-white"
                           >
                             <ChevronRight className="h-4 w-4" />
                           </button>
@@ -1818,25 +2237,36 @@ export function SubjectsWorkspace({
                       </div>
                     );
                   })}
+
+                  {/* LEVEL 3 GLOBAL QUIZ BUTTON — BELOW ALL 7 SECTIONS (Section 8: Chapter QUIZ) */}
+                  {renderHierarchyQuizButton({
+                    level: 'chapter',
+                    title: `Ch ${bundle.chapter.chapterNumber}: ${bundle.chapter.name} · Quizzes`,
+                    subtitle: `Global 50+ question quizzes saved for Chapter ${bundle.chapter.chapterNumber} (${bundle.chapter.name})`,
+                    subjectId: bundle.subject.id,
+                    partId: bundle.part?.id ?? null,
+                    chapterId: bundle.chapter.id,
+                    matchingQuizzes: chapterLevelQuizzes,
+                  })}
                 </div>
 
                 {/* Syllabus Topics & Official Source Reference */}
-                <div className="rounded-2xl border border-purple-400/20 bg-[#130c2e]/85 p-4">
-                  <p className="text-[11px] font-bold tracking-wider text-fuchsia-300/85 uppercase">
-                    Verified Syllabus Topics ({bundle.chapter.syllabusTopics.length})
+                <div className="rounded-2xl border border-cyan-400/30 bg-gradient-to-br from-[#101738]/90 to-[#1a0d33]/90 p-4">
+                  <p className="bg-gradient-to-r from-cyan-300 via-emerald-300 to-amber-300 bg-clip-text text-[11px] font-black tracking-wider text-transparent uppercase">
+                    Verified Syllabus Topics ({bundle.chapter.syllabusTopics.length} · 100% Covered in Full Explanation)
                   </p>
                   <ul className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                     {bundle.chapter.syllabusTopics.map((topic, idx) => (
                       <li
                         key={idx}
-                        className="flex items-start gap-2 text-xs text-indigo-100/85"
+                        className="flex items-start gap-2 text-xs text-indigo-100/90"
                       >
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fuchsia-400" />
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
                         <span>{topic}</span>
                       </li>
                     ))}
                   </ul>
-                  <p className="mt-3 border-t border-purple-400/15 pt-2.5 text-[11px] text-indigo-200/65">
+                  <p className="mt-3 border-t border-cyan-400/20 pt-2.5 text-[11px] text-indigo-200/75">
                     Official Reference: {bundle.chapter.textbookReference} · {bundle.board.name}
                   </p>
                 </div>
@@ -2060,9 +2490,16 @@ export function SubjectsWorkspace({
                   </p>
                 </div>
               ) : activeSectionRecord.content.trim().length > 0 ? (
-                <div className="subjects-prose text-sm leading-relaxed text-slate-100">
-                  <RichAiText content={activeSectionRecord.content} />
-                </div>
+                isV3SectionContent(activeSectionRecord.content) ? (
+                  <SubjectV3SectionRenderer
+                    content={activeSectionRecord.content}
+                    isPredictedSection={activeSectionType === 'predicted_questions'}
+                  />
+                ) : (
+                  <div className="subjects-prose text-sm leading-relaxed text-slate-100">
+                    <RichAiText content={activeSectionRecord.content} />
+                  </div>
+                )
               ) : (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
                   <AlertCircle className="h-8 w-8 text-fuchsia-300/70" />
@@ -2132,6 +2569,8 @@ export function SubjectsWorkspace({
             <button
               type="button"
               onClick={() => {
+                setQuizTargetLevel('chapter');
+                setQuizCount(50);
                 setQuizError(null);
                 setQuizModalOpen(true);
               }}
@@ -2180,13 +2619,165 @@ export function SubjectsWorkspace({
       )}
 
       {/* ================================================================== */}
-      {/* MAKE QUIZ MODAL (CHAPTER-GROUNDED QUIZ BUILDER)                    */}
+      {/* HIERARCHICAL GLOBAL QUIZ LIST MODAL (SUBJECT / SUB-SUBJECT / CH)   */}
       {/* ================================================================== */}
-      {quizModalOpen && bundle && (
+      {quizListModalTarget && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Make Chapter Quiz"
+          aria-label={quizListModalTarget.title}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setQuizListModalTarget(null);
+          }}
+        >
+          <div className="flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-amber-300/50 bg-gradient-to-b from-[#1e0d38] via-[#140c2e] to-[#0a081e] text-white shadow-[0_16px_48px_rgba(245,158,11,0.3)]">
+            <div className="flex items-start justify-between gap-3 border-b border-amber-400/25 px-5 py-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="rounded-lg border border-amber-300/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-black tracking-wider text-amber-200 uppercase">
+                    {quizListModalTarget.level === 'subject'
+                      ? 'Whole Subject Quiz Bank'
+                      : quizListModalTarget.level === 'part'
+                        ? 'Sub-Subject Quiz Bank'
+                        : 'Chapter Quiz Bank'}
+                  </span>
+                  <span className="rounded-lg border border-cyan-300/45 bg-cyan-500/20 px-2 py-0.5 text-[10px] font-extrabold text-cyan-200">
+                    Global 50+ Shared
+                  </span>
+                </div>
+                <h3 className="mt-1.5 truncate font-display text-base font-extrabold text-white sm:text-lg">
+                  {quizListModalTarget.title}
+                </h3>
+                <p className="mt-0.5 text-xs text-indigo-200/80">
+                  {quizListModalTarget.subtitle}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuizListModalTarget(null)}
+                aria-label="Close quiz list modal"
+                className="rounded-xl p-1.5 text-indigo-200/75 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
+              {activeModalQuizList.length === 0 ? (
+                <div className="rounded-2xl border border-amber-400/25 bg-white/5 px-5 py-8 text-center">
+                  <FileCheck2 className="mx-auto h-8 w-8 text-amber-300/75" />
+                  <p className="mt-2.5 font-display text-sm font-extrabold text-white">
+                    No Saved Quizzes Yet for This {quizListModalTarget.level === 'subject' ? 'Subject' : quizListModalTarget.level === 'part' ? 'Sub-Subject' : 'Chapter'}
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-indigo-200/75">
+                    Any quiz created anywhere in the app for this {quizListModalTarget.level} automatically saves here and shares globally (50+ questions) with all students!
+                  </p>
+                </div>
+              ) : (
+                activeModalQuizList.map((q, qIdx) => {
+                  const palette = VIBRANT_CARD_PALETTES[qIdx % VIBRANT_CARD_PALETTES.length];
+                  const isGlobal50 = q.questions.length >= 50;
+                  const cleanSummary = stripCurriculumScopeTag(q.sourceSummary);
+                  return (
+                    <div
+                      key={q.id}
+                      onClick={() => {
+                        setQuizListModalTarget(null);
+                        if (onPlayQuiz) {
+                          onPlayQuiz(q.id);
+                        } else {
+                          onQuizGenerated(q, { openImmediately: true });
+                        }
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setQuizListModalTarget(null);
+                          if (onPlayQuiz) {
+                            onPlayQuiz(q.id);
+                          } else {
+                            onQuizGenerated(q, { openImmediately: true });
+                          }
+                        }
+                      }}
+                      className={`group flex cursor-pointer items-center justify-between gap-3 rounded-2xl border p-3.5 transition-all hover:scale-[1.006] ${palette.cardClass}`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`rounded-md border px-2 py-0.5 text-[10px] font-extrabold ${palette.pillClass}`}>
+                            {q.questions.length} Qs
+                          </span>
+                          {isGlobal50 && (
+                            <span className="rounded-md border border-amber-300/50 bg-amber-400/20 px-2 py-0.5 text-[10px] font-extrabold text-amber-200">
+                              Global Shared (50+)
+                            </span>
+                          )}
+                          {q.bestScorePercent !== null && (
+                            <span className="rounded-md border border-emerald-300/45 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-extrabold text-emerald-200">
+                              Best: {q.bestScorePercent}%
+                            </span>
+                          )}
+                        </div>
+                        <p className={`mt-1 truncate font-display text-sm font-extrabold ${palette.titleAccentClass}`}>
+                          {q.title}
+                        </p>
+                        <p className="mt-0.5 truncate text-[11px] text-slate-200/75">
+                          {q.authorName ? `By ${q.authorName} · ` : ''}
+                          {cleanSummary || q.subject}
+                        </p>
+                      </div>
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-amber-300/50 bg-gradient-to-r from-amber-500/35 to-rose-500/35 px-3 py-2 text-xs font-extrabold text-white shadow-[0_0_14px_rgba(245,158,11,0.3)] group-hover:brightness-110">
+                        <span>Start Quiz</span>
+                        <ChevronRight className="h-4 w-4" />
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="border-t border-amber-400/25 bg-[#120926]/95 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetLevel = quizListModalTarget.level;
+                  setQuizListModalTarget(null);
+                  setQuizTargetLevel(targetLevel);
+                  setQuizCount(50);
+                  setQuizError(null);
+                  setQuizModalOpen(true);
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-2xl border border-amber-300/60 bg-gradient-to-r from-[#d97706] via-[#e11d48] to-[#9333ea] py-3 text-xs font-black tracking-wide text-white uppercase shadow-[0_8px_24px_rgba(225,29,72,0.45)] transition hover:brightness-110 sm:text-sm"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>
+                  + Make New 50+ Question Global Quiz (
+                  {quizListModalTarget.level === 'subject'
+                    ? selectedSubject?.displayName || 'Subject'
+                    : quizListModalTarget.level === 'part'
+                      ? selectedPart?.displayName || 'Sub-Subject'
+                      : bundle
+                        ? `Ch ${bundle.chapter.chapterNumber}`
+                        : 'Chapter'}
+                  )
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* MAKE QUIZ MODAL (SUBJECT / SUB-SUBJECT / CHAPTER QUIZ BUILDER)     */}
+      {/* ================================================================== */}
+      {quizModalOpen && selectedSubject && (quizTargetLevel !== 'chapter' || bundle) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Make Quiz"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
           onClick={(e) => {
             if (e.target === e.currentTarget && !quizBusy) setQuizModalOpen(false);
@@ -2196,10 +2787,20 @@ export function SubjectsWorkspace({
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h3 className="font-display text-lg font-extrabold text-white">
-                  Make Chapter Quiz
+                  {quizTargetLevel === 'subject'
+                    ? `Make ${selectedSubject.displayName} Full Quiz`
+                    : quizTargetLevel === 'part' && selectedPart
+                      ? `Make ${selectedPart.displayName} Quiz`
+                      : 'Make Chapter Quiz'}
                 </h3>
                 <p className="mt-0.5 text-xs text-indigo-200/75">
-                  Ch {bundle.chapter.chapterNumber}: {bundle.chapter.name} ({bundle.progress.savedSections}/7 stored sections used)
+                  {quizTargetLevel === 'subject'
+                    ? `Covers all chapters of ${selectedSubject.displayName} · Auto-saved to Subject QUIZ button`
+                    : quizTargetLevel === 'part' && selectedPart
+                      ? `Covers all ${selectedPart.chapters.length} chapters of ${selectedPart.displayName} · Auto-saved to ${selectedPart.displayName} QUIZ button`
+                      : bundle
+                        ? `Ch ${bundle.chapter.chapterNumber}: ${bundle.chapter.name} (${bundle.progress.savedSections}/7 stored sections used)`
+                        : ''}
                 </p>
               </div>
               <button
@@ -2255,7 +2856,7 @@ export function SubjectsWorkspace({
                       ['easy', 'Easy'],
                       ['medium', 'Medium'],
                       ['hard', 'Hard'],
-                      ['board_exam', `${bundle.board.shortName} Board Exam`],
+                      ['board_exam', `${boardDef.shortName} Board Exam`],
                     ] as Array<[ChapterQuizDifficulty, string]>
                   ).map(([val, label]) => (
                     <button
@@ -2282,7 +2883,7 @@ export function SubjectsWorkspace({
                       Number of Questions
                     </p>
                     <span className="rounded-md bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-200">
-                      {quizCount} Qs {quizCount >= 50 ? '· Auto-Shareable (50+)' : ''}
+                      {quizCount} Qs {quizCount >= 50 ? '· Auto-Shared Globally (50+)' : ''}
                     </span>
                   </div>
                   <div className="grid grid-cols-5 gap-1.5">
@@ -2356,7 +2957,7 @@ export function SubjectsWorkspace({
                 {quizBusy ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>Generating Quiz & Saving to My Quizzes...</span>
+                    <span>Generating Quiz & Sharing Globally...</span>
                   </>
                 ) : (
                   <>

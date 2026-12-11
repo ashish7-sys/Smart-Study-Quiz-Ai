@@ -4,12 +4,15 @@ import {
   Bell,
   BookOpen,
   Camera,
+  Check,
   CheckCircle2,
   ChevronRight,
   Cloud,
   Download,
+  GraduationCap,
   LogOut,
   Moon,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Scan,
@@ -19,6 +22,14 @@ import {
   Sun,
   User,
 } from 'lucide-react';
+import {
+  CLASS_DEFINITIONS,
+  doesClassRequireBoard,
+  formatProfileClassAndBoard,
+  parseProfileClassAndBoard,
+  PROFILE_BOARD_PRESETS,
+} from '../data/subjectsSyllabus';
+import { api } from '../services/api';
 import type { AppSettings, StudyProfileStats } from '../types';
 import {
   isNativeHinataAssistantAvailable,
@@ -71,12 +82,14 @@ export function SettingsView({
   onCheckForUpdates,
 }: SettingsViewProps) {
   const isNative = isNativeHinataAssistantAvailable();
+  const initialParsed = parseProfileClassAndBoard(stats?.studentClass);
   const [nameInput, setNameInput] = useState(
     () => stats?.userName?.trim() || cloudUser?.displayName?.trim() || 'Student'
   );
-  const [classInput, setClassInput] = useState(
-    () => stats?.studentClass?.trim() || 'Class 10 (Board Exam)'
-  );
+  const [selectedClassId, setSelectedClassId] = useState<string>(initialParsed.classId);
+  const [customClassInput, setCustomClassInput] = useState<string>(initialParsed.customClassInput);
+  const [selectedBoardKey, setSelectedBoardKey] = useState<string>(initialParsed.boardKey);
+  const [customBoardInput, setCustomBoardInput] = useState<string>(initialParsed.customBoardInput);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [savingName, setSavingName] = useState(false);
@@ -91,9 +104,19 @@ export function SettingsView({
       setNameInput(stats.userName.trim());
     }
     if (stats?.studentClass?.trim()) {
-      setClassInput(stats.studentClass.trim());
+      const parsed = parseProfileClassAndBoard(stats.studentClass.trim());
+      setSelectedClassId(parsed.classId);
+      setCustomClassInput(parsed.customClassInput);
+      setSelectedBoardKey(parsed.boardKey);
+      setCustomBoardInput(parsed.customBoardInput);
     }
   }, [stats?.userName, stats?.studentClass]);
+
+  const activeClassDef = CLASS_DEFINITIONS.find((c) => c.id === selectedClassId);
+  const requiresBoard = doesClassRequireBoard(
+    selectedClassId,
+    selectedClassId === 'other' ? customClassInput : activeClassDef?.label
+  );
 
   const refreshAssistantStatus = useCallback(async () => {
     if (!isNative) return;
@@ -124,12 +147,32 @@ export function SettingsView({
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = nameInput.trim();
-    const trimmedClass = classInput.trim();
     if (!trimmed) return;
+    if (selectedClassId === 'other' && customClassInput.trim().length < 2) {
+      setErrorMessage('Please enter your custom class or exam name.');
+      return;
+    }
+    if (requiresBoard && selectedBoardKey === 'other' && customBoardInput.trim().length < 2) {
+      setErrorMessage('Please enter your custom board name.');
+      return;
+    }
+
+    const formatted = formatProfileClassAndBoard({
+      classId: selectedClassId,
+      customClassInput,
+      boardKey: selectedBoardKey,
+      customBoardInput,
+    });
+
     setSavingName(true);
     try {
-      await onUpdateUserProfile(trimmed, trimmedClass);
-      flashStatus('Profile name & class updated successfully.');
+      await api.saveSubjectsPreference({
+        classId: formatted.resolvedClassId,
+        classLabel: formatted.resolvedClassLabel,
+        boardId: formatted.resolvedBoardId,
+      });
+      await onUpdateUserProfile(trimmed, formatted.formattedStudentClass);
+      flashStatus(`Profile saved: ${trimmed} · ${formatted.formattedStudentClass}`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to update profile.');
     } finally {
@@ -234,7 +277,7 @@ export function SettingsView({
                   Student Profile
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-indigo-200/75">
-                  Personalizes your AI explanations, syllabus priority &amp; certificates
+                  AI automatically knows your Name, Class{requiresBoard ? ' & Board' : ''} everywhere in the app
                 </p>
               </div>
             </div>
@@ -248,41 +291,135 @@ export function SettingsView({
           </div>
 
           <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-4">
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-purple-500/20 dark:bg-[#0d0a26]/90">
-                <label
-                  htmlFor="settings-name-input"
-                  className="mb-1.5 block text-[11px] font-bold tracking-wide text-slate-500 uppercase dark:text-cyan-300/85"
+            {/* Display Name */}
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]/90">
+              <label
+                htmlFor="settings-name-input"
+                className="mb-1.5 block text-[11px] font-bold tracking-wide text-slate-500 uppercase dark:text-cyan-300/85"
+              >
+                Display Name
+              </label>
+              <input
+                id="settings-name-input"
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Enter your name"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#15103a] dark:text-white"
+              />
+            </div>
+
+            {/* Separate Class / Target Exam Selector */}
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]/90">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-500 uppercase dark:text-cyan-300/85">
+                  <GraduationCap className="h-3.5 w-3.5" />
+                  <span>Class / Exam Track</span>
+                </span>
+                <span className="text-[11px] font-semibold text-purple-600 dark:text-fuchsia-300">
+                  {selectedClassId === 'other'
+                    ? customClassInput || 'Custom'
+                    : activeClassDef?.label}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+                {CLASS_DEFINITIONS.map((cls) => {
+                  const active = selectedClassId === cls.id;
+                  return (
+                    <button
+                      key={cls.id}
+                      type="button"
+                      onClick={() => setSelectedClassId(cls.id)}
+                      className={`rounded-xl px-2.5 py-2 text-center text-xs font-bold transition-all ${
+                        active
+                          ? 'bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white shadow-[0_4px_14px_rgba(168,85,247,0.4)]'
+                          : 'border border-slate-200 bg-white text-slate-700 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#15103a] dark:text-indigo-100'
+                      }`}
+                    >
+                      {cls.shortLabel}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setSelectedClassId('other')}
+                  className={`inline-flex items-center justify-center gap-1 rounded-xl px-2.5 py-2 text-xs font-bold transition-all ${
+                    selectedClassId === 'other'
+                      ? 'bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white shadow-[0_4px_14px_rgba(168,85,247,0.4)]'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#15103a] dark:text-indigo-100'
+                  }`}
                 >
-                  Display Name
-                </label>
-                <input
-                  id="settings-name-input"
-                  type="text"
-                  value={nameInput}
-                  onChange={(e) => setNameInput(e.target.value)}
-                  placeholder="Enter your name"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#15103a] dark:text-white"
-                />
+                  <Pencil className="h-3 w-3" />
+                  <span>Other</span>
+                </button>
               </div>
 
-              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-purple-500/20 dark:bg-[#0d0a26]/90">
-                <label
-                  htmlFor="settings-class-input"
-                  className="mb-1.5 block text-[11px] font-bold tracking-wide text-slate-500 uppercase dark:text-cyan-300/85"
-                >
-                  Class / Board / Target Exam
-                </label>
+              {selectedClassId === 'other' && (
                 <input
-                  id="settings-class-input"
                   type="text"
-                  value={classInput}
-                  onChange={(e) => setClassInput(e.target.value)}
-                  placeholder="e.g., Class 10 (Bihar Board)"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#15103a] dark:text-white"
+                  maxLength={48}
+                  value={customClassInput}
+                  onChange={(e) => setCustomClassInput(e.target.value)}
+                  placeholder="Enter custom class or exam (e.g., NEET UG, B.Sc, Diploma)"
+                  className="mt-2.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#15103a] dark:text-white"
                 />
-              </div>
+              )}
             </div>
+
+            {/* Separate Education Board Selector — Automatically Hidden when JEE / Competitive Track is Selected */}
+            {requiresBoard ? (
+              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]/90">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-500 uppercase dark:text-cyan-300/85">
+                    <BookOpen className="h-3.5 w-3.5" />
+                    <span>Education Board</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-fuchsia-600 dark:text-fuchsia-300">
+                    {selectedBoardKey === 'other'
+                      ? customBoardInput || 'Custom Board'
+                      : PROFILE_BOARD_PRESETS.find((b) => b.key === selectedBoardKey)?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {PROFILE_BOARD_PRESETS.map((b) => {
+                    const active = selectedBoardKey === b.key;
+                    return (
+                      <button
+                        key={b.key}
+                        type="button"
+                        onClick={() => setSelectedBoardKey(b.key)}
+                        className={`flex items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs font-bold transition-all ${
+                          active
+                            ? 'bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white shadow-[0_4px_14px_rgba(217,70,239,0.4)]'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:border-purple-400 dark:border-purple-500/25 dark:bg-[#15103a] dark:text-indigo-100'
+                        }`}
+                      >
+                        <span className="truncate">{b.shortLabel}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedBoardKey === 'other' && (
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={customBoardInput}
+                    onChange={(e) => setCustomBoardInput(e.target.value)}
+                    placeholder="Enter your Board name (e.g., MP Board, RBSE, JAC)"
+                    className="mt-2.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-900 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#15103a] dark:text-white"
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5 rounded-2xl border border-cyan-500/30 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-800 dark:text-cyan-200">
+                <Sparkles className="h-4 w-4 shrink-0 text-cyan-500" />
+                <span>
+                  <strong>IIT-JEE Bilingual Track Selected:</strong> Board selection is automatically hidden because JEE Main &amp; JEE Advance use a unified national syllabus in Hindi + English together.
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex items-center gap-2">

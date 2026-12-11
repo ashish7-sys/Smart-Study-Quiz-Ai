@@ -39,6 +39,7 @@ export interface StreamChatInput {
   chapterContext?: ChapterAiContext | null;
   userName?: string | null;
   studentClass?: string | null;
+  pastChatsMemory?: string | null;
   systemInstruction?: string;
   signal?: AbortSignal;
   onChunk: (deltaText: string) => void;
@@ -115,12 +116,23 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 function buildDefaultStreamSystemInstruction(input: {
   userName?: string | null;
   studentClass?: string | null;
+  pastChatsMemory?: string | null;
   chapterContext?: ChapterAiContext | null;
 }): string {
   const studentLabel = input.userName?.trim() || 'Student';
   const classLine = input.studentClass?.trim()
-    ? `Student Class / Board: ${input.studentClass.trim()}.`
-    : 'Student Class / Board: Class 10 (Indian Board & NCERT standard).';
+    ? `Student Saved Profile Class & Board / Exam Track: ${input.studentClass.trim()}.`
+    : 'Student Saved Profile Class & Board / Exam Track: Class 10th BSEB (Bihar Board) / NCERT standard.';
+
+  const memoryBlock =
+    input.pastChatsMemory && input.pastChatsMemory.trim().length > 0
+      ? [
+          'PAST CHATS MEMORY (REMEMBER PREVIOUS CONVERSATIONS WITH THIS STUDENT):',
+          '- You have lightweight memory of the student’s previous chat sessions below.',
+          '- Naturally remember what topics, subjects, chapters, or doubts the student discussed earlier, and recall past chat history smoothly whenever relevant.',
+          input.pastChatsMemory.trim().slice(0, 3500),
+        ].join('\n')
+      : '';
 
   const chapterBlock = input.chapterContext
     ? [
@@ -143,11 +155,15 @@ function buildDefaultStreamSystemInstruction(input: {
 
   return [
     `You are StudyQuiz AI Tutor helping ${studentLabel}. ${classLine}`,
+    'PROFILE AWARENESS RULE (CRITICAL — NEVER ASK WHICH CLASS OR BOARD):',
+    '- You ALREADY know the student’s Name, Class, and Board/Track from their profile above.',
+    '- When the student asks a question or requests a quiz/explanation (e.g. "science ka quiz banao", "physics samjhao") WITHOUT specifying a class or board, NEVER ask them which class or board they are in — immediately answer using their saved Profile Class & Board!',
     chapterBlock,
+    memoryBlock,
     'RESPONSE STYLE & FORMATTING:',
     '- Give clear, accurate, well-structured answers in the exact language/script the student uses (Hindi Devanagari, Hinglish, or English).',
     '- Use clean Markdown headings (##, ###), bullet points, **bold** key terms, ==highlighted formulas/rules==, __underlined definitions__, and semantic color/glow tags ({{green:correct}}, {{glow-green:top verdict}}, {{red:trap/warning}}, {{glow-red:alert}}, {{cyan:concept}}, {{glow-cyan:key term}}, {{gold:important}}, {{purple:chapter/author}}, {{formula:equation}}, {{quote:poem/line}}) where helpful without overusing them. Never output raw HTML tags like <mark>, <u>, <b>, or <span>.',
-    '- When a physics ray diagram, circuit, geometry figure, or biological schematic helps explain the concept, you may embed a clean, self-contained inline <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 320" width="100%" height="auto"> diagram with dark canvas fill="#0f172a".',
+    '- When a physics ray diagram, circuit, geometry figure, or biological schematic helps explain the concept, you may embed a clean, self-contained inline <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 320" width="100%" height="auto"> diagram with a clean bright light textbook canvas fill="#F8FAFC" and high-contrast strokes/labels (#0F172A, #1D4ED8, #DC2626, #047857, #7C3AED, #D97706).',
     '- If the student attaches photos or an ATTACHED IMAGES CONTEXT block, read all extracted image items carefully in order, independently verify every question against NCERT/BSEB textbooks, and answer directly without echoing internal delimiters.',
   ]
     .filter(Boolean)
@@ -216,6 +232,7 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
       : buildDefaultStreamSystemInstruction({
           userName: input.userName,
           studentClass: input.studentClass,
+          pastChatsMemory: input.pastChatsMemory,
           chapterContext: input.chapterContext,
         });
 

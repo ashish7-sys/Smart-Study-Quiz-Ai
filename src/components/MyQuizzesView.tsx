@@ -177,20 +177,10 @@ export function MyQuizzesView({
       setJoinError('Enter a challenge code (e.g. SQ-7K9P2M) or paste a challenge link.');
       return;
     }
-    let code = raw;
-    try {
-      if (raw.includes('challenge=')) {
-        const match = raw.match(/[?&]challenge=([A-Za-z0-9-]+)/i);
-        if (match?.[1]) code = match[1];
-      }
-    } catch {
-      // Fall back to raw code
-    }
-    code = code.trim().toUpperCase();
     setJoinLoading(true);
     setJoinError(null);
     try {
-      const challenge = await api.getFriendChallenge(code);
+      const challenge = await api.getFriendChallenge(raw);
       setJoinOpen(false);
       setJoinInput('');
       onOpenFriendChallenge(challenge);

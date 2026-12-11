@@ -80,7 +80,6 @@ import { MyQuizzesView } from './components/MyQuizzesView';
 import {
   getTrackedBackgroundJobs,
   loadChatSessions,
-  loadPersistedChatMessages,
   markBackgroundJobApplied,
   onBackgroundJobCompleted,
   saveCachedFullExplain,
@@ -101,6 +100,7 @@ import {
   type QuantumThemeKey,
 } from './components/QuantumTransitionOverlay';
 import ProfileAvatar from './components/ProfileAvatar';
+import { attachCurriculumScopeToQuiz } from './utils/quizCurriculumMatcher';
 
 const QUANTUM_DURATION_MS = 2000;
 const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
@@ -417,15 +417,16 @@ function StudyQuizMainApp() {
 
     let cancelled = false;
     void api
-      .getFriendChallenge(challengeCode)
+      .getFriendChallenge(window.location.search || challengeCode)
       .then((challenge) => {
         if (cancelled) return;
         setActiveChallenge(challenge);
         setEphemeralWeakQuiz(challenge.quiz);
         setSkippedAuthThisSession(true);
         setActiveTab('quiz');
-        // Remove ?challenge= from URL cleanly without page reload
+        // Remove ?challenge= and &sqc= from URL cleanly without page reload
         params.delete('challenge');
+        params.delete('sqc');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
         window.history.replaceState({}, '', nextUrl);
@@ -477,17 +478,12 @@ function StudyQuizMainApp() {
   const [queue, setQueue] = useState<ExtractionQueueItem[]>([]);
 
   // Gemini-style AI Study Chat state + multi-session Old Chats History (persisted per user!)
+  // Always open a fresh New Chat when the app starts/reopens while keeping all previous chats in the History drawer!
   const [chatSessions, setChatSessions] = useState<AiChatSession[]>(() =>
     loadChatSessions(initialBootstrap.session?.uid || 'guest')
   );
-  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(() => {
-    const initial = loadChatSessions(initialBootstrap.session?.uid || 'guest');
-    return initial[0]?.id ?? null;
-  });
-  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>(() => {
-    const initial = loadChatSessions(initialBootstrap.session?.uid || 'guest');
-    return initial[0]?.messages ?? loadPersistedChatMessages(initialBootstrap.session?.uid || 'guest');
-  });
+  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
 
   // Sync persisted chat history & background job scope whenever active user scope changes
   useEffect(() => {
@@ -495,21 +491,16 @@ function StudyQuizMainApp() {
     setBackgroundJobUserScope(effectiveUid);
     const loadedSessions = loadChatSessions(scope);
     setChatSessions(loadedSessions);
-    if (loadedSessions.length > 0) {
-      setActiveChatSessionId(loadedSessions[0].id);
-      setChatMessages(loadedSessions[0].messages);
-    } else {
-      setActiveChatSessionId(null);
-      setChatMessages([]);
-    }
+    setActiveChatSessionId(null);
+    setChatMessages([]);
     void syncBackgroundJobsNow();
   }, [effectiveUid]);
 
   // Keep active chat session synchronized into Old Chats History whenever messages change
   useEffect(() => {
     const scope = effectiveUid || 'guest';
-    savePersistedChatMessages(scope, chatMessages);
     if (chatMessages.length === 0) return;
+    savePersistedChatMessages(scope, chatMessages);
 
     const nowIso = new Date().toISOString();
     const targetId =
@@ -629,6 +620,11 @@ function StudyQuizMainApp() {
     mimeType: 'image/jpeg' | 'image/png';
     autoOpenCropper?: boolean;
   } | null>(null);
+  const [pendingAiChatHandoff, setPendingAiChatHandoff] = useState<{
+    id: string;
+    prompt: string;
+    images: CapturedImagePayload[];
+  } | null>(null);
 
   // Sync backend URL on Android APK mount
   useEffect(() => {
@@ -673,12 +669,67 @@ function StudyQuizMainApp() {
     };
   }, [bootSplashGone]);
 
+  const openAiChatWithHandoffRef = useRef<
+    (
+      prompt: string,
+      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>
+    ) => void
+  >(() => {});
+
+  const handleOpenAiChatWithHandoff = useCallback(
+    (
+      prompt: string,
+      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>
+    ) => {
+      const cleanPrompt = (prompt || '').trim();
+      const mappedImages: CapturedImagePayload[] = (images || [])
+        .filter((img) => img && typeof img.data === 'string' && img.data.trim().length > 10)
+        .slice(0, 10)
+        .map((img, idx) => {
+          const cleanBase64 = img.data.trim().replace(/^data:[^;]+;base64,/, '');
+          const mimeType: 'image/jpeg' | 'image/png' | 'image/webp' =
+            img.mimeType === 'image/png' || img.mimeType === 'image/webp'
+              ? img.mimeType
+              : 'image/jpeg';
+          return {
+            mimeType,
+            data: cleanBase64,
+            label: `Assistant Selection #${idx + 1}`,
+            previewUrl: `data:${mimeType};base64,${cleanBase64}`,
+          };
+        });
+
+      setHinataAssistantOpen(false);
+      setHinataAssistantMinimized(false);
+      setActiveChapterContext(null);
+      setActiveChatSessionId(null);
+      setChatMessages([]);
+      setPendingAiChatHandoff({
+        id: `handoff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        prompt: cleanPrompt,
+        images: mappedImages,
+      });
+      setActiveTab('chat');
+    },
+    []
+  );
+  openAiChatWithHandoffRef.current = handleOpenAiChatWithHandoff;
+
   useEffect(() => {
     if (!isNativeHinataAssistantAvailable()) return;
     let active = true;
     const handles: Array<{ remove: () => Promise<void> }> = [];
 
     const checkPendingAssist = async () => {
+      // 1. Check "ASK IN APP" AI Chat handoff FIRST so MainActivity jumps directly into AI Chat!
+      const chatHandoff = await nativeHinataAssistant.consumePendingAiChatHandoff();
+      if (!active) return;
+      if (chatHandoff.hasHandoff) {
+        openAiChatWithHandoffRef.current(chatHandoff.prompt, chatHandoff.images);
+        return;
+      }
+
+      // 2. Otherwise check standard assist screenshot launch
       const pending = await nativeHinataAssistant.consumePendingAssistLaunch();
       if (!active || !pending.launchedFromAssist) return;
       setHinataAssistantMinimized(false);
@@ -701,6 +752,12 @@ function StudyQuizMainApp() {
     document.addEventListener('visibilitychange', onVisibility);
 
     void (async () => {
+      const h0 = await nativeHinataAssistant.onOpenAiChat((ev) => {
+        if (!active) return;
+        openAiChatWithHandoffRef.current(ev?.prompt || '', Array.isArray(ev?.images) ? ev.images : []);
+      });
+      if (h0) handles.push(h0);
+
       const h1 = await nativeHinataAssistant.onOpenSheet(() => {
         if (!active) return;
         setHinataAssistantMinimized(false);
@@ -1605,8 +1662,9 @@ function StudyQuizMainApp() {
   }, [effectiveStats, loading, pushNotification, settings.notificationsEnabled]);
 
   const pushQuizToCloud = useCallback(
-    async (quiz: QuizFile, publishIfShared = true) => {
-      if (quiz.isCommunity || quiz.isWeakPractice) return;
+    async (rawQuiz: QuizFile, publishIfShared = true) => {
+      if (rawQuiz.isCommunity || rawQuiz.isWeakPractice) return;
+      const quiz = attachCurriculumScopeToQuiz(rawQuiz, null, stats?.studentClass);
       if (
         publishIfShared &&
         quiz.isShared &&
@@ -1752,7 +1810,8 @@ function StudyQuizMainApp() {
   );
 
   const upsertQuizInState = useCallback((rawUpdated: QuizFile) => {
-    const updated = normalizeQuizFile(rawUpdated);
+    const scoped = attachCurriculumScopeToQuiz(rawUpdated, null, stats?.studentClass);
+    const updated = normalizeQuizFile(scoped);
     // Synchronously update quizzesRef first so sequential screen frames immediately see new questions
     const currentList = quizzesRef.current;
     const nextList = currentList.some((q) => q.id === updated.id)
@@ -1769,7 +1828,7 @@ function StudyQuizMainApp() {
         .map((q) => (q.id === updated.id ? updated : q))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     });
-  }, []);
+  }, [stats?.studentClass]);
 
   // Absorb background jobs that finished on the server while the user had closed the app or turned off internet
   useEffect(() => {
@@ -4443,13 +4502,19 @@ function StudyQuizMainApp() {
               onOpenAllQuizzes={() => setActiveTab('quizzes')}
               onSelectQuiz={handleSelectQuiz}
               onViewPerformance={(id) => setPerformanceQuizId(id)}
-              onOpenAiChat={() => switchTab('chat')}
+              onOpenAiChat={() => {
+                setActiveChapterContext(null);
+                handleNewChatSession();
+                switchTab('chat');
+              }}
             />
           ) : activeTab === 'subjects' ? (
             <SubjectsWorkspace
               studentClassFromProfile={effectiveStats?.studentClass ?? null}
               userName={effectiveStats?.userName ?? null}
               firebaseUser={firebaseUser}
+              quizzes={mergedQuizzes}
+              onPlayQuiz={handleSelectQuiz}
               onSaveProfileClass={(formattedClass) => {
                 void api
                   .saveUserProfile({ studentClass: formattedClass })
@@ -4529,6 +4594,8 @@ function StudyQuizMainApp() {
               onNewChatSession={handleNewChatSession}
               chapterContext={activeChapterContext}
               onClearChapterContext={() => setActiveChapterContext(null)}
+              pendingHandoff={pendingAiChatHandoff}
+              onConsumePendingHandoff={() => setPendingAiChatHandoff(null)}
               onQuizCreated={(createdQuiz, nextStats) => {
                 upsertQuizInState(createdQuiz);
                 if (nextStats) setStats(nextStats);
@@ -4804,6 +4871,12 @@ function StudyQuizMainApp() {
             studentClass={effectiveStats?.studentClass ?? null}
             pendingScreenImage={hinataPendingScreenImage}
             onClearPendingScreenImage={() => setHinataPendingScreenImage(null)}
+            onAskInApp={({ prompt, images }) => {
+              handleOpenAiChatWithHandoff(
+                prompt,
+                images.map((img) => ({ data: img.base64, mimeType: img.mimeType }))
+              );
+            }}
             onOpenSheet={() => {
               setHinataAssistantMinimized(false);
               setHinataAssistantOpen(true);

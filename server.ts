@@ -1009,13 +1009,18 @@ async function startServer() {
         typeof body.questionCount === 'number' && Number.isFinite(body.questionCount)
           ? Math.min(200, Math.max(1, Math.round(body.questionCount)))
           : undefined;
+      const serverProfile = getStudyProfileStats();
       const callerUserName =
         typeof body.userName === 'string' && body.userName.trim()
           ? body.userName.trim().slice(0, 60)
-          : null;
+          : serverProfile.userName || null;
       const callerStudentClass =
         typeof body.studentClass === 'string' && body.studentClass.trim()
-          ? body.studentClass.trim().slice(0, 60)
+          ? body.studentClass.trim().slice(0, 80)
+          : serverProfile.studentClass || null;
+      const pastChatsMemory =
+        typeof body.pastChatsMemory === 'string' && body.pastChatsMemory.trim()
+          ? body.pastChatsMemory.trim().slice(0, 3500)
           : null;
       const avoidQuestions = Array.isArray(body.avoidQuestions)
         ? body.avoidQuestions
@@ -1034,6 +1039,7 @@ async function startServer() {
         questionCount,
         userName: callerUserName,
         studentClass: callerStudentClass,
+        pastChatsMemory,
         avoidQuestions,
         chapterContext,
       });
@@ -1190,13 +1196,18 @@ async function startServer() {
       typeof body.systemInstruction === 'string' && body.systemInstruction.trim()
         ? body.systemInstruction.trim().slice(0, 12_000)
         : undefined;
+    const serverProfile = getStudyProfileStats();
     const callerUserName =
       typeof body.userName === 'string' && body.userName.trim()
         ? body.userName.trim().slice(0, 60)
-        : null;
+        : serverProfile.userName || null;
     const callerStudentClass =
       typeof body.studentClass === 'string' && body.studentClass.trim()
-        ? body.studentClass.trim().slice(0, 60)
+        ? body.studentClass.trim().slice(0, 80)
+        : serverProfile.studentClass || null;
+    const pastChatsMemory =
+      typeof body.pastChatsMemory === 'string' && body.pastChatsMemory.trim()
+        ? body.pastChatsMemory.trim().slice(0, 3500)
         : null;
     const chapterContext = sanitizeChapterAiContext(body.chapterContext);
 
@@ -1228,6 +1239,7 @@ async function startServer() {
         chapterContext,
         userName: callerUserName,
         studentClass: callerStudentClass,
+        pastChatsMemory,
         systemInstruction,
         signal: abortController.signal,
         onChunk: (deltaText) => {
@@ -1365,18 +1377,28 @@ async function startServer() {
       const promptText =
         question ||
         (images.length > 1
-          ? `Carefully read all ${images.length} attached images/screen selections and solve or explain each question, formula, MCQ, diagram, or text clearly step-by-step using rich multi-color formatting ({{glow-green:...}}, {{cyan:...}}, {{gold:...}}, {{purple:...}}, {{pink:...}}, ==highlights==, and __underlines__).`
-          : 'Carefully read the selected screen region (question, formula, MCQ, diagram, or text) and explain the exact answer clearly in simple student-friendly language using rich multi-color formatting ({{glow-green:...}}, {{cyan:...}}, {{gold:...}}, {{purple:...}}, {{pink:...}}, ==highlights==, and __underlines__ for key points).');
+          ? `Look closely at all ${images.length} attached images/screen selections and respond naturally based on what is shown: if it is a question, MCQ, or problem, solve it clearly; otherwise reply directly and naturally without forcing an unnecessary breakdown.`
+          : 'Look closely at this selected screen/image and respond naturally based on what is shown: if it is a question, MCQ, or problem, solve it clearly; otherwise reply directly and naturally without forcing an unnecessary breakdown.');
 
+      const serverProfile = getStudyProfileStats();
       const chatResult = await chatWithStudyAiRouter({
         messages: [...history, { role: 'user', text: promptText }],
         images,
         extractedImageContext,
         forceQuiz: false,
         fastAssistantMode: true,
-        userName: typeof body.userName === 'string' ? body.userName.trim().slice(0, 60) : null,
+        userName:
+          typeof body.userName === 'string' && body.userName.trim()
+            ? body.userName.trim().slice(0, 60)
+            : serverProfile.userName || null,
         studentClass:
-          typeof body.studentClass === 'string' ? body.studentClass.trim().slice(0, 60) : null,
+          typeof body.studentClass === 'string' && body.studentClass.trim()
+            ? body.studentClass.trim().slice(0, 80)
+            : serverProfile.studentClass || null,
+        pastChatsMemory:
+          typeof body.pastChatsMemory === 'string' && body.pastChatsMemory.trim()
+            ? body.pastChatsMemory.trim().slice(0, 3500)
+            : null,
       });
 
       res.json({
@@ -1950,13 +1972,18 @@ async function startServer() {
               typeof payload.questionCount === 'number' && Number.isFinite(payload.questionCount)
                 ? Math.min(200, Math.max(1, Math.round(payload.questionCount)))
                 : undefined;
+            const serverProfile = getStudyProfileStats();
             const callerUserName =
               typeof payload.userName === 'string' && payload.userName.trim()
                 ? payload.userName.trim().slice(0, 60)
-                : null;
+                : serverProfile.userName || null;
             const callerStudentClass =
               typeof payload.studentClass === 'string' && payload.studentClass.trim()
-                ? payload.studentClass.trim().slice(0, 60)
+                ? payload.studentClass.trim().slice(0, 80)
+                : serverProfile.studentClass || null;
+            const pastChatsMemory =
+              typeof payload.pastChatsMemory === 'string' && payload.pastChatsMemory.trim()
+                ? payload.pastChatsMemory.trim().slice(0, 3500)
                 : null;
             const avoidQuestions = Array.isArray(payload.avoidQuestions)
               ? payload.avoidQuestions
@@ -1976,6 +2003,7 @@ async function startServer() {
                 questionCount,
                 userName: callerUserName,
                 studentClass: callerStudentClass,
+                pastChatsMemory,
                 avoidQuestions,
                 chapterContext,
               });
@@ -3241,6 +3269,7 @@ async function startServer() {
       }
     }
 
+    subjectsAutopilot.ensureRunning();
     res.json({
       classId,
       classLabel,
@@ -3488,6 +3517,7 @@ async function startServer() {
 
   // Autonomous Continuous Curriculum Auto-Generator & Global Library Sync Endpoints
   app.get('/api/subjects/autopilot/status', (_req, res) => {
+    subjectsAutopilot.ensureRunning();
     res.json(subjectsAutopilot.getStatus());
   });
 
@@ -3502,6 +3532,7 @@ async function startServer() {
   });
 
   app.get('/api/subjects/library-snapshot', (req, res) => {
+    subjectsAutopilot.ensureRunning();
     const boardIdRaw = typeof req.query.boardId === 'string' ? req.query.boardId.trim() : '';
     const classId = typeof req.query.classId === 'string' ? req.query.classId.trim() : undefined;
     const sinceUpdatedAt =
@@ -3603,7 +3634,11 @@ async function startServer() {
       const settings = getAppSettings();
       const nowIso = new Date().toISOString();
       const quizId = `quiz-subj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      const sourceLabel = `Subjects · ${classLabel} (${boardId.toUpperCase()})`;
+      const isAllSubjectQuiz = chapterId === '__ALL_SUBJECT__';
+      const isAllPartQuiz = chapterId === '__ALL_PART__';
+      const scopeLevel = isAllSubjectQuiz ? 'subject' : isAllPartQuiz ? 'part' : 'chapter';
+      const scopeTag = `[SQ_SCOPE:${scopeLevel}:${classId.toLowerCase()}:${boardId.toLowerCase()}:${subjectId.toLowerCase()}:${(isAllSubjectQuiz ? '-' : partId || '-').toLowerCase()}:${(isAllSubjectQuiz || isAllPartQuiz ? '-' : chapterId).toLowerCase()}]`;
+      const sourceLabel = `Subjects · ${classLabel} (${boardId.toUpperCase()}) ${scopeTag}`;
 
       const fullQuestions = generated.questions.map((cand, idx) => {
         const opts = Array.isArray(cand.options) ? cand.options : [];
@@ -3623,7 +3658,7 @@ async function startServer() {
           hint: String(cand.hint || '').trim(),
           importance: cand.importance === 'high' ? ('high' as const) : ('medium' as const),
           conceptTag: String(cand.conceptTag || generated.detectedSubject || 'Chapter'),
-          sourceLabel,
+          sourceLabel: `Subjects · ${classLabel} (${boardId.toUpperCase()})`,
           sourceType: 'notes' as const,
           flashcardFront: String(cand.flashcardFront || cand.question || '').trim(),
           flashcardBack: String(cand.flashcardBack || normalizedOpts[safeCorrect] || '').trim(),
@@ -3652,8 +3687,8 @@ async function startServer() {
         pinned: false,
         captureCount: 1,
         bestScorePercent: null,
-        isShared: settings.autoShareQuizzes,
-        sharedAt: null,
+        isShared: fullQuestions.length >= 50 || settings.autoShareQuizzes,
+        sharedAt: fullQuestions.length >= 50 ? nowIso : null,
         authorName: userName || 'Student',
         authorClass: `${classLabel} (${boardId.toUpperCase()})`,
         isCommunity: false,
@@ -3661,6 +3696,10 @@ async function startServer() {
         questions: fullQuestions,
         attemptHistory: [],
       };
+
+      if (fullQuestions.length >= 50) {
+        publishPublicSharedQuiz(quiz);
+      }
 
       res.json({
         quiz,

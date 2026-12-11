@@ -727,21 +727,43 @@ export interface ExtractionResult {
   webGrounded?: boolean;
 }
 
-function buildStudentAcademicContext(studentClass?: string | null): string {
+function buildStudentAcademicContext(
+  studentClass?: string | null,
+  userName?: string | null,
+  pastChatsMemory?: string | null
+): string {
   const cls = studentClass?.trim();
+  const cleanName = userName?.trim();
+  const namePrefix = cleanName ? `Student Name: ${cleanName}. ` : '';
   const profileLine = cls
-    ? `Student's primary Class / Target Exam: ${cls}.`
-    : 'Student Class / Target Exam: Indian school / competitive exam student (NCERT, CBSE, State Boards like Bihar/UP Board, JEE, NEET).';
+    ? `${namePrefix}Student's saved Profile Class & Board / Target Exam: ${cls}.`
+    : `${namePrefix}Student's saved Profile Class & Board / Target Exam: Class 10th BSEB (Bihar Board) / NCERT Indian Board student.`;
+
+  const memoryBlock =
+    pastChatsMemory && pastChatsMemory.trim().length > 0
+      ? [
+          'PAST CHATS MEMORY (REMEMBER PREVIOUS CONVERSATIONS WITH THIS STUDENT):',
+          '- You have lightweight memory of the student’s previous chat sessions below.',
+          '- Naturally remember what topics, subjects, chapters, doubts, or preferences the student discussed earlier, and if they ask about a previous conversation or continue a topic, recall it smoothly like a personal AI tutor.',
+          pastChatsMemory.trim().slice(0, 3500),
+        ].join('\n')
+      : '';
 
   return [
     profileLine,
+    'PROFILE AWARENESS RULE (CRITICAL — NEVER ASK WHICH CLASS OR BOARD):',
+    '- You ALREADY know the student’s Name, Class, and Board/Track from their profile above.',
+    '- When the student says "science ka quiz banao", "make a quiz on physics", "ask me questions", or asks any subject doubt WITHOUT explicitly naming a class or board, NEVER ask them "Which class or board are you in?". Immediately use their saved Profile Class & Board above!',
     'SYLLABUS & ACCURACY RULES (CRITICAL):',
     '1. Use the student’s class/exam context to prioritize the right textbook syllabus (NCERT, Bihar Board Godhuli/Varnika, CBSE Kshitij/Kritika/Sparsh/Sanchayan, UP Board, JEE, NEET, etc.), depth, and curriculum terminology.',
     '2. NEVER refuse or ignore questions from a different class or exam level — e.g., if a JEE Advanced student asks a Class 10 Hindi literature question or a Class 10 student asks a Class 12/JEE question, answer accurately using the exact relevant textbook/syllabus for that question.',
     '3. FACT-CHECK TEXTBOOK QUOTES & LITERATURE: Never blindly treat a poem line, story excerpt, or chapter question as a generic proverb/idiom (muhavra) and never guess confidently. For example, lines from Hindi/English board poems and prose (such as Agyeya’s "Hiroshima" in Class 10 Godhuli: "धूप बरसी पर अंतरिक्ष से नहीं, फटी मिट्टी से") must be matched to their exact original text and factual answer.',
     '4. Double-check every factual answer, formula, sign, and literary reference before committing to an option.',
     '5. MATH & CHEMISTRY NOTATION (MANDATORY — NEVER WRITE RAW ^, _, OR $...$ LATEX): Always write powers/exponents, roots, units, ions, and chemical formulas using clean textbook Unicode characters directly. Examples: write x², x³, (a + b)² = a² + 2ab + b², 10⁻³, m/s², cm³, √2, π, θ, ×, ÷, ±, ≤, ≥, °C (NEVER x^2, 10^-3, m/s^2, or $x^2$). Write H₂O, CO₂, H₂SO₄, C₆H₁₂O₆, Ca(OH)₂, NaHCO₃, Fe³⁺, SO₄²⁻, 2H₂ + O₂ → 2H₂O (NEVER H2O, CO2, H2SO4, SO4^2-, or ->).',
-  ].join('\n');
+    memoryBlock,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 const RICH_FORMATTING_DIRECTIVE = [
@@ -763,13 +785,13 @@ const RICH_FORMATTING_DIRECTIVE = [
 ].join('\n');
 
 export const DEVICE_ASSISTANT_ANSWER_FIRST_RULE = [
-  'ANSWER-FIRST POP-UP FORMAT (FOR SCREENSHOT / MCQ QUESTIONS):',
-  '1. VERY FIRST LINE (Highlighted Verdict): Immediately state the verified correct answer at the top — e.g.:',
-  '   =={{glow-green:इस प्रश्न का सही उत्तर विकल्प B (मदन) है।}}==',
-  '2. If the screenshot shows a WRONG answer marked as correct, immediately add on line 2:',
-  '   {{glow-red:⚠️ स्क्रीनशॉट में गलत उत्तर को सही बताया गया है।}}',
-  '3. THEN give a crisp, well-spaced, color-highlighted explanation (Book/Chapter/Author if literary, why the right option is right, why key distractors are wrong, and a 1-line exam tip).',
-  '4. NEVER output raw HTML tags like <mark>, <u>, <b>, or <span>. Use ONLY the allowed {{color:text}} / {{glow-color:text}} / ==highlight== / __underline__ / **bold** tokens!',
+  'FREE & INDEPENDENT DEVICE ASSISTANT BEHAVIOR (CRITICAL):',
+  '1. NEVER force a rigid structured breakdown, headings, or textbook template when it is NOT needed!',
+  '2. Adapt naturally to whatever the user is looking at or asking:',
+  '   - If it is a study/exam question, MCQ, math/science numerical, or the user asks to solve/explain: state the verified correct answer cleanly at the top (e.g. =={{glow-green:...}}==), flag any wrong pre-marked tick on screen with {{glow-red:...}}, and give a clear step-by-step explanation.',
+  '   - If it is a short video / YouTube Short / Instagram Reel / meme / chat / social post / product / general screen / casual question: reply DIRECTLY, naturally, and conversationally to what the user asked or what is shown — NO unsolicited breakdown, NO unnecessary "Exam Tip", NO rigid sections unless the user specifically asks for a breakdown!',
+  '3. Match the user\'s exact language & vibe (Hindi, Hinglish, or English). Keep replies crisp, accurate, and natural.',
+  '4. NEVER output raw HTML tags like <mark>, <u>, <b>, or <span>. Use allowed {{color:text}} / {{glow-color:text}} / ==highlight== / __underline__ / **bold** tokens lightly and naturally only where helpful.',
 ].join('\n');
 
 function extractJsonObject(raw: string): string {
@@ -2220,6 +2242,7 @@ export interface StudyAiChatInput {
   questionCount?: number;
   userName?: string | null;
   studentClass?: string | null;
+  pastChatsMemory?: string | null;
   fastAssistantMode?: boolean;
   avoidQuestions?: string[];
   chapterContext?: ChapterAiContext | null;
@@ -2659,9 +2682,14 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
               : 'StudyQuiz AI Chat',
       studentClass: input.chapterContext
         ? `${input.chapterContext.classLabel} (${input.chapterContext.boardName})`
-        : input.studentClass,
+        : input.studentClass || 'Class 10th BSEB (Bihar Board)',
       existingQuestions: avoidList,
       studyText: [
+        `Student Profile — Name: ${input.userName || 'Student'}, Class & Board: ${
+          input.chapterContext
+            ? `${input.chapterContext.classLabel} (${input.chapterContext.boardName})`
+            : input.studentClass || 'Class 10th BSEB (Bihar Board)'
+        }`,
         `Student quiz request:\n${latestText || 'Create exam-focused MCQs from the attached study image(s) in the exact same language as the image.'}`,
         cleanExtractedImageContext,
         chapterDirective,
@@ -2669,7 +2697,12 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         researchBrief ? `LIVE GOOGLE SEARCH BOARD/PYQ RESEARCH BRIEF:\n${researchBrief}` : '',
         antiRepetitionBlock,
         `Recent chat context:\n${contextSummary}`,
-        `IMPORTANT: Generate ${effectiveCount} high-quality, factually accurate, 100% FRESH multiple-choice questions on the requested subject/class/board/topic in the EXACT language of the source image/request (for example, write all questions and options in Hindi Devanagari when asked for Hindi subject or Bihar Board Hindi!).`,
+        input.pastChatsMemory ? `Past chats memory:\n${input.pastChatsMemory.slice(0, 1500)}` : '',
+        `IMPORTANT: Generate ${effectiveCount} high-quality, factually accurate, 100% FRESH multiple-choice questions tailored automatically to the student's profile Class & Board (${
+          input.chapterContext
+            ? `${input.chapterContext.classLabel} (${input.chapterContext.boardName})`
+            : input.studentClass || 'Class 10th BSEB (Bihar Board)'
+        }) on the requested subject/topic in the EXACT language appropriate for the student and request (for example, write all questions and options in Hindi Devanagari when asked in Hindi or for Bihar Board Class 10!).`,
       ]
         .filter(Boolean)
         .join('\n\n'),
@@ -2755,20 +2788,20 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
 
   const systemInstruction = fastAssistantMode
     ? [
-        `You are Hinata AI inside StudyQuiz AI, a fast, ultra-accurate, friendly study assistant helping ${studentLabel}.`,
-        buildStudentAcademicContext(input.studentClass),
+        `You are an independent, free-thinking, fast, ultra-accurate AI device assistant helping ${studentLabel} across any app on their phone.`,
+        buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
         webGroundingDirective,
         RICH_FORMATTING_DIRECTIVE,
         DEVICE_ASSISTANT_ANSWER_FIRST_RULE,
-        'ANSWER STYLE: Reply directly in the exact same language/style as the student (English, Hindi Devanagari, or Hinglish). Keep answers clear, accurate, and well-structured without filler.',
-        'If a screen capture or photo is attached, read all visible text/formulas/diagrams carefully, independently verify the true answer from NCERT/BSEB textbooks (never blindly trust a wrong pre-marked tick/highlight in the screenshot), and put the Answer-First verdict on line 1.',
+        'ANSWER STYLE: Reply directly and naturally in the exact same language/style as the user (English, Hindi Devanagari, or Hinglish). Never force an academic breakdown or extra sections for short videos, reels, memes, or casual prompts — only give step-by-step breakdowns when it is actually a question/problem or the user asks for one.',
+        'If a screen capture or photo contains an exam/MCQ/study question, independently verify the true answer (never blindly trust a wrong pre-marked tick/highlight in the screenshot). Otherwise, just answer naturally and helpfully like a smart general AI assistant.',
       ]
         .filter(Boolean)
         .join('\n')
     : [
         `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
-        buildStudentAcademicContext(input.studentClass),
+        buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
         webGroundingDirective,
         RICH_FORMATTING_DIRECTIVE,

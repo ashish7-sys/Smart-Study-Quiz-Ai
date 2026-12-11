@@ -25,6 +25,7 @@ import {
 } from '../data/subjectsSyllabus';
 import { computeSpacedRepetition, evaluateCbtQuiz } from '../utils/quizLogic';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
+import { isV3SectionRecord, SUBJECTS_SCHEMA_VERSION } from '../types/subjectsV3';
 
 const LEGACY_OFFLINE_DB_KEY = 'studyquiz_offline_db_v1';
 const USER_OFFLINE_DB_PREFIX = 'studyquiz_offline_db_u_';
@@ -852,14 +853,16 @@ export const localOfflineStore = {
   },
 
   getCachedChapterSection(sectionId: string): ChapterSectionRecord | null {
+    ensureSubjectsSchemaV3PurgeOnBoot();
+    if (!sectionId.startsWith('v3__')) return null;
     const memHit = memoryChapterSections.get(sectionId);
-    if (memHit) return memHit;
+    if (memHit && isV3SectionRecord(memHit)) return memHit;
     if (typeof window === 'undefined') return null;
     try {
       const raw = window.localStorage.getItem(`studyquiz_subj_sec_${sectionId}`);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as ChapterSectionRecord;
-      if (parsed && parsed.id && typeof parsed.content === 'string' && parsed.content.trim().length >= 20) {
+      if (isV3SectionRecord(parsed)) {
         memoryChapterSections.set(parsed.id, parsed);
         return parsed;
       }
@@ -870,10 +873,14 @@ export const localOfflineStore = {
   },
 
   saveCachedChapterSections(sections: ChapterSectionRecord[]): number {
+    ensureSubjectsSchemaV3PurgeOnBoot();
     let saved = 0;
     const toPersistIdb: ChapterSectionRecord[] = [];
     for (const sec of sections) {
       if (!sec || !sec.id || typeof sec.content !== 'string' || sec.content.trim().length < 20) {
+        continue;
+      }
+      if (!isV3SectionRecord(sec)) {
         continue;
       }
       const existing = memoryChapterSections.get(sec.id);
@@ -891,6 +898,7 @@ export const localOfflineStore = {
       }
       const compact: ChapterSectionRecord = {
         ...sec,
+        schemaVersion: SUBJECTS_SCHEMA_VERSION,
         version: Math.max(1, Number(sec.version) || 1),
         versionHistory: [],
       };
@@ -1287,37 +1295,51 @@ let seedHydrationPromise: Promise<number> | null = null;
 let legacyMigrated = false;
 let idbLoaded = false;
 
-const SUBJECTS_IDB_NAME = 'studyquiz_subjects_global_v1';
+const SUBJECTS_SCHEMA_STORAGE_KEY = 'studyquiz_subjects_schema_v';
+const LEGACY_SUBJECTS_IDB_NAME = 'studyquiz_subjects_global_v1';
+const SUBJECTS_IDB_NAME = 'studyquiz_subjects_global_v3';
 const SUBJECTS_IDB_STORE = 'sections';
 
+function ensureSubjectsSchemaV3PurgeOnBoot(): void {
+  if (legacyMigrated) return;
+  migrateAndCleanLegacyLocalStorageSubjects();
+}
+
 function migrateAndCleanLegacyLocalStorageSubjects(): void {
-  if (legacyMigrated || typeof window === 'undefined' || !window.localStorage) return;
+  if (legacyMigrated) return;
   legacyMigrated = true;
+  if (typeof window === 'undefined' || !window.localStorage) return;
   try {
+    const savedSchemaVersion = Number(window.localStorage.getItem(SUBJECTS_SCHEMA_STORAGE_KEY) || '0');
+    const needsFullV3Purge = savedSchemaVersion < SUBJECTS_SCHEMA_VERSION;
+    if (needsFullV3Purge) {
+      memoryChapterSections.clear();
+      memoryChapterBundles.clear();
+      if (typeof window.indexedDB !== 'undefined') {
+        try {
+          window.indexedDB.deleteDatabase(LEGACY_SUBJECTS_IDB_NAME);
+        } catch {
+          // Ignore legacy IDB cleanup errors
+        }
+      }
+    }
+
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
       if (!key) continue;
-      if (key.startsWith('studyquiz_subj_sec_')) {
-        try {
-          const raw = window.localStorage.getItem(key);
-          if (raw) {
-            const parsed = JSON.parse(raw) as ChapterSectionRecord;
-            if (parsed?.id && typeof parsed.content === 'string' && parsed.content.trim().length >= 20) {
-              memoryChapterSections.set(parsed.id, { ...parsed, versionHistory: [] });
-            }
-          }
-        } catch {
-          // Ignore malformed legacy entry
-        }
-        keysToRemove.push(key);
-      } else if (key.startsWith('studyquiz_subj_ch_') || key === 'studyquiz_subj_seed_stamp_v1') {
+      if (
+        key.startsWith('studyquiz_subj_sec_') ||
+        key.startsWith('studyquiz_subj_ch_') ||
+        key === 'studyquiz_subj_seed_stamp_v1'
+      ) {
         keysToRemove.push(key);
       }
     }
     for (const k of keysToRemove) {
       window.localStorage.removeItem(k);
     }
+    window.localStorage.setItem(SUBJECTS_SCHEMA_STORAGE_KEY, String(SUBJECTS_SCHEMA_VERSION));
   } catch {
     // Ignore storage enumeration errors
   }
@@ -1347,6 +1369,7 @@ function openSubjectsIndexedDb(): Promise<IDBDatabase | null> {
 async function loadSectionsFromIndexedDbIntoMemory(): Promise<void> {
   if (idbLoaded) return;
   idbLoaded = true;
+  ensureSubjectsSchemaV3PurgeOnBoot();
   const db = await openSubjectsIndexedDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
@@ -1357,7 +1380,7 @@ async function loadSectionsFromIndexedDbIntoMemory(): Promise<void> {
       req.onsuccess = () => {
         const items = Array.isArray(req.result) ? (req.result as ChapterSectionRecord[]) : [];
         for (const item of items) {
-          if (item?.id && typeof item.content === 'string' && item.content.trim().length >= 20) {
+          if (isV3SectionRecord(item)) {
             if (!memoryChapterSections.has(item.id)) {
               memoryChapterSections.set(item.id, item);
             }
@@ -1381,7 +1404,9 @@ async function persistSectionsToIndexedDb(sections: ChapterSectionRecord[]): Pro
       const tx = db.transaction(SUBJECTS_IDB_STORE, 'readwrite');
       const store = tx.objectStore(SUBJECTS_IDB_STORE);
       for (const sec of sections) {
-        store.put(sec);
+        if (isV3SectionRecord(sec)) {
+          store.put(sec);
+        }
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
@@ -1390,5 +1415,6 @@ async function persistSectionsToIndexedDb(sections: ChapterSectionRecord[]): Pro
     }
   });
 }
+
 
 

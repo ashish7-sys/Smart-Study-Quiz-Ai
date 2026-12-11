@@ -53,6 +53,12 @@ interface AiStudyChatViewProps {
   onOpenServerSettings?: () => void;
   chapterContext?: ChapterAiContext | null;
   onClearChapterContext?: () => void;
+  pendingHandoff?: {
+    id: string;
+    prompt: string;
+    images: CapturedImagePayload[];
+  } | null;
+  onConsumePendingHandoff?: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -107,6 +113,8 @@ export function AiStudyChatView({
   onBackHome,
   chapterContext = null,
   onClearChapterContext,
+  pendingHandoff = null,
+  onConsumePendingHandoff,
 }: AiStudyChatViewProps) {
   const [inputText, setInputText] = useState('');
   const [stagedImages, setStagedImages] = useState<CapturedImagePayload[]>([]);
@@ -129,6 +137,7 @@ export function AiStudyChatView({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const lastConsumedHandoffIdRef = useRef<string | null>(null);
 
   const stopAudioPlayback = () => {
     if (audioRef.current) {
@@ -144,6 +153,26 @@ export function AiStudyChatView({
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending, imageProgressText]);
+
+  // Apply incoming "ASK IN APP" handoff (typed prompt + selected/attached images) directly into composer!
+  useEffect(() => {
+    if (!pendingHandoff) return;
+    if (lastConsumedHandoffIdRef.current === pendingHandoff.id) return;
+    lastConsumedHandoffIdRef.current = pendingHandoff.id;
+
+    setLocalError(null);
+    setImageWarning(null);
+    if (pendingHandoff.prompt) {
+      setInputText(pendingHandoff.prompt);
+    }
+    if (pendingHandoff.images.length > 0) {
+      setStagedImages(pendingHandoff.images.slice(0, MAX_CHAT_IMAGES));
+    }
+    onConsumePendingHandoff?.();
+    window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 80);
+  }, [pendingHandoff, onConsumePendingHandoff]);
 
   useEffect(() => {
     return () => {

@@ -20,6 +20,7 @@ import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -49,7 +50,9 @@ import java.util.List;
 )
 public class HinataAssistantPlugin extends Plugin {
     public static final String ACTION_HINATA_ASSIST = "com.studyquiz.ai.ACTION_HINATA_ASSIST";
+    public static final String ACTION_OPEN_AI_CHAT = "com.studyquiz.ai.ACTION_OPEN_AI_CHAT";
     public static final String EXTRA_LAUNCHED_FROM_ASSIST = "hinata_launched_from_assist";
+    public static final String EXTRA_OPEN_AI_CHAT = "hinata_open_ai_chat";
     public static final String PREFS_NAME = "hinata_assist_prefs";
     public static final String PREF_API_BASE_URL = "api_base_url";
     public static final String PREF_PERMISSIONS_SETUP_DONE = "permissions_setup_done";
@@ -66,6 +69,11 @@ public class HinataAssistantPlugin extends Plugin {
     private static volatile Bitmap sCachedAssistBitmap = null;
     private static volatile long sCachedAssistBitmapTs = 0L;
     private static volatile String sPendingAssistPreviewBase64 = null;
+
+    // In-RAM handoff payload for "ASK IN APP" -> opens MainActivity AI Chat directly with prompt & images
+    private static volatile boolean sHasPendingAiChatHandoff = false;
+    private static volatile String sPendingAiChatPrompt = "";
+    private static final List<String> sPendingAiChatImagesBase64 = new ArrayList<>();
 
     @Override
     public void load() {
@@ -191,12 +199,81 @@ public class HinataAssistantPlugin extends Plugin {
     }
 
     /**
-     * Called from MainActivity.onCreate / onNewIntent if a device routes ACTION_ASSIST
-     * directly to MainActivity instead of VoiceInteractionSession.
+     * Stages typed prompt + up to 10 selected/attached images in RAM for the "ASK IN APP" button,
+     * avoiding Android Binder 1MB Intent extra limits, and immediately notifies the WebView if live.
+     */
+    public static void stagePendingAiChatHandoff(@Nullable String prompt, @Nullable List<String> imagesBase64) {
+        synchronized (ASSIST_LOCK) {
+            sHasPendingAiChatHandoff = true;
+            sPendingAiChatPrompt = prompt != null ? prompt.trim() : "";
+            sPendingAiChatImagesBase64.clear();
+            if (imagesBase64 != null) {
+                for (String b64 : imagesBase64) {
+                    if (b64 != null && !b64.isEmpty() && sPendingAiChatImagesBase64.size() < HinataAssistActivity.MAX_POPUP_IMAGES) {
+                        sPendingAiChatImagesBase64.add(b64);
+                    }
+                }
+            }
+        }
+    }
+
+    private static JSObject buildPendingAiChatHandoffPayloadLocked(boolean clearAfterBuild) {
+        JSObject res = new JSObject();
+        res.put("hasHandoff", sHasPendingAiChatHandoff);
+        res.put("prompt", sPendingAiChatPrompt != null ? sPendingAiChatPrompt : "");
+        JSArray imgs = new JSArray();
+        for (String b64 : sPendingAiChatImagesBase64) {
+            if (b64 == null || b64.isEmpty()) continue;
+            JSObject item = new JSObject();
+            item.put("data", b64);
+            item.put("mimeType", "image/jpeg");
+            imgs.put(item);
+        }
+        res.put("images", imgs);
+        if (clearAfterBuild) {
+            sHasPendingAiChatHandoff = false;
+            sPendingAiChatPrompt = "";
+            sPendingAiChatImagesBase64.clear();
+        }
+        return res;
+    }
+
+    /**
+     * Called from MainActivity.onCreate / onNewIntent when launched via "ASK IN APP"
+     * or if a device routes ACTION_ASSIST directly to MainActivity instead of VoiceInteractionSession.
      */
     public static void handleAssistIntent(@Nullable Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
+        boolean isOpenAiChatAction =
+            ACTION_OPEN_AI_CHAT.equals(action)
+                || intent.getBooleanExtra(EXTRA_OPEN_AI_CHAT, false);
+        if (isOpenAiChatAction) {
+            HinataAssistantPlugin inst = sActiveInstance;
+            if (inst != null) {
+                JSObject payload = null;
+                synchronized (ASSIST_LOCK) {
+                    if (sHasPendingAiChatHandoff) {
+                        payload = buildPendingAiChatHandoffPayloadLocked(true);
+                    } else {
+                        payload = new JSObject();
+                        payload.put("hasHandoff", true);
+                        payload.put("prompt", "");
+                        payload.put("images", new JSArray());
+                    }
+                }
+                try {
+                    inst.notifyListeners("hinataOpenAiChat", payload, true);
+                } catch (Throwable ignored) {}
+            } else {
+                // App cold-starting: ensure flag stays true so JS consumePendingAiChatHandoff() picks it up on mount
+                synchronized (ASSIST_LOCK) {
+                    sHasPendingAiChatHandoff = true;
+                }
+            }
+            return;
+        }
+
         boolean isAssistAction =
             Intent.ACTION_ASSIST.equals(action)
                 || ACTION_HINATA_ASSIST.equals(action)
@@ -629,6 +706,15 @@ public class HinataAssistantPlugin extends Plugin {
         if (previewBase64 != null && !previewBase64.isEmpty()) {
             res.put("imageBase64", previewBase64);
             res.put("mimeType", "image/jpeg");
+        }
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void consumePendingAiChatHandoff(PluginCall call) {
+        JSObject res;
+        synchronized (ASSIST_LOCK) {
+            res = buildPendingAiChatHandoffPayloadLocked(true);
         }
         call.resolve(res);
     }

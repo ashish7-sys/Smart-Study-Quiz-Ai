@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
+  Check,
   Crop,
   ImagePlus,
   Loader2,
@@ -15,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import chubbyHinataSticker from '../assets/images/chubby_hinata_sticker.png';
-import { getActiveApiBaseUrl } from '../services/api';
+import { api, getActiveApiBaseUrl } from '../services/api';
 import { RichAiText } from './RichAiText';
 import {
   isNativeHinataAssistantAvailable,
@@ -52,6 +54,7 @@ interface HinataLiveAssistantProps {
     autoOpenCropper?: boolean;
   } | null;
   onClearPendingScreenImage: () => void;
+  onAskInApp?: (payload: { prompt: string; images: StagedPopupImage[] }) => void;
   onOpenSheet: () => void;
   onMinimize: () => void;
   onCloseCompletely: () => void;
@@ -105,6 +108,7 @@ export function HinataLiveAssistant({
   studentClass,
   pendingScreenImage,
   onClearPendingScreenImage,
+  onAskInApp,
   onOpenSheet,
   onMinimize,
   onCloseCompletely,
@@ -119,13 +123,20 @@ export function HinataLiveAssistant({
   const [isPreConnected, setIsPreConnected] = useState(false);
   const [preExtractingImages, setPreExtractingImages] = useState(false);
 
-  // Interactive screen region selector ("Select from Screen" / drag-to-box)
+  // Interactive resizable screen region selector (draw -> adjust 4 corners/4 edges/move -> confirm)
   const [cropSourceUrl, setCropSourceUrl] = useState<string | null>(null);
-  const [dragBox, setDragBox] = useState<{
-    startX: number;
-    startY: number;
-    curX: number;
-    curY: number;
+  const [cropRect, setCropRect] = useState<{
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null>(null);
+  const cropDragRef = useRef<{
+    mode: 'draw' | 'tl' | 'tr' | 'bl' | 'br' | 'left' | 'right' | 'top' | 'bottom' | 'move';
+    originX: number;
+    originY: number;
+    lastX: number;
+    lastY: number;
   } | null>(null);
   const cropImgRef = useRef<HTMLImageElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
@@ -561,8 +572,8 @@ export function HinataLiveAssistant({
         text:
           cleanQuestion ||
           (targetImages.length > 1
-            ? `Attached ${targetImages.length} images — explain clearly`
-            : 'Selected from screen — explain clearly'),
+            ? `Analyze ${targetImages.length} attached images`
+            : 'Analyze selected screen'),
         imagePreviews: targetImages.map((img) => img.dataUrl),
       };
       setTurns((prev) => [...prev, userTurn]);
@@ -582,7 +593,7 @@ export function HinataLiveAssistant({
                 mimeType: img.mimeType,
                 text:
                   idx === targetImages.length - 1
-                    ? cleanQuestion || 'Explain the selected parts of the screen clearly.'
+                    ? cleanQuestion || 'Respond naturally to the selected part of the screen.'
                     : undefined,
               })
             );
@@ -605,38 +616,80 @@ export function HinataLiveAssistant({
         const apiBase = getActiveApiBaseUrl();
         const url = apiBase ? `${apiBase}/api/assistant/screen-ask` : '/api/assistant/screen-ask';
         const history = turns.slice(-6).map((t) => ({ role: t.role, text: t.text }));
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            question: cleanQuestion,
-            imageBase64: targetImages[0]?.base64,
-            mimeType: targetImages[0]?.mimeType,
-            images: targetImages.map((img) => ({
-              data: img.base64,
+
+        let replyText = '';
+        let replyModelLabel: string | undefined;
+
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              question: cleanQuestion,
+              imageBase64: targetImages[0]?.base64,
+              mimeType: targetImages[0]?.mimeType,
+              images: targetImages.map((img) => ({
+                data: img.base64,
+                mimeType: img.mimeType,
+              })),
+              extractedImageContext: extractedImageContext || undefined,
+              history,
+              userName: userName || undefined,
+              studentClass: studentClass || undefined,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            reply?: string;
+            error?: string;
+            modelLabel?: string;
+          };
+          if (res.ok && data.reply) {
+            replyText = data.reply;
+            replyModelLabel = data.modelLabel;
+          } else if (res.status !== 404 && data.error && !/404|not found|cannot post/i.test(data.error)) {
+            throw new Error(data.error);
+          }
+        } catch (primaryErr) {
+          const msg = primaryErr instanceof Error ? primaryErr.message : '';
+          if (msg && !/failed to fetch|networkerror|load failed|404|not found/i.test(msg)) {
+            throw primaryErr;
+          }
+        }
+
+        if (!replyText) {
+          const fallbackChat = await api.sendAiChat({
+            messages: [
+              ...history,
+              {
+                role: 'user',
+                text:
+                  cleanQuestion ||
+                  'Respond naturally to the attached screen selection — solve if it is a question, or reply directly without forcing a breakdown.',
+              },
+            ],
+            images: targetImages.slice(0, 4).map((img, i) => ({
               mimeType: img.mimeType,
+              data: img.base64,
+              label: `Screen Image ${i + 1}`,
             })),
             extractedImageContext: extractedImageContext || undefined,
-            history,
-            userName: userName || undefined,
-            studentClass: studentClass || undefined,
-          }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          reply?: string;
-          error?: string;
-          modelLabel?: string;
-        };
-        if (!res.ok || !data.reply) {
-          throw new Error(data.error || 'Could not get explanation right now.');
+            forceQuiz: false,
+          });
+          replyText = fallbackChat.reply;
+          replyModelLabel = fallbackChat.modelLabel;
         }
+
+        if (!replyText) {
+          throw new Error('Could not get explanation right now.');
+        }
+
         setTurns((prev) => [
           ...prev,
           {
             id: `ast-a-${Date.now()}`,
             role: 'assistant',
-            text: data.reply!,
-            modelLabel: data.modelLabel,
+            text: replyText,
+            modelLabel: replyModelLabel,
           },
         ]);
       } catch (err) {
@@ -763,18 +816,18 @@ export function HinataLiveAssistant({
 
   const finishInteractiveCrop = () => {
     const img = cropImgRef.current;
-    if (!img || !cropSourceUrl || !dragBox) return;
+    if (!img || !cropSourceUrl || !cropRect) return;
     const rect = img.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const x1 = Math.max(0, Math.min(dragBox.startX, dragBox.curX));
-    const y1 = Math.max(0, Math.min(dragBox.startY, dragBox.curY));
-    const x2 = Math.min(rect.width, Math.max(dragBox.startX, dragBox.curX));
-    const y2 = Math.min(rect.height, Math.max(dragBox.startY, dragBox.curY));
+    const x1 = Math.max(0, Math.min(cropRect.left, cropRect.right));
+    const y1 = Math.max(0, Math.min(cropRect.top, cropRect.bottom));
+    const x2 = Math.min(rect.width, Math.max(cropRect.left, cropRect.right));
+    const y2 = Math.min(rect.height, Math.max(cropRect.top, cropRect.bottom));
     const selW = x2 - x1;
     const selH = y2 - y1;
 
-    // If user just tapped without dragging, use full screenshot
+    // If selection is tiny, use full screenshot
     const useFull = selW < 18 || selH < 18;
     const scaleX = img.naturalWidth / rect.width;
     const scaleY = img.naturalHeight / rect.height;
@@ -802,7 +855,8 @@ export function HinataLiveAssistant({
 
     const base64 = croppedDataUrl.replace(/^data:[^;]+;base64,/, '');
     setCropSourceUrl(null);
-    setDragBox(null);
+    setCropRect(null);
+    cropDragRef.current = null;
 
     // Stage the cropped screen selection and focus the input box so the user can type their question!
     addStagedImages([
@@ -812,6 +866,17 @@ export function HinataLiveAssistant({
         mimeType: 'image/jpeg',
       },
     ]);
+  };
+
+  const handleAskInAppClick = () => {
+    stopLiveVoice();
+    const promptToPass = inputText.trim();
+    const imagesToPass = [...stagedImages];
+    setInputText('');
+    setStagedImages([]);
+    if (onAskInApp) {
+      onAskInApp({ prompt: promptToPass, images: imagesToPass });
+    }
   };
 
   const handleMinimizeClick = async () => {
@@ -909,7 +974,7 @@ export function HinataLiveAssistant({
         </button>
       )}
 
-      {/* INTERACTIVE "SELECT FROM SCREEN" GLOWING REGION CROPPER */}
+      {/* INTERACTIVE "SELECT FROM SCREEN" RESIZABLE REGION CROPPER (Corners + Edges + Move + Confirm) */}
       {cropSourceUrl && (
         <div
           className="fixed inset-0 z-[110] flex flex-col bg-slate-950/95 backdrop-blur-md"
@@ -918,8 +983,8 @@ export function HinataLiveAssistant({
           <div className="flex items-center justify-between border-b border-purple-500/30 px-4 py-3 text-white">
             <div className="flex items-center gap-2">
               <Crop className="h-4 w-4 text-cyan-300" />
-              <span className="font-display text-sm font-bold">
-                Drag over any question or diagram to catch it ({stagedImages.length}/{MAX_POPUP_IMAGES})
+              <span className="font-display text-xs font-bold sm:text-sm">
+                Drag a box · pull any corner/edge to resize ({stagedImages.length}/{MAX_POPUP_IMAGES})
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -928,7 +993,8 @@ export function HinataLiveAssistant({
                 onClick={() => {
                   const fullBase64 = cropSourceUrl.replace(/^data:[^;]+;base64,/, '');
                   setCropSourceUrl(null);
-                  setDragBox(null);
+                  setCropRect(null);
+                  cropDragRef.current = null;
                   addStagedImages([
                     {
                       dataUrl: cropSourceUrl,
@@ -945,7 +1011,8 @@ export function HinataLiveAssistant({
                 type="button"
                 onClick={() => {
                   setCropSourceUrl(null);
-                  setDragBox(null);
+                  setCropRect(null);
+                  cropDragRef.current = null;
                   focusPromptInput();
                 }}
                 className="rounded-xl border border-white/20 bg-white/10 p-1.5 text-white hover:bg-white/20"
@@ -956,7 +1023,7 @@ export function HinataLiveAssistant({
             </div>
           </div>
 
-          <div className="relative flex flex-1 items-center justify-center overflow-hidden p-3">
+          <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden p-3">
             <div
               className="relative inline-block max-h-full max-w-full select-none"
               style={{ touchAction: 'none' }}
@@ -964,27 +1031,110 @@ export function HinataLiveAssistant({
                 const img = cropImgRef.current;
                 if (!img) return;
                 const rect = img.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
+                const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+                const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
                 e.currentTarget.setPointerCapture(e.pointerId);
-                setDragBox({ startX: x, startY: y, curX: x, curY: y });
+
+                let mode: NonNullable<typeof cropDragRef.current>['mode'] = 'draw';
+                if (cropRect) {
+                  const cornerHit = 28;
+                  const edgeHit = 18;
+                  const dist = (ax: number, ay: number, bx: number, by: number) =>
+                    Math.hypot(ax - bx, ay - by);
+                  if (dist(x, y, cropRect.left, cropRect.top) <= cornerHit) mode = 'tl';
+                  else if (dist(x, y, cropRect.right, cropRect.top) <= cornerHit) mode = 'tr';
+                  else if (dist(x, y, cropRect.left, cropRect.bottom) <= cornerHit) mode = 'bl';
+                  else if (dist(x, y, cropRect.right, cropRect.bottom) <= cornerHit) mode = 'br';
+                  else if (Math.abs(x - cropRect.left) <= edgeHit && y >= cropRect.top && y <= cropRect.bottom)
+                    mode = 'left';
+                  else if (Math.abs(x - cropRect.right) <= edgeHit && y >= cropRect.top && y <= cropRect.bottom)
+                    mode = 'right';
+                  else if (Math.abs(y - cropRect.top) <= edgeHit && x >= cropRect.left && x <= cropRect.right)
+                    mode = 'top';
+                  else if (Math.abs(y - cropRect.bottom) <= edgeHit && x >= cropRect.left && x <= cropRect.right)
+                    mode = 'bottom';
+                  else if (x > cropRect.left && x < cropRect.right && y > cropRect.top && y < cropRect.bottom)
+                    mode = 'move';
+                }
+
+                cropDragRef.current = { mode, originX: x, originY: y, lastX: x, lastY: y };
+                if (mode === 'draw') {
+                  setCropRect({ left: x, top: y, right: x, bottom: y });
+                }
               }}
               onPointerMove={(e) => {
-                if (!dragBox || !cropImgRef.current) return;
-                const rect = cropImgRef.current.getBoundingClientRect();
-                setDragBox((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        curX: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
-                        curY: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
-                      }
-                    : null
-                );
+                const drag = cropDragRef.current;
+                const img = cropImgRef.current;
+                if (!drag || !img) return;
+                const rect = img.getBoundingClientRect();
+                const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+                const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+                const minDim = 36;
+
+                setCropRect((prev) => {
+                  if (drag.mode === 'draw') {
+                    return {
+                      left: Math.min(drag.originX, x),
+                      top: Math.min(drag.originY, y),
+                      right: Math.max(drag.originX, x),
+                      bottom: Math.max(drag.originY, y),
+                    };
+                  }
+                  if (!prev) return prev;
+                  if (drag.mode === 'tl') {
+                    return { ...prev, left: Math.min(x, prev.right - minDim), top: Math.min(y, prev.bottom - minDim) };
+                  }
+                  if (drag.mode === 'tr') {
+                    return { ...prev, right: Math.max(x, prev.left + minDim), top: Math.min(y, prev.bottom - minDim) };
+                  }
+                  if (drag.mode === 'bl') {
+                    return { ...prev, left: Math.min(x, prev.right - minDim), bottom: Math.max(y, prev.top + minDim) };
+                  }
+                  if (drag.mode === 'br') {
+                    return { ...prev, right: Math.max(x, prev.left + minDim), bottom: Math.max(y, prev.top + minDim) };
+                  }
+                  if (drag.mode === 'left') {
+                    return { ...prev, left: Math.min(x, prev.right - minDim) };
+                  }
+                  if (drag.mode === 'right') {
+                    return { ...prev, right: Math.max(x, prev.left + minDim) };
+                  }
+                  if (drag.mode === 'top') {
+                    return { ...prev, top: Math.min(y, prev.bottom - minDim) };
+                  }
+                  if (drag.mode === 'bottom') {
+                    return { ...prev, bottom: Math.max(y, prev.top + minDim) };
+                  }
+                  if (drag.mode === 'move') {
+                    const dx = x - drag.lastX;
+                    const dy = y - drag.lastY;
+                    const w = prev.right - prev.left;
+                    const h = prev.bottom - prev.top;
+                    const nextL = Math.max(0, Math.min(rect.width - w, prev.left + dx));
+                    const nextT = Math.max(0, Math.min(rect.height - h, prev.top + dy));
+                    return { left: nextL, top: nextT, right: nextL + w, bottom: nextT + h };
+                  }
+                  return prev;
+                });
+                drag.lastX = x;
+                drag.lastY = y;
               }}
               onPointerUp={() => {
-                if (dragBox) {
-                  finishInteractiveCrop();
+                const img = cropImgRef.current;
+                const drag = cropDragRef.current;
+                cropDragRef.current = null;
+                if (drag?.mode === 'draw' && img && cropRect) {
+                  const rect = img.getBoundingClientRect();
+                  if (cropRect.right - cropRect.left < 36 || cropRect.bottom - cropRect.top < 36) {
+                    const padW = rect.width * 0.35;
+                    const padH = rect.height * 0.18;
+                    setCropRect({
+                      left: Math.max(0, drag.lastX - padW),
+                      top: Math.max(0, drag.lastY - padH),
+                      right: Math.min(rect.width, drag.lastX + padW),
+                      bottom: Math.min(rect.height, drag.lastY + padH),
+                    });
+                  }
                 }
               }}
             >
@@ -993,20 +1143,52 @@ export function HinataLiveAssistant({
                 src={cropSourceUrl}
                 alt="Screen capture to select"
                 draggable={false}
-                className="block max-h-[78dvh] max-w-full rounded-xl object-contain"
+                className="block max-h-[72dvh] max-w-full rounded-xl object-contain"
               />
-              {dragBox && (
+              {cropRect && (
                 <div
                   style={{
-                    left: `${Math.min(dragBox.startX, dragBox.curX)}px`,
-                    top: `${Math.min(dragBox.startY, dragBox.curY)}px`,
-                    width: `${Math.abs(dragBox.curX - dragBox.startX)}px`,
-                    height: `${Math.abs(dragBox.curY - dragBox.startY)}px`,
+                    left: `${cropRect.left}px`,
+                    top: `${cropRect.top}px`,
+                    width: `${Math.max(0, cropRect.right - cropRect.left)}px`,
+                    height: `${Math.max(0, cropRect.bottom - cropRect.top)}px`,
                   }}
                   className="pointer-events-none absolute rounded-2xl border-2 border-cyan-300 bg-cyan-400/15 shadow-[0_0_24px_rgba(34,211,238,0.75)]"
-                />
+                >
+                  {/* 4 Luminous Corner Grip Dots */}
+                  <span className="absolute -left-2 -top-2 h-4 w-4 rounded-full border-2 border-pink-500 bg-white shadow" />
+                  <span className="absolute -right-2 -top-2 h-4 w-4 rounded-full border-2 border-pink-500 bg-white shadow" />
+                  <span className="absolute -bottom-2 -left-2 h-4 w-4 rounded-full border-2 border-pink-500 bg-white shadow" />
+                  <span className="absolute -bottom-2 -right-2 h-4 w-4 rounded-full border-2 border-pink-500 bg-white shadow" />
+                  {/* 4 Edge Midpoint Grab Bars */}
+                  <span className="absolute -top-1 left-1/2 h-1.5 w-7 -translate-x-1/2 rounded-full bg-white/95" />
+                  <span className="absolute -bottom-1 left-1/2 h-1.5 w-7 -translate-x-1/2 rounded-full bg-white/95" />
+                  <span className="absolute -left-1 top-1/2 h-7 w-1.5 -translate-y-1/2 rounded-full bg-white/95" />
+                  <span className="absolute -right-1 top-1/2 h-7 w-1.5 -translate-y-1/2 rounded-full bg-white/95" />
+                </div>
               )}
             </div>
+
+            {/* Confirm / Cancel bar after drawing & resizing */}
+            {cropRect && cropRect.right - cropRect.left >= 18 && cropRect.bottom - cropRect.top >= 18 && (
+              <div className="mt-3 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setCropRect(null)}
+                  className="rounded-xl border border-white/25 bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20"
+                >
+                  Redraw
+                </button>
+                <button
+                  type="button"
+                  onClick={finishInteractiveCrop}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-500 via-fuchsia-500 to-purple-600 px-5 py-2 text-xs font-bold text-white shadow-[0_0_20px_rgba(236,72,153,0.55)] hover:brightness-110"
+                >
+                  <Check className="h-4 w-4" />
+                  <span>Use Selection</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1041,19 +1223,19 @@ export function HinataLiveAssistant({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h2 className="truncate font-display text-sm font-extrabold tracking-tight text-white">
-                      Hinata Live Assistant
+                      StudyQuiz AI
                     </h2>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold text-cyan-200">
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold text-cyan-200">
                       <Sparkles className="h-2.5 w-2.5" />
-                      {isPreConnected ? 'Connected · Ready' : 'Live API'}
+                      {isPreConnected ? 'Ready' : 'Live'}
                     </span>
                   </div>
                   <p className="truncate text-[11px] text-purple-200/75">
                     {liveState === 'connected'
                       ? liveSpeaking
-                        ? 'Hinata is speaking live...'
-                        : 'Listening live · speak or select from screen'
-                      : `Up to ${MAX_POPUP_IMAGES} Images · Select from Screen · Rich Color Highlights`}
+                        ? 'Speaking live...'
+                        : 'Listening live · speak or select screen'
+                      : `Up to ${MAX_POPUP_IMAGES} Images · Select from Screen · ASK IN APP`}
                   </p>
                 </div>
               </div>
@@ -1121,7 +1303,7 @@ export function HinataLiveAssistant({
                 </div>
               )}
 
-            {/* Quick Action Bar: Select from Screen + Live Voice + Multi-Photo Pick (Up to 10) */}
+            {/* Quick Action Bar: [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT) + Live Voice + Photos */}
             <div className="flex flex-wrap items-center gap-2 border-b border-purple-500/20 px-4 py-2.5">
               <button
                 type="button"
@@ -1130,6 +1312,15 @@ export function HinataLiveAssistant({
               >
                 <Crop className="h-3.5 w-3.5 text-cyan-300" />
                 <span>Select from Screen</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleAskInAppClick}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-pink-400/60 bg-gradient-to-r from-rose-600/35 via-fuchsia-600/35 to-purple-600/35 px-3 py-2 text-xs font-bold text-white shadow-[0_0_16px_rgba(236,72,153,0.3)] transition hover:brightness-115 active:scale-95"
+              >
+                <ArrowUpRight className="h-3.5 w-3.5 text-cyan-300" />
+                <span>ASK IN APP</span>
               </button>
 
               <button
@@ -1155,7 +1346,7 @@ export function HinataLiveAssistant({
                     ? 'Connecting Live...'
                     : liveState === 'connected'
                       ? 'Stop Live Voice'
-                      : 'Talk Live (Voice)'}
+                      : 'Talk Live'}
                 </span>
               </button>
 
@@ -1165,7 +1356,7 @@ export function HinataLiveAssistant({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-purple-400/30 bg-purple-900/40 px-2.5 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-800/55"
               >
                 <ImagePlus className="h-3.5 w-3.5 text-purple-300" />
-                <span>Attach Photos ({stagedImages.length}/{MAX_POPUP_IMAGES})</span>
+                <span>Photos ({stagedImages.length}/{MAX_POPUP_IMAGES})</span>
               </button>
             </div>
 
@@ -1179,14 +1370,13 @@ export function HinataLiveAssistant({
                     className="h-24 w-24 object-contain drop-shadow-[0_8px_22px_rgba(168,85,247,0.45)]"
                   />
                   <p className="mt-2 font-display text-sm font-bold text-white">
-                    Tap &ldquo;Select from Screen&rdquo;, attach up to 10 images, or talk live!
+                    Ask anything, select from screen, or open in AI Chat!
                   </p>
                   <p className="mt-1 max-w-sm text-xs leading-relaxed text-purple-200/75">
-                    Draw a box around any question, formula, or diagram on screen — Hinata explains
-                    it with <strong className="text-emerald-300">glowing green answers</strong>,{' '}
-                    <strong className="text-cyan-300">cyan concepts</strong>,{' '}
-                    <strong className="text-amber-300">gold highlights</strong>, and{' '}
-                    <strong className="text-fuchsia-300">underlines</strong>.
+                    Use <strong className="text-cyan-300">Select from Screen</strong> to draw and
+                    freely resize your selection box, attach up to 10 images, or tap{' '}
+                    <strong className="text-fuchsia-300">ASK IN APP</strong> to jump straight into
+                    AI Chat.
                   </p>
                 </div>
               )}
@@ -1255,9 +1445,15 @@ export function HinataLiveAssistant({
               )}
 
               {asking && (
-                <div className="flex items-center gap-2 text-xs text-purple-200">
-                  <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
-                  <span>Hinata is analyzing with rich colored highlights &amp; underlines...</span>
+                <div
+                  data-testid="warp-scan-thinking-bar"
+                  className="warp-scan-bar flex items-center gap-3 rounded-2xl px-4 py-3 text-xs font-bold text-pink-50"
+                >
+                  <div className="warp-scan-beam" aria-hidden="true">
+                    <div className="warp-scan-laser-line" />
+                  </div>
+                  <span className="warp-scan-dot relative z-10 h-2.5 w-2.5 shrink-0 rounded-full bg-cyan-300" />
+                  <span className="relative z-10 tracking-wide">Just a sec...</span>
                 </div>
               )}
 
@@ -1353,11 +1549,7 @@ export function HinataLiveAssistant({
                   e.stopPropagation();
                   e.currentTarget.focus();
                 }}
-                placeholder={
-                  stagedImages.length > 0
-                    ? `Type your question for ${stagedImages.length} attached image(s) or press Send...`
-                    : 'Ask Hinata anything or tap Select from Screen...'
-                }
+                placeholder="ASK for anything you want •"
                 className="flex-1 rounded-2xl border border-purple-400/35 bg-[#161042] px-3.5 py-2.5 text-xs text-white placeholder:text-purple-200/55 focus:border-cyan-400 focus:outline-none"
               />
               <button

@@ -212,10 +212,12 @@ function emitJobCompleted(job: TrackedBackgroundJob): void {
   }
 }
 
+let serverSupportsBackgroundJobs: boolean | null = null;
+
 async function fetchJobEndpoint<T>(
   pathUrl: string,
   init: RequestInit = {},
-  timeoutMs = 20_000
+  timeoutMs = 15_000
 ): Promise<{ ok: boolean; status: number; nonJson: boolean; data: T | null; error?: string }> {
   const base = getActiveApiBaseUrl();
   const resolved =
@@ -278,31 +280,6 @@ async function fetchJobEndpoint<T>(
   }
 }
 
-async function wakeCloudServerBrief(maxWaitMs = 28_000): Promise<boolean> {
-  const base = getActiveApiBaseUrl();
-  const healthUrl = base ? `${base}/api/health` : '/api/health';
-  const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    try {
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 10_000);
-      try {
-        const res = await fetch(healthUrl, { method: 'GET', cache: 'no-store', signal: controller.signal });
-        const ct = res.headers.get('content-type') || '';
-        if (res.ok && ct.includes('application/json')) {
-          return true;
-        }
-      } finally {
-        window.clearTimeout(timer);
-      }
-    } catch {
-      // Keep polling while waking
-    }
-    await new Promise((r) => window.setTimeout(r, 2200));
-  }
-  return false;
-}
-
 function waitForOnlineOrDelay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined') {
@@ -315,7 +292,6 @@ function waitForOnlineOrDelay(ms: number): Promise<void> {
         resolve();
       };
       window.addEventListener('online', onOnline, { once: true });
-      // Also wake periodically in case navigator.onLine is stale on WebView
       window.setTimeout(() => {
         window.removeEventListener('online', onOnline);
         resolve();
@@ -328,11 +304,8 @@ function waitForOnlineOrDelay(ms: number): Promise<void> {
 
 /**
  * Submits ANY AI task to the persistent server-side background job runner and awaits its completion.
- * - Even if the user closes the app OR turns off the internet 100ms after submit succeeds,
- *   the server finishes the AI job and stores the result for up to 24h!
- * - If the user stays in the app, polling automatically pauses when offline and resumes when online.
- * - If an older Render server returns 404 or non-JSON cold-start HTML for /api/jobs/submit,
- *   automatically wakes up the server, retries, or transparently falls back to fallbackDirect().
+ * - If the active server does not expose /api/jobs/submit (404 or non-JSON HTML), caches
+ *   `serverSupportsBackgroundJobs = false` and transparently runs `options.fallbackDirect()` with 0ms delay!
  */
 export async function submitAndAwaitBackgroundJob<T>(options: {
   kind: ClientBgJobKind;
@@ -349,8 +322,13 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
     );
   }
 
-  // If user skipped Notifications on first launch, ask once right when starting a background AI task
   ensureBgNotificationPermissionBestEffort();
+
+  // Fast path: if we already detected that the backend does not expose /api/jobs/submit, run fallbackDirect() immediately
+  if (serverSupportsBackgroundJobs === false) {
+    const directData = await options.fallbackDirect();
+    return { data: directData, jobId: null };
+  }
 
   let submittedJob: TrackedBackgroundJob | null = null;
   try {
@@ -363,31 +341,14 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
         meta: options.meta,
       }),
     };
-    let submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
+    const submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
       '/api/jobs/submit',
       submitInit,
-      30_000
+      15_000
     );
 
-    // If Render cloud server is waking up (502/503/504/HTML non-JSON), wait for /api/health and retry once
-    if (
-      !submitRes.ok &&
-      (submitRes.status === 502 ||
-        submitRes.status === 503 ||
-        submitRes.status === 504 ||
-        (submitRes.nonJson && submitRes.status !== 404))
-    ) {
-      options.onProgress?.('Waking up StudyQuiz AI cloud server...');
-      await wakeCloudServerBrief(28_000);
-      submitRes = await fetchJobEndpoint<{ job?: TrackedBackgroundJob }>(
-        '/api/jobs/submit',
-        submitInit,
-        35_000
-      );
-    }
-
-    if (submitRes.status === 404 || (submitRes.nonJson && submitRes.status >= 500)) {
-      // Backward compatibility if pointing to an older Render server without /api/jobs/submit
+    if (submitRes.status === 404 || submitRes.nonJson) {
+      serverSupportsBackgroundJobs = false;
       const directData = await options.fallbackDirect();
       return { data: directData, jobId: null };
     }
@@ -396,15 +357,16 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
       throw new Error(submitRes.error || `Failed to start background task (${submitRes.status}).`);
     }
 
+    serverSupportsBackgroundJobs = true;
     submittedJob = submitRes.data.job;
     upsertTrackedJob(submittedJob);
     if (submittedJob.progressMessage && options.onProgress) {
       options.onProgress(submittedJob.progressMessage);
     }
   } catch (err) {
-    // If submit itself failed due to network error before server accepted it, fall back or surface cleanly
     const msg = err instanceof Error ? err.message : '';
-    if (msg === 'Network unavailable') {
+    if (msg === 'Network unavailable' || /404|unexpected response|not found/i.test(msg)) {
+      serverSupportsBackgroundJobs = false;
       const directData = await options.fallbackDirect();
       return { data: directData, jobId: null };
     }
@@ -430,7 +392,6 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
         }
 
         if (latest.status === 'completed') {
-          // Caller is still mounted and receiving the result directly, so mark applied!
           markBackgroundJobApplied(latest.id);
           return { data: latest.result as T, jobId: latest.id };
         }
@@ -451,7 +412,6 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
     } catch (pollErr) {
       const msg = pollErr instanceof Error ? pollErr.message : '';
       if (msg === 'Network unavailable') {
-        // User toggled internet off — keep waiting patiently without failing!
         continue;
       }
       throw pollErr;
@@ -465,13 +425,9 @@ export async function submitAndAwaitBackgroundJob<T>(options: {
 
 let syncInFlight = false;
 
-/**
- * Called on App boot, on `online` reconnect, and on `visibilitychange` (reopening the app).
- * Pulls every job that finished on the server while the user had closed the app or turned off internet,
- * and triggers completion handlers so quizzes, AI chat answers, video notes, and explanations appear automatically!
- */
 export async function syncBackgroundJobsNow(): Promise<TrackedBackgroundJob[]> {
   if (typeof window === 'undefined') return [];
+  if (serverSupportsBackgroundJobs === false) return getTrackedBackgroundJobs();
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return getTrackedBackgroundJobs();
   }
@@ -482,8 +438,12 @@ export async function syncBackgroundJobsNow(): Promise<TrackedBackgroundJob[]> {
     const res = await fetchJobEndpoint<{ jobs?: TrackedBackgroundJob[] }>(
       '/api/jobs',
       { method: 'GET' },
-      12_000
+      10_000
     );
+    if (res.status === 404 || res.nonJson) {
+      serverSupportsBackgroundJobs = false;
+      return getTrackedBackgroundJobs();
+    }
     if (!res.ok || !Array.isArray(res.data?.jobs)) {
       return getTrackedBackgroundJobs();
     }
@@ -729,3 +689,39 @@ export function saveChatSessions(scopeKey: string, sessions: AiChatSession[]): v
     // ignore quota
   }
 }
+
+/**
+ * Builds a compact cross-chat memory digest from the student's recent past chat sessions
+ * so opening a fresh New Chat still lets StudyQuiz AI remember past topics, doubts, and history.
+ */
+export function buildPastChatsMemoryDigest(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const scopeKey = activeUidScope || 'guest';
+    const sessions = loadChatSessions(scopeKey);
+    if (!sessions || sessions.length === 0) return '';
+
+    const digestLines: string[] = [];
+    for (const session of sessions.slice(0, 6)) {
+      const title = (session.aiTitle || session.title || 'Study Chat').trim();
+      const userTurns = session.messages
+        .filter((m) => m.role === 'user' && typeof m.text === 'string' && m.text.trim().length > 0)
+        .slice(-2)
+        .map((m) => m.text.replace(/\s+/g, ' ').trim().slice(0, 140));
+      const assistantTurns = session.messages
+        .filter((m) => m.role === 'assistant' && typeof m.text === 'string' && m.text.trim().length > 0)
+        .slice(-1)
+        .map((m) => m.text.replace(/\s+/g, ' ').trim().slice(0, 180));
+      if (userTurns.length === 0 && assistantTurns.length === 0) continue;
+      digestLines.push(
+        `- Past Chat "${title}" (${new Date(session.updatedAt).toLocaleDateString()}): Student asked: "${userTurns.join(' | ')}"${
+          assistantTurns[0] ? ` → AI covered: "${assistantTurns[0]}"` : ''
+        }`
+      );
+    }
+    return digestLines.join('\n').slice(0, 3200);
+  } catch {
+    return '';
+  }
+}
+

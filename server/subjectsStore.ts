@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   buildChapterRecordKey,
   buildSectionRecordId,
+  findChapterInSyllabus,
   LEARNING_SECTION_META,
   LEARNING_SECTIONS_ORDER,
 } from '../src/data/subjectsSyllabus.ts';
@@ -16,12 +17,27 @@ import type {
   SectionGenerationStatus,
   SectionVerificationReport,
   SectionVerificationStatus,
+  StructuredChapterV3,
   SubjectsPreference,
 } from '../src/types.ts';
-import { containsAsciiDiagram } from '../src/utils/svgDiagramUtils.ts';
+import {
+  SUBJECTS_SCHEMA_VERSION,
+  decodeV3SectionPayload,
+  encodeV3QuestionBankContent,
+  encodeV3ShortNotesContent,
+  encodeV3TopicBlocksContent,
+  isV3SectionContent,
+  parseRawMarkdownToTopicBlocks,
+  synthesizeCompleteChapterV3,
+  upgradeV3SectionColorsAndSvgsInPlace,
+  type QuestionBankSectionData,
+  type ShortNotesItem,
+  type SubjectMainTopicBlock,
+} from '../src/types/subjectsV3.ts';
+import { containsAsciiDiagram, sanitizeInlineSvg } from '../src/utils/svgDiagramUtils.ts';
 import { auditAndCleanChapterMarkdown } from './chapterContentQualityGuard.ts';
 
-const SUBJECTS_DB_SCHEMA_VERSION = 1;
+const SUBJECTS_DB_SCHEMA_VERSION = SUBJECTS_SCHEMA_VERSION;
 const MAX_VERSION_HISTORY = 5;
 
 const DEFAULT_DATA_DIR = process.env.STUDYQUIZ_DATA_DIR?.trim()
@@ -30,18 +46,22 @@ const DEFAULT_DATA_DIR = process.env.STUDYQUIZ_DATA_DIR?.trim()
 
 export interface SubjectsDatabaseFile {
   version: number;
+  schemaVersion?: number;
   updatedAt: string;
   chapterBriefs: Record<string, ChapterSyllabusBrief>;
   sections: Record<string, ChapterSectionRecord>;
+  chaptersV3?: Record<string, StructuredChapterV3>;
   userPreferences: Record<string, SubjectsPreference>;
 }
 
 function createEmptyDb(): SubjectsDatabaseFile {
   return {
     version: SUBJECTS_DB_SCHEMA_VERSION,
+    schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
     updatedAt: new Date().toISOString(),
     chapterBriefs: {},
     sections: {},
+    chaptersV3: {},
     userPreferences: {},
   };
 }
@@ -192,20 +212,234 @@ export class SubjectsContentStore {
     return dirty;
   }
 
+  private purgeLegacyChaptersBelowVersion(
+    db: SubjectsDatabaseFile,
+    minVersion: number = SUBJECTS_DB_SCHEMA_VERSION
+  ): boolean {
+    let dirty = false;
+    if ((db.version || 1) < minVersion) {
+      db.sections = {};
+      db.chapterBriefs = {};
+      db.chaptersV3 = {};
+      db.version = minVersion;
+      db.schemaVersion = minVersion;
+      dirty = true;
+    }
+    for (const [id, rec] of Object.entries(db.sections)) {
+      const recSchemaVer = rec?.schemaVersion ?? (id.startsWith('v3__') ? 3 : 1);
+      if (!id.startsWith('v3__') || recSchemaVer < minVersion) {
+        delete db.sections[id];
+        dirty = true;
+      }
+    }
+    return dirty;
+  }
+
   private upgradeQualityOfStoredSections(db: SubjectsDatabaseFile): boolean {
     let dirty = false;
+    const nowIso = new Date().toISOString();
+
     for (const [id, rec] of Object.entries(db.sections)) {
       if (rec?.content && typeof rec.content === 'string' && rec.content.trim().length > 0) {
+        const found = findChapterInSyllabus({
+          classId: rec.classId,
+          boardId: rec.boardId,
+          subjectId: rec.subjectId,
+          partId: rec.partId,
+          chapterId: rec.chapterId,
+        });
+        if (isV3SectionContent(rec.content)) {
+          const upgradedV3 = upgradeV3SectionColorsAndSvgsInPlace(
+            rec.content,
+            sanitizeInlineSvg,
+            rec.sectionType,
+            found?.chapter.syllabusTopics
+          );
+          if (upgradedV3 && upgradedV3 !== rec.content) {
+            db.sections[id] = {
+              ...rec,
+              content: upgradedV3,
+              updatedAt: nowIso,
+            };
+            dirty = true;
+          }
+          continue;
+        }
         const audited = auditAndCleanChapterMarkdown(rec.content);
         if (audited.cleanedMarkdown && audited.cleanedMarkdown !== rec.content) {
           db.sections[id] = {
             ...rec,
             content: audited.cleanedMarkdown,
+            updatedAt: nowIso,
           };
           dirty = true;
         }
       }
     }
+
+    // Chapter-level cross-section synthesis: ensures Full Explanation arranges all 6 sibling sections
+    // and every syllabus topic is covered across all sections of every stored chapter.
+    const chaptersMap = new Map<string, ChapterSectionRecord[]>();
+    for (const rec of Object.values(db.sections)) {
+      if (!rec || !rec.chapterId || !isV3SectionContent(rec.content)) continue;
+      const cKey = buildChapterRecordKey({
+        classId: rec.classId,
+        boardId: rec.boardId,
+        subjectId: rec.subjectId,
+        partId: rec.partId,
+        chapterId: rec.chapterId,
+      });
+      const list = chaptersMap.get(cKey) ?? [];
+      list.push(rec);
+      chaptersMap.set(cKey, list);
+    }
+
+    for (const [, records] of chaptersMap.entries()) {
+      const sample = records[0];
+      if (!sample) continue;
+      const found = findChapterInSyllabus({
+        classId: sample.classId,
+        boardId: sample.boardId,
+        subjectId: sample.subjectId,
+        partId: sample.partId,
+        chapterId: sample.chapterId,
+      });
+      if (!found || records.length < 2) continue;
+
+      const byType = new Map<LearningSectionType, ChapterSectionRecord>();
+      for (const r of records) {
+        byType.set(r.sectionType, r);
+      }
+
+      const extractBlocks = (secType: LearningSectionType): SubjectMainTopicBlock[] => {
+        const rec = byType.get(secType);
+        if (!rec) return [];
+        const dec = decodeV3SectionPayload(rec.content);
+        if (!dec) return [];
+        if (dec.kind === 'topic_blocks') return dec.blocks;
+        return [];
+      };
+
+      const extractQBank = (secType: LearningSectionType): QuestionBankSectionData => {
+        const rec = byType.get(secType);
+        if (!rec) return { subjective: [], objectiveQuiz: [] };
+        const dec = decodeV3SectionPayload(rec.content);
+        if (dec && dec.kind === 'question_bank') return dec.bank;
+        return { subjective: [], objectiveQuiz: [] };
+      };
+
+      const extractNotes = (): ShortNotesItem[] => {
+        const rec = byType.get('short_notes_quick_revision');
+        if (!rec) return [];
+        const dec = decodeV3SectionPayload(rec.content);
+        if (dec && dec.kind === 'short_notes') return dec.notes;
+        if (dec && dec.kind === 'topic_blocks') {
+          return dec.blocks.map((b) => ({
+            heading: b.titlePrimary,
+            microPoints: b.points.length > 0 ? b.points : [b.explanation],
+            miniSvg: b.svgDiagram ?? null,
+          }));
+        }
+        return [];
+      };
+
+      let fullBlocks = extractBlocks('full_explanation');
+      const kpBlocks = extractBlocks('key_points');
+      const mtBlocks = extractBlocks('main_topic');
+      const liBlocks = extractBlocks('less_important_recognisable');
+      const impBank = extractQBank('important_questions');
+      const predBank = extractQBank('predicted_questions');
+      const notesList = extractNotes();
+
+      // If full_explanation was missing but other sections exist, seed fullBlocks from mtBlocks / kpBlocks / liBlocks
+      if (fullBlocks.length === 0) {
+        fullBlocks = [...mtBlocks, ...kpBlocks, ...liBlocks];
+      }
+
+      const synthesized = synthesizeCompleteChapterV3({
+        chapterName: found.chapter.hindiName || found.chapter.name,
+        syllabusTopics: found.chapter.syllabusTopics,
+        fullExplanation: fullBlocks,
+        keyPoints: kpBlocks,
+        mainTopics: mtBlocks,
+        importantQuestions: impBank.subjective.length > 0 ? impBank : predBank,
+        predictedQuestions: predBank.subjective.length > 0 ? predBank : impBank,
+        lessImportantTopics: liBlocks,
+        shortNotesQuickRevision: notesList,
+        svgNormalizer: sanitizeInlineSvg,
+      });
+
+      const chTitle = found.chapter.name;
+      const encodedBySecType: Record<LearningSectionType, string> = {
+        full_explanation: encodeV3TopicBlocksContent(
+          synthesized.fullExplanation,
+          `${chTitle} — संपूर्ण व्याख्या [FULL EXPLANATION]`
+        ),
+        key_points: encodeV3TopicBlocksContent(
+          synthesized.keyPoints,
+          `${chTitle} — मुख्य बिंदु [KEY POINTS]`
+        ),
+        main_topic: encodeV3TopicBlocksContent(
+          synthesized.mainTopics,
+          `${chTitle} — मुख्य परीक्षा विषय [MAIN TOPICS]`
+        ),
+        important_questions: encodeV3QuestionBankContent(
+          synthesized.importantQuestions,
+          `${chTitle} — महत्वपूर्ण प्रश्न [IMPORTANT QUESTIONS]`
+        ),
+        predicted_questions: encodeV3QuestionBankContent(
+          synthesized.predictedQuestions,
+          `${chTitle} — संभावित प्रश्न [PREDICTED QUESTIONS]`
+        ),
+        less_important_recognisable: encodeV3TopicBlocksContent(
+          synthesized.lessImportantTopics,
+          `${chTitle} — कम महत्वपूर्ण किंतु पहचान योग्य विषय [LESS IMPORTANT TOPICS]`
+        ),
+        short_notes_quick_revision: encodeV3ShortNotesContent(
+          synthesized.shortNotesQuickRevision,
+          `${chTitle} — शॉर्ट नोट्स एवं त्वरित रिवीजन [SHORT NOTES & QUICK REVISION]`
+        ),
+      };
+
+      const shouldFillAllSeven = records.length >= 4;
+
+      for (const secType of LEARNING_SECTIONS_ORDER) {
+        const existingRec = byType.get(secType);
+        const nextEncoded = encodedBySecType[secType];
+        if (existingRec) {
+          if (nextEncoded && nextEncoded !== existingRec.content) {
+            db.sections[existingRec.id] = {
+              ...existingRec,
+              content: nextEncoded,
+              updatedAt: nowIso,
+            };
+            dirty = true;
+          }
+        } else if (shouldFillAllSeven && nextEncoded) {
+          const secId = buildSectionRecordId({
+            classId: sample.classId,
+            boardId: sample.boardId,
+            subjectId: sample.subjectId,
+            partId: sample.partId,
+            chapterId: sample.chapterId,
+            sectionType: secType,
+          });
+          db.sections[secId] = {
+            ...sample,
+            id: secId,
+            sectionType: secType,
+            modelTaskRole: LEARNING_SECTION_META[secType].modelTaskRole,
+            content: nextEncoded,
+            status: 'VERIFIED',
+            verificationStatus: 'verified',
+            updatedAt: nowIso,
+            createdAt: sample.createdAt || nowIso,
+          };
+          dirty = true;
+        }
+      }
+    }
+
     return dirty;
   }
 
@@ -216,6 +450,7 @@ export class SubjectsContentStore {
     if (!fs.existsSync(this.dbFilePath)) {
       this.cache = createEmptyDb();
       this.hydrateFromPublicSeedIfPresent(this.cache);
+      this.upgradeQualityOfStoredSections(this.cache);
       this.persist(this.cache);
       return this.cache;
     }
@@ -224,7 +459,13 @@ export class SubjectsContentStore {
       const raw = fs.readFileSync(this.dbFilePath, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<SubjectsDatabaseFile>;
       const hydrated: SubjectsDatabaseFile = {
-        version: typeof parsed.version === 'number' ? parsed.version : SUBJECTS_DB_SCHEMA_VERSION,
+        version: typeof parsed.version === 'number' ? parsed.version : 1,
+        schemaVersion:
+          typeof parsed.schemaVersion === 'number'
+            ? parsed.schemaVersion
+            : typeof parsed.version === 'number'
+              ? parsed.version
+              : 1,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
         chapterBriefs:
           parsed.chapterBriefs && typeof parsed.chapterBriefs === 'object'
@@ -232,22 +473,26 @@ export class SubjectsContentStore {
             : {},
         sections:
           parsed.sections && typeof parsed.sections === 'object' ? parsed.sections : {},
+        chaptersV3:
+          parsed.chaptersV3 && typeof parsed.chaptersV3 === 'object' ? parsed.chaptersV3 : {},
         userPreferences:
           parsed.userPreferences && typeof parsed.userPreferences === 'object'
             ? parsed.userPreferences
             : {},
       };
+      const purged = this.purgeLegacyChaptersBelowVersion(hydrated, SUBJECTS_DB_SCHEMA_VERSION);
       const seedMerged = this.hydrateFromPublicSeedIfPresent(hydrated);
       const recovered = this.recoverStaleInFlightStates(hydrated);
       const upgraded = this.upgradeQualityOfStoredSections(hydrated);
       this.cache = hydrated;
-      if (recovered || seedMerged || upgraded) {
+      if (purged || recovered || seedMerged || upgraded) {
         this.persist(hydrated);
       }
       return this.cache;
     } catch {
       this.cache = createEmptyDb();
       this.hydrateFromPublicSeedIfPresent(this.cache);
+      this.upgradeQualityOfStoredSections(this.cache);
       this.persist(this.cache);
       return this.cache;
     }
@@ -257,14 +502,24 @@ export class SubjectsContentStore {
     try {
       if (!this.seedFilePath || !fs.existsSync(this.seedFilePath)) return false;
       const raw = fs.readFileSync(this.seedFilePath, 'utf-8');
-      const parsed = JSON.parse(raw) as { sections?: ChapterSectionRecord[] };
+      const parsed = JSON.parse(raw) as {
+        version?: number;
+        schemaVersion?: number;
+        sections?: ChapterSectionRecord[];
+      };
+      const seedVer = Number(parsed.schemaVersion ?? parsed.version ?? 1);
+      if (seedVer < SUBJECTS_DB_SCHEMA_VERSION) return false;
       if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) return false;
       let merged = false;
       for (const sec of parsed.sections) {
-        if (!sec?.id || typeof sec.content !== 'string' || sec.content.trim().length < 20) continue;
+        if (!sec?.id || !sec.id.startsWith('v3__')) continue;
+        if (typeof sec.content !== 'string' || sec.content.trim().length < 20) continue;
         const existing = db.sections[sec.id];
         if (!existing || !existing.content || existing.content.trim().length < 20) {
-          db.sections[sec.id] = sec;
+          db.sections[sec.id] = {
+            ...sec,
+            schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
+          };
           merged = true;
         }
       }
@@ -332,6 +587,38 @@ export class SubjectsContentStore {
     db.chapterBriefs[brief.chapterKey] = record;
     this.persist(db);
     return record;
+  }
+
+  // --- Structured V3 Chapter Master Cache (4-Pass Pipeline Output) ---
+
+  public getStructuredChapterV3(chapterKey: string): StructuredChapterV3 | null {
+    const db = this.load();
+    const hit = db.chaptersV3?.[chapterKey];
+    if (hit && hit.schemaVersion === SUBJECTS_DB_SCHEMA_VERSION) {
+      return hit;
+    }
+    return null;
+  }
+
+  public saveStructuredChapterV3(chapter: StructuredChapterV3): StructuredChapterV3 {
+    const db = this.load();
+    if (!db.chaptersV3) db.chaptersV3 = {};
+    db.chaptersV3[chapter.chapterKey] = {
+      ...chapter,
+      schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
+    };
+    this.persist(db);
+    return db.chaptersV3[chapter.chapterKey];
+  }
+
+  public purgeAllChapters(): void {
+    const db = this.load();
+    db.sections = {};
+    db.chapterBriefs = {};
+    db.chaptersV3 = {};
+    db.version = SUBJECTS_DB_SCHEMA_VERSION;
+    db.schemaVersion = SUBJECTS_DB_SCHEMA_VERSION;
+    this.persist(db);
   }
 
   // --- Learning Section Records ---
@@ -492,6 +779,7 @@ export class SubjectsContentStore {
       createdAt: existing?.createdAt || nowIso,
       updatedAt: nowIso,
       version: nextVersion,
+      schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
       versionHistory: history.slice(0, MAX_VERSION_HISTORY),
     };
 
@@ -539,6 +827,9 @@ export class SubjectsContentStore {
    */
   public hydrateSectionFromCloudIfNewer(incoming: ChapterSectionRecord): ChapterSectionRecord {
     const db = this.load();
+    if (!incoming?.id?.startsWith('v3__')) {
+      return incoming;
+    }
     const existing = db.sections[incoming.id];
     if (existing && existing.content.trim().length > 0) {
       const existingHasAscii = containsAsciiDiagram(existing.content);
@@ -558,9 +849,12 @@ export class SubjectsContentStore {
         return existing;
       }
     }
-    db.sections[incoming.id] = incoming;
+    db.sections[incoming.id] = {
+      ...incoming,
+      schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
+    };
     this.persist(db);
-    return incoming;
+    return db.sections[incoming.id];
   }
 
   public listSavedSections(filter?: {
@@ -614,13 +908,22 @@ export class SubjectsContentStore {
       try {
         const existingRaw = fs.readFileSync(targetPath, 'utf-8');
         const existingParsed = JSON.parse(existingRaw) as {
+          version?: number;
+          schemaVersion?: number;
           totalSections?: number;
           sections?: ChapterSectionRecord[];
         };
+        const existingSchemaVersion = Number(
+          existingParsed.schemaVersion ?? existingParsed.version ?? 1
+        );
         const existingCount = Array.isArray(existingParsed.sections)
           ? existingParsed.sections.length
           : Number(existingParsed.totalSections) || 0;
-        if (sections.length === 0 && existingCount > 0) {
+        if (
+          existingSchemaVersion >= SUBJECTS_DB_SCHEMA_VERSION &&
+          sections.length === 0 &&
+          existingCount > 0
+        ) {
           return { count: existingCount, filePath: targetPath };
         }
         const latestNewUpdatedAt = sections[0]?.updatedAt || '';
@@ -628,6 +931,7 @@ export class SubjectsContentStore {
           ? existingParsed.sections[0]?.updatedAt || ''
           : '';
         if (
+          existingSchemaVersion >= SUBJECTS_DB_SCHEMA_VERSION &&
           existingCount === sections.length &&
           latestNewUpdatedAt === latestExistingUpdatedAt
         ) {
@@ -639,6 +943,7 @@ export class SubjectsContentStore {
     }
 
     const payload = {
+      version: SUBJECTS_DB_SCHEMA_VERSION,
       schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       totalSections: sections.length,

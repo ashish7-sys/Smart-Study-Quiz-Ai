@@ -22,11 +22,17 @@ import {
   syncServerSnapshotToLocal,
 } from './localOfflineStore';
 import {
+  buildPastChatsMemoryDigest,
   saveCachedFullExplain,
   saveCachedTutorReply,
   saveLastVideoStudyResult,
   submitAndAwaitBackgroundJob,
 } from './backgroundJobs';
+import { formatProfileClassAndBoard } from '../data/subjectsSyllabus';
+import {
+  fetchFriendChallengeFromCloud,
+  publishFriendChallengeToCloud,
+} from './firestoreSync';
 
 const CUSTOM_API_URL_KEY = 'studyquiz_custom_api_url';
 const REMOTE_API_URL_KEY = 'studyquiz_remote_api_url';
@@ -36,23 +42,32 @@ const ENV_API_BASE_URL =
 let backendOfflineUntilMs = 0;
 let warmUpTriggered = false;
 let keepAliveIntervalStarted = false;
+let workingRemoteBaseUrl: string | null = null;
 
-function isLegacyRenderUrl(url: string | null | undefined): boolean {
+function isKnownDefaultOrFallbackUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   const cleaned = url.trim().replace(/\/+$/, '').toLowerCase();
-  return cleaned === FALLBACK_PRODUCTION_API_URL.toLowerCase();
+  return (
+    cleaned === DEFAULT_PRODUCTION_API_URL.toLowerCase() ||
+    cleaned === FALLBACK_PRODUCTION_API_URL.toLowerCase()
+  );
 }
 
 function migrateLegacyStoredApiUrls(): void {
   if (typeof window === 'undefined') return;
   try {
-    const storedRemote = window.localStorage.getItem(REMOTE_API_URL_KEY);
-    if (isLegacyRenderUrl(storedRemote)) {
-      window.localStorage.setItem(REMOTE_API_URL_KEY, DEFAULT_PRODUCTION_API_URL);
-    }
-    const storedCustom = window.localStorage.getItem(CUSTOM_API_URL_KEY);
-    if (isLegacyRenderUrl(storedCustom)) {
-      window.localStorage.removeItem(CUSTOM_API_URL_KEY);
+    if (!isNativeCapacitorApp()) {
+      // On standard web browsers, never let a saved cloud URL override same-origin ''
+      window.localStorage.removeItem(REMOTE_API_URL_KEY);
+      const storedCustom = window.localStorage.getItem(CUSTOM_API_URL_KEY);
+      if (isKnownDefaultOrFallbackUrl(storedCustom)) {
+        window.localStorage.removeItem(CUSTOM_API_URL_KEY);
+      }
+    } else {
+      const storedCustom = window.localStorage.getItem(CUSTOM_API_URL_KEY);
+      if (isKnownDefaultOrFallbackUrl(storedCustom)) {
+        window.localStorage.removeItem(CUSTOM_API_URL_KEY);
+      }
     }
   } catch {
     // Ignore storage restrictions
@@ -72,7 +87,7 @@ function isAbortOrTimeoutError(err: unknown): boolean {
   return /signal is aborted|aborterror|timed?\s*out/i.test(str);
 }
 
-class ApiHttpError extends Error {
+export class ApiHttpError extends Error {
   status: number;
   nonJson: boolean;
   constructor(message: string, status: number, nonJson = false) {
@@ -83,18 +98,44 @@ class ApiHttpError extends Error {
   }
 }
 
+export function isMissingRouteOrLegacyServerError(err: unknown): boolean {
+  if (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /404|cannot post|not found|older version|unexpected response|failed to start background task/i.test(
+    msg
+  );
+}
+
 /** Silently wakes up cloud backend server as soon as the app opens and keeps it warm while active */
 export function warmUpAiServerInBackground(): void {
   if (typeof window === 'undefined') return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  const base = getActiveApiBaseUrl();
-  if (!base) return;
+  const candidates = getCandidateApiBaseUrls();
 
   if (!warmUpTriggered) {
     warmUpTriggered = true;
-    void fetch(`${base}/api/health`, { method: 'GET', cache: 'no-store' }).catch(() => {
-      // Silent warm-up only; ignore offline/network errors
-    });
+    for (const base of candidates) {
+      if (!base && !isNativeCapacitorApp()) {
+        void fetch('/api/health', { method: 'GET', cache: 'no-store' }).catch(() => {});
+        continue;
+      }
+      if (!base) continue;
+      void fetch(`${base}/api/health`, { method: 'GET', cache: 'no-store' })
+        .then(async (res) => {
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+            if (data?.ok === true && !workingRemoteBaseUrl) {
+              workingRemoteBaseUrl = base;
+            }
+          }
+        })
+        .catch(() => {
+          // Silent warm-up only; ignore offline/network errors
+        });
+    }
   }
 
   // Gentle 4-minute keep-alive ping ONLY while visible on external cloud servers
@@ -114,52 +155,59 @@ export function warmUpAiServerInBackground(): void {
 
 if (typeof window !== 'undefined') {
   migrateLegacyStoredApiUrls();
-  // On standard web browsers (not Capacitor APK), never allow stale APK remote URLs to hijack same-origin API calls
-  if (!isNativeCapacitorApp()) {
-    try {
-      window.localStorage.removeItem(REMOTE_API_URL_KEY);
-    } catch {
-      // Ignore storage restrictions
-    }
-  }
   window.setTimeout(() => warmUpAiServerInBackground(), 600);
 }
 
 export function getActiveApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
     const custom = window.localStorage.getItem(CUSTOM_API_URL_KEY)?.trim().replace(/\/+$/, '');
-    if (custom && !isLegacyRenderUrl(custom)) return custom;
+    if (custom && !isKnownDefaultOrFallbackUrl(custom)) return custom;
   }
   if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
 
-  // Only installed Capacitor Android APKs (running on https://localhost without Express)
-  // should use discovered/default remote cloud server URLs. Web browsers MUST talk to their own origin!
+  // Installed Capacitor Android APKs (running on https://localhost without Express)
+  // use the verified working remote server or Render production API (which accepts cross-origin APK calls without cookies).
   if (isNativeCapacitorApp()) {
-    if (typeof window !== 'undefined') {
-      const discovered = window.localStorage.getItem(REMOTE_API_URL_KEY)?.trim().replace(/\/+$/, '');
-      if (discovered && !isLegacyRenderUrl(discovered)) return discovered;
-    }
-    return DEFAULT_PRODUCTION_API_URL;
+    if (workingRemoteBaseUrl) return workingRemoteBaseUrl;
+    return FALLBACK_PRODUCTION_API_URL;
   }
   return '';
 }
 
+export function getCandidateApiBaseUrls(primaryBase?: string): string[] {
+  const first = (primaryBase ?? getActiveApiBaseUrl()).trim().replace(/\/+$/, '');
+  const list: string[] = [];
+  const pushUnique = (u: string) => {
+    const cleaned = u.trim().replace(/\/+$/, '');
+    if (!list.includes(cleaned)) list.push(cleaned);
+  };
+
+  if (!isNativeCapacitorApp()) {
+    pushUnique('');
+    if (first) pushUnique(first);
+    pushUnique(FALLBACK_PRODUCTION_API_URL);
+    return list;
+  }
+
+  if (workingRemoteBaseUrl) pushUnique(workingRemoteBaseUrl);
+  if (first) pushUnique(first);
+  pushUnique(FALLBACK_PRODUCTION_API_URL);
+  pushUnique(DEFAULT_PRODUCTION_API_URL);
+  return list;
+}
+
 export function getAlternateApiBaseUrl(currentBase?: string): string {
   const active = (currentBase ?? getActiveApiBaseUrl()).trim().replace(/\/+$/, '');
-  if (!isNativeCapacitorApp()) {
-    return active ? '' : DEFAULT_PRODUCTION_API_URL;
-  }
-  if (active.toLowerCase() === DEFAULT_PRODUCTION_API_URL.toLowerCase()) {
-    return FALLBACK_PRODUCTION_API_URL;
-  }
-  return DEFAULT_PRODUCTION_API_URL;
+  const candidates = getCandidateApiBaseUrls(active);
+  return candidates.find((c) => c !== active) ?? FALLBACK_PRODUCTION_API_URL;
 }
 
 export function setCustomApiBaseUrl(url: string): void {
   if (typeof window === 'undefined') return;
   const cleaned = url.trim().replace(/\/+$/, '');
-  if (cleaned && !isLegacyRenderUrl(cleaned)) {
+  if (cleaned && !isKnownDefaultOrFallbackUrl(cleaned)) {
     window.localStorage.setItem(CUSTOM_API_URL_KEY, cleaned);
+    workingRemoteBaseUrl = cleaned;
   } else {
     window.localStorage.removeItem(CUSTOM_API_URL_KEY);
   }
@@ -169,8 +217,7 @@ export function setCustomApiBaseUrl(url: string): void {
 export function setDiscoveredApiBaseUrl(url: string): void {
   if (typeof window === 'undefined' || !isNativeCapacitorApp()) return;
   const cleaned = url.trim().replace(/\/+$/, '');
-  // Never overwrite the active primary Cloud Run URL with an older manifest's legacy Render URL
-  if (cleaned && /^https:\/\//i.test(cleaned) && !isLegacyRenderUrl(cleaned)) {
+  if (cleaned && /^https:\/\//i.test(cleaned)) {
     window.localStorage.setItem(REMOTE_API_URL_KEY, cleaned);
     backendOfflineUntilMs = 0;
   }
@@ -215,6 +262,7 @@ export async function testApiServerConnection(
         error: 'Unexpected response from server health check.',
       };
     }
+    if (base) workingRemoteBaseUrl = base;
     backendOfflineUntilMs = 0;
     return { ok: true, url: base, latencyMs: Date.now() - started };
   } catch (err) {
@@ -277,15 +325,15 @@ async function fetchJsonWithTimeout<T>(
     const contentType = res.headers.get('content-type') || '';
     const rawBody = await res.text().catch(() => '');
     if (!contentType.includes('application/json')) {
-      if (res.status === 404 && /cannot post|not found/i.test(rawBody)) {
+      if (res.status === 404 && /cannot (post|get|put|patch|delete)|not found/i.test(rawBody)) {
         throw new ApiHttpError(
-          'Your deployed StudyQuiz AI backend server is running an older version without this route (HTTP 404). Please redeploy the latest backend to Render and try again.',
+          `Route not found on ${baseUrl || 'same-origin'} (HTTP 404).`,
           404,
           true
         );
       }
       throw new ApiHttpError(
-        `StudyQuiz AI server returned an unexpected response (${res.status}).`,
+        `StudyQuiz AI server returned a non-JSON response (${res.status}).`,
         res.status,
         true
       );
@@ -309,6 +357,9 @@ async function fetchJsonWithTimeout<T>(
           ? data.error
           : `Request failed (${res.status})`;
       throw new ApiHttpError(message, res.status, false);
+    }
+    if (baseUrl && isNativeCapacitorApp()) {
+      workingRemoteBaseUrl = baseUrl;
     }
     return data as T;
   } catch (err) {
@@ -344,6 +395,9 @@ async function waitForCloudServerAwake(baseUrl: string, maxWaitMs = 55_000): Pro
           const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
           if (data?.ok === true) {
             backendOfflineUntilMs = 0;
+            if (baseUrl && isNativeCapacitorApp()) {
+              workingRemoteBaseUrl = baseUrl;
+            }
             return true;
           }
         }
@@ -371,95 +425,58 @@ async function requestAiJson<T>(
     );
   }
 
-  const activeBase = getActiveApiBaseUrl();
+  const candidates = getCandidateApiBaseUrls();
   const maxAttempts = 2;
   let lastErr: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      const effectiveTimeout = timeoutOverrideMs ?? (attempt === 1 ? 65_000 : 85_000);
-      return await fetchJsonWithTimeout<T>(url, init, effectiveTimeout);
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : '';
-      const status = err instanceof ApiHttpError ? err.status : 0;
+    let bestHttpErr: ApiHttpError | null = null;
+    const effectiveTimeout = timeoutOverrideMs ?? (attempt === 1 ? 65_000 : 85_000);
 
-      // On Web browser, if a stale custom URL failed with network/CORS/404, immediately fall back to same-origin backend!
-      if (
-        !isNativeCapacitorApp() &&
-        activeBase &&
-        (status === 404 ||
-          status >= 500 ||
-          status === 0 ||
-          msg.includes('Failed to fetch') ||
-          msg.includes('NetworkError') ||
-          msg.includes('Load failed'))
-      ) {
-        try {
-          return await fetchJsonWithTimeout<T>(url, init, 75_000, '');
-        } catch (sameOriginErr) {
-          lastErr = sameOriginErr;
-        }
-      }
-
-      // On Android APK (or when a custom URL returns an HTML interstitial/404/5xx), automatically try the alternate production server!
-      if (
-        (isNativeCapacitorApp() || Boolean(activeBase)) &&
-        ((err instanceof ApiHttpError && err.nonJson) ||
-          status === 404 ||
-          status === 502 ||
-          status === 503 ||
-          status === 504 ||
-          status === 0 ||
-          msg.includes('Failed to fetch') ||
-          msg.includes('NetworkError') ||
-          msg.includes('Load failed'))
-      ) {
-        const alternateBase = getAlternateApiBaseUrl(activeBase);
-        if (alternateBase !== activeBase) {
-          try {
-            return await fetchJsonWithTimeout<T>(url, init, 65_000, alternateBase);
-          } catch (altErr) {
-            // If primary returned an HTML interstitial (nonJson) and alternate gave a real response/error, prefer alternate's error
-            if (err instanceof ApiHttpError && err.nonJson && altErr instanceof ApiHttpError) {
-              lastErr = altErr;
-              err = altErr;
-            }
+    for (const candidateBase of candidates) {
+      try {
+        return await fetchJsonWithTimeout<T>(url, init, effectiveTimeout, candidateBase);
+      } catch (candErr) {
+        lastErr = candErr;
+        if (candErr instanceof ApiHttpError) {
+          // Real application JSON error (400, 401, 403, 413, 429, 500 JSON error) -> surface immediately
+          if (!candErr.nonJson && candErr.status >= 400 && candErr.status < 502 && candErr.status !== 404) {
+            throw candErr;
+          }
+          if (!bestHttpErr || candErr.status === 404 || !candErr.nonJson) {
+            bestHttpErr = candErr;
           }
         }
       }
-
-      // Real application/HTTP errors (400, 401, 403, 404, 413, 429, 500 JSON error) should surface directly — NEVER misreport them as "waking up"!
-      if (err instanceof ApiHttpError && !err.nonJson && status >= 400 && status < 502) {
-        throw err;
-      }
-      if (err instanceof ApiHttpError && status === 404) {
-        throw err;
-      }
-
-      const isWakeupOrNetwork =
-        isAbortOrTimeoutError(err) ||
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError') ||
-        msg.includes('Load failed') ||
-        status === 502 ||
-        status === 503 ||
-        status === 504 ||
-        (err instanceof ApiHttpError && err.nonJson && status >= 500);
-
-      if (isWakeupOrNetwork && attempt < maxAttempts) {
-        // Actively wake up sleeping cloud server via /api/health BEFORE retrying the real payload!
-        await waitForCloudServerAwake(activeBase, 50_000);
-        continue;
-      }
-
-      if (isWakeupOrNetwork) {
-        throw new Error(
-          'Could not reach StudyQuiz AI server right now. Please check your internet connection and tap once more.'
-        );
-      }
-      throw err;
     }
+
+    // If any candidate responded with 404 or non-JSON (route not present on deployed server),
+    // throw immediately without waiting 50s in waitForCloudServerAwake so the caller's /api/chat or local fallback runs right away!
+    if (bestHttpErr && (bestHttpErr.status === 404 || bestHttpErr.nonJson)) {
+      throw bestHttpErr;
+    }
+    if (bestHttpErr) {
+      throw bestHttpErr;
+    }
+
+    const msg = lastErr instanceof Error ? lastErr.message : '';
+    const isWakeupOrNetwork =
+      isAbortOrTimeoutError(lastErr) ||
+      msg.includes('Failed to fetch') ||
+      msg.includes('NetworkError') ||
+      msg.includes('Load failed');
+
+    if (isWakeupOrNetwork && attempt < maxAttempts) {
+      await waitForCloudServerAwake(candidates[0] ?? getActiveApiBaseUrl(), 35_000);
+      continue;
+    }
+
+    if (isWakeupOrNetwork) {
+      throw new Error(
+        'Could not reach StudyQuiz AI server right now. Please check your internet connection and tap once more.'
+      );
+    }
+    throw lastErr;
   }
 
   throw lastErr instanceof Error
@@ -483,6 +500,34 @@ async function withLocalFallback<T>(
     markBackendTemporarilyOffline();
     return localCall();
   }
+}
+
+function getResolvedStudentProfileContext(): {
+  userName?: string;
+  studentClass: string;
+  pastChatsMemory?: string;
+} {
+  const currentProfile = localOfflineStore.listQuizzes().stats;
+  const userName = currentProfile.userName?.trim() || undefined;
+  let studentClass =
+    currentProfile.studentClass && currentProfile.studentClass !== 'All Classes'
+      ? currentProfile.studentClass.trim()
+      : '';
+  if (!studentClass) {
+    const subjPref = localOfflineStore.getSubjectsPreference();
+    if (subjPref) {
+      studentClass = formatProfileClassAndBoard({
+        classId: subjPref.classId,
+        boardKey: subjPref.boardId,
+      }).formattedStudentClass;
+    }
+  }
+  const pastChatsMemory = buildPastChatsMemoryDigest();
+  return {
+    userName,
+    studentClass: studentClass || 'Class 10th (Bihar Board)',
+    ...(pastChatsMemory ? { pastChatsMemory } : {}),
+  };
 }
 
 export const api = {
@@ -537,13 +582,40 @@ export const api = {
     return localOfflineStore.createQuiz(payload);
   },
 
-  createWeakPracticeQuiz(
+  async createWeakPracticeQuiz(
     questionIds: string[]
   ): Promise<{ quiz: QuizFile; stats: StudyProfileStats }> {
-    return fetchJsonWithTimeout('/api/quizzes/weak-practice', {
-      method: 'POST',
-      body: JSON.stringify({ questionIds }),
+    const localSnapshot = localOfflineStore.listQuizzes();
+    const wanted = new Set(questionIds);
+    const matchedQuestions: QuizQuestion[] = [];
+    for (const qz of localSnapshot.quizzes) {
+      if (qz.isCommunity || qz.isWeakPractice) continue;
+      for (const q of qz.questions) {
+        if (wanted.has(q.id)) {
+          matchedQuestions.push(q);
+        }
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const practiceQuiz: QuizFile = normalizeQuizFile({
+      id: `weak-practice-${Date.now().toString(36)}`,
+      title: `Weak Bank Practice (${matchedQuestions.length} Qs)`,
+      subject: 'Weak Bank',
+      language: 'Hindi',
+      pinned: false,
+      captureCount: 1,
+      questions: matchedQuestions,
+      attemptHistory: [],
+      bestScorePercent: null,
+      authorName: localSnapshot.stats.userName || 'You',
+      isCommunity: false,
+      isShared: false,
+      isWeakPractice: true,
+      sourceSummary: 'Weak Bank Practice Session',
+      createdAt: nowIso,
+      updatedAt: nowIso,
     });
+    return { quiz: practiceQuiz, stats: localSnapshot.stats };
   },
 
   async submitWeakPracticeAttempt(payload: {
@@ -600,7 +672,7 @@ export const api = {
     poolUsed?: string;
     stats: StudyProfileStats;
   }> {
-    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const resolvedProfile = getResolvedStudentProfileContext();
     const res = await requestAiJson<{
       quiz: QuizFile;
       addedQuestions: QuizQuestion[];
@@ -613,7 +685,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({
         ...payload,
-        studentClass: currentProfile.studentClass ?? undefined,
+        studentClass: resolvedProfile.studentClass,
       }),
     });
     if (res?.quiz) {
@@ -674,7 +746,7 @@ export const api = {
     modelLabel: string;
     poolUsed: string;
   }> {
-    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const resolvedProfile = getResolvedStudentProfileContext();
     const { data } = await submitAndAwaitBackgroundJob<{
       explanation: string;
       verifiedCorrectIndex?: number | null;
@@ -687,7 +759,7 @@ export const api = {
       label: `Full Explain · ${payload.question.slice(0, 48)}`,
       payload: {
         ...payload,
-        studentClass: currentProfile.studentClass ?? undefined,
+        studentClass: resolvedProfile.studentClass,
       },
       meta: {
         questionId: payload.questionId ?? payload.question.slice(0, 80),
@@ -712,7 +784,7 @@ export const api = {
     explanation: string;
     userDoubt: string;
   }): Promise<{ answer: string; modelUsed?: string; modelLabel?: string; poolUsed?: string }> {
-    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const resolvedProfile = getResolvedStudentProfileContext();
     const { data } = await submitAndAwaitBackgroundJob<{
       answer: string;
       modelUsed?: string;
@@ -723,7 +795,7 @@ export const api = {
       label: `Doubt · ${payload.userDoubt.slice(0, 48)}`,
       payload: {
         ...payload,
-        studentClass: currentProfile.studentClass ?? undefined,
+        studentClass: resolvedProfile.studentClass,
       },
       meta: {
         questionId: payload.questionId ?? payload.question.slice(0, 80),
@@ -771,11 +843,7 @@ export const api = {
         65_000
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      const isLegacy404 =
-        (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
-        /404|older version|unexpected response/i.test(msg);
-      if (!isLegacy404) {
+      if (!isMissingRouteOrLegacyServerError(err)) {
         throw err;
       }
 
@@ -867,10 +935,12 @@ export const api = {
           .slice(0, 45)
       : undefined;
 
+    const resolvedProfile = getResolvedStudentProfileContext();
     const requestBody = {
       ...payload,
-      userName: currentProfile.userName ?? undefined,
-      studentClass: currentProfile.studentClass ?? undefined,
+      userName: resolvedProfile.userName,
+      studentClass: resolvedProfile.studentClass,
+      pastChatsMemory: resolvedProfile.pastChatsMemory,
       avoidQuestions: avoidQuestions && avoidQuestions.length > 0 ? avoidQuestions : undefined,
     };
 
@@ -939,11 +1009,36 @@ export const api = {
       inactivityTimer = setTimeout(() => controller.abort(), timeoutMs);
     };
 
-    const currentProfile = localOfflineStore.listQuizzes().stats;
+    const resolvedProfile = getResolvedStudentProfileContext();
     const requestBody = {
       ...payload,
-      userName: currentProfile.userName ?? undefined,
-      studentClass: currentProfile.studentClass ?? undefined,
+      userName: resolvedProfile.userName,
+      studentClass: resolvedProfile.studentClass,
+      pastChatsMemory: resolvedProfile.pastChatsMemory,
+    };
+
+    const runChatFallback = async () => {
+      const fallbackRes = await api.sendAiChat({
+        messages: payload.messages,
+        images: payload.images,
+        extractedImageContext: payload.extractedImageContext,
+        forceQuiz: false,
+        chapterContext: payload.chapterContext,
+      });
+      if (fallbackRes.reply) {
+        callbacks.onChunk(fallbackRes.reply);
+      }
+      callbacks.onDone?.({
+        modelUsed: fallbackRes.modelUsed,
+        modelLabel: fallbackRes.modelLabel,
+        chatTitle: fallbackRes.chatTitle,
+      });
+      return {
+        fullText: fallbackRes.reply,
+        modelUsed: fallbackRes.modelUsed,
+        modelLabel: fallbackRes.modelLabel,
+        chatTitle: fallbackRes.chatTitle,
+      };
     };
 
     try {
@@ -951,12 +1046,18 @@ export const api = {
 
       const baseUrl = getActiveApiBaseUrl();
       const targetUrl = `${baseUrl}/api/ai-chat/stream`;
-      const response = await fetch(targetUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
+      let response: Response;
+      try {
+        response = await fetch(targetUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestBody),
+          signal: controller.signal,
+        });
+      } catch (fetchErr) {
+        if (options?.signal?.aborted) throw fetchErr;
+        return await runChatFallback();
+      }
 
       if (response.status === 429) {
         throw new Error(
@@ -967,36 +1068,13 @@ export const api = {
       const contentType = response.headers.get('content-type') || '';
       const isSseResponse = response.ok && Boolean(response.body) && contentType.includes('text/event-stream');
 
-      // Graceful fallback if talking to an older deployed server before Render finishes redeploying /api/ai-chat/stream
-      if (!isSseResponse && (response.status === 404 || !contentType.includes('text/event-stream'))) {
-        if (!response.ok && response.status !== 404) {
-          throw new Error(`Could not start AI stream (HTTP ${response.status}). Please retry.`);
-        }
-        const fallbackRes = await api.sendAiChat({
-          messages: payload.messages,
-          images: payload.images,
-          extractedImageContext: payload.extractedImageContext,
-          forceQuiz: false,
-          chapterContext: payload.chapterContext,
-        });
-        if (fallbackRes.reply) {
-          callbacks.onChunk(fallbackRes.reply);
-        }
-        callbacks.onDone?.({
-          modelUsed: fallbackRes.modelUsed,
-          modelLabel: fallbackRes.modelLabel,
-          chatTitle: fallbackRes.chatTitle,
-        });
-        return {
-          fullText: fallbackRes.reply,
-          modelUsed: fallbackRes.modelUsed,
-          modelLabel: fallbackRes.modelLabel,
-          chatTitle: fallbackRes.chatTitle,
-        };
+      // Graceful fallback if talking to an older deployed server without /api/ai-chat/stream
+      if (!isSseResponse) {
+        return await runChatFallback();
       }
 
       if (!response.ok || !response.body) {
-        throw new Error(`Could not start AI stream (HTTP ${response.status}). Please retry.`);
+        return await runChatFallback();
       }
 
       const reader = response.body.getReader();
@@ -1107,8 +1185,7 @@ export const api = {
             body: JSON.stringify(requestBody),
           });
         } catch (err) {
-          const is404 = err instanceof ApiHttpError && err.status === 404;
-          if (!is404) throw err;
+          if (!isMissingRouteOrLegacyServerError(err)) throw err;
 
           const rasterImages = (payload.files ?? []).filter(
             (f): f is { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; data: string; label?: string } =>
@@ -1243,8 +1320,7 @@ export const api = {
             body: JSON.stringify(requestBody),
           });
         } catch (err) {
-          const is404 = err instanceof ApiHttpError && err.status === 404;
-          if (!is404) throw err;
+          if (!isMissingRouteOrLegacyServerError(err)) throw err;
 
           const currentProfile = localSnapshot.stats;
           const targetLang = (payload.language || 'Hindi').trim();
@@ -1333,11 +1409,79 @@ export const api = {
       label: `Flashcards · ${payload.quizTitle.slice(0, 42)}`,
       payload: payload as unknown as Record<string, unknown>,
       meta: { quizId: payload.quizId, quizTitle: payload.quizTitle },
-      fallbackDirect: () =>
-        requestAiJson('/api/flashcards/curate', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }),
+      fallbackDirect: async () => {
+        try {
+          return await requestAiJson('/api/flashcards/curate', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        } catch (err) {
+          if (!isMissingRouteOrLegacyServerError(err)) throw err;
+
+          const items = payload.questions.slice(0, 80);
+          const listText = items
+            .map(
+              (q, idx) =>
+                `${idx + 1}. [ID: ${q.id}] Q: ${q.question.slice(0, 140)} | Ans: ${q.answer.slice(0, 90)}`
+            )
+            .join('\n');
+          const prompt = `From the following ${items.length} flashcards for "${payload.quizTitle}" (${payload.subject}), select the most exam-important high-yield flashcards (about 50-70% of them). Return ONLY valid JSON in the exact format: {"importantIds":["id1","id2"],"reasonsById":{"id1":"short exam reason"}}\n\n${listText}`;
+
+          try {
+            const chatRes = await requestAiJson<{
+              reply: string;
+              modelUsed: string;
+              modelLabel: string;
+            }>('/api/chat', {
+              method: 'POST',
+              body: JSON.stringify({
+                messages: [{ role: 'user', text: prompt }],
+                forceQuiz: false,
+              }),
+            });
+            const raw = chatRes.reply || '';
+            const jsonMatch = raw.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+              const parsed = JSON.parse(jsonMatch[0]) as {
+                importantIds?: string[];
+                reasonsById?: Record<string, string>;
+              };
+              const validSet = new Set(payload.questions.map((q) => q.id));
+              const importantIds = (parsed.importantIds ?? []).filter((id) => validSet.has(id));
+              if (importantIds.length > 0) {
+                return {
+                  importantIds,
+                  reasonsById: parsed.reasonsById ?? {},
+                  totalEvaluated: payload.questions.length,
+                  modelUsed: chatRes.modelUsed || 'gemini-2.5-flash',
+                  modelLabel: chatRes.modelLabel || 'Gemini Flash',
+                };
+              }
+            }
+          } catch {
+            // Fall through to deterministic high-yield selection
+          }
+
+          const highYield = payload.questions.filter((q) => q.importance === 'high');
+          const selected =
+            highYield.length > 0
+              ? highYield
+              : payload.questions.slice(0, Math.max(1, Math.ceil(payload.questions.length * 0.65)));
+          const reasonsById: Record<string, string> = {};
+          for (const q of selected) {
+            reasonsById[q.id] = q.conceptTag
+              ? `High-weightage ${q.conceptTag} exam concept`
+              : 'High-frequency exam revision concept';
+          }
+          return {
+            importantIds: selected.map((q) => q.id),
+            reasonsById,
+            totalEvaluated: payload.questions.length,
+            modelUsed: 'gemini-2.5-flash',
+            modelLabel: 'Gemini Flash',
+          };
+        }
+      },
     });
     return data;
   },
@@ -1375,15 +1519,95 @@ export const api = {
         questionMode: payload.questionMode ?? '20',
       },
       maxWaitMs: 900_000, // Up to 15 min for 7-hour to 12-hour segmented marathon lectures
-      fallbackDirect: () =>
-        requestAiJson<import('../types').VideoStudyAnalysisResult>(
-          '/api/video/analyze',
-          {
-            method: 'POST',
-            body: JSON.stringify(requestBody),
-          },
-          180_000
-        ),
+      fallbackDirect: async () => {
+        try {
+          return await requestAiJson<import('../types').VideoStudyAnalysisResult>(
+            '/api/video/analyze',
+            {
+              method: 'POST',
+              body: JSON.stringify(requestBody),
+            },
+            180_000
+          );
+        } catch (err) {
+          if (!isMissingRouteOrLegacyServerError(err)) throw err;
+
+          const isQuizAction =
+            payload.action === 'make_quiz' || payload.action === 'important_quiz';
+          const count = Math.min(100, Math.max(5, Number(payload.questionCount) || 20));
+          const cachedNotes = payload.cachedMaterial?.extractedMaterial
+            ? `\nCached Lecture Notes:\n${payload.cachedMaterial.extractedMaterial.slice(0, 2800)}`
+            : '';
+          const comment = payload.additionalComment
+            ? `\nStudent Focus / Comment: ${payload.additionalComment}`
+            : '';
+
+          if (isQuizAction) {
+            const quizPrompt = `Analyze this study video lecture (${payload.videoUrl}) and create a ${count}-question exam-focused MCQ quiz (${
+              payload.action === 'important_quiz'
+                ? 'strictly VVI high-weightage exam questions'
+                : 'complete lecture coverage'
+            }).${comment}${cachedNotes}`;
+            const chatRes = await api.sendAiChat({
+              messages: [{ role: 'user', text: quizPrompt }],
+              forceQuiz: true,
+              questionCount: count,
+            });
+            const qList = chatRes.createdQuiz?.questions ?? [];
+            const resolvedTitle =
+              payload.cachedMaterial?.videoTitle ||
+              chatRes.createdQuiz?.title ||
+              'Video Lecture Study Quiz';
+            return {
+              action: payload.action,
+              videoUrl: payload.videoUrl,
+              videoTitle: resolvedTitle,
+              suggestedTitle: resolvedTitle,
+              sourceKind: 'youtube_native' as const,
+              detectedSubject:
+                payload.cachedMaterial?.detectedSubject ||
+                chatRes.createdQuiz?.subject ||
+                'General',
+              detectedLanguage:
+                payload.cachedMaterial?.detectedLanguage ||
+                chatRes.createdQuiz?.language ||
+                'Hindi',
+              summary: chatRes.reply || `Generated ${qList.length} video lecture MCQs.`,
+              topicsCovered: payload.cachedMaterial?.topicsCovered ?? [],
+              questions: qList,
+              modelUsed: chatRes.modelUsed,
+              modelLabel: chatRes.modelLabel,
+            };
+          }
+
+          const taskDescription =
+            payload.action === 'summarize'
+              ? 'Write a structured, exam-ready summary with key takeaways, formulas, and revision bullets'
+              : payload.action === 'important_questions'
+                ? 'List the most important VVI exam questions with detailed model answers from this video lecture'
+                : 'Provide a complete, step-by-step teacher explanation of all concepts taught in this video lecture';
+          const textPrompt = `${taskDescription} for video: ${payload.videoUrl}.${comment}${cachedNotes}`;
+          const chatRes = await api.sendAiChat({
+            messages: [{ role: 'user', text: textPrompt }],
+            forceQuiz: false,
+          });
+          const resolvedTitle = payload.cachedMaterial?.videoTitle || 'Video Lecture Analysis';
+          return {
+            action: payload.action,
+            videoUrl: payload.videoUrl,
+            videoTitle: resolvedTitle,
+            suggestedTitle: resolvedTitle,
+            sourceKind: 'youtube_native' as const,
+            detectedSubject: payload.cachedMaterial?.detectedSubject || 'General',
+            detectedLanguage: payload.cachedMaterial?.detectedLanguage || 'Hindi',
+            summary: (chatRes.reply || '').slice(0, 320),
+            topicsCovered: payload.cachedMaterial?.topicsCovered ?? [],
+            responseMarkdown: chatRes.reply,
+            modelUsed: chatRes.modelUsed,
+            modelLabel: chatRes.modelLabel,
+          };
+        }
+      },
     });
 
     const normalized: import('../types').VideoStudyAnalysisResult = {
@@ -1442,8 +1666,7 @@ export const api = {
         90_000
       );
     } catch (err) {
-      const is404 = err instanceof ApiHttpError && err.status === 404;
-      if (!is404) throw err;
+      if (!isMissingRouteOrLegacyServerError(err)) throw err;
 
       // Graceful fallback to /api/chat if remote server has not yet deployed /api/video/ask
       const contextHeader = [
@@ -1630,18 +1853,53 @@ export const api = {
     });
   },
 
-  buildChallengeShareUrl(code: string): string {
+  buildChallengeShareUrl(code: string, challenge?: import('../types').FriendChallenge): string {
     const cleanCode = code.trim().toUpperCase();
+    let originBase = '';
     if (
       typeof window !== 'undefined' &&
       window.location?.origin &&
       /^https?:\/\//i.test(window.location.origin) &&
       !window.location.hostname.includes('localhost')
     ) {
-      return `${window.location.origin}/?challenge=${encodeURIComponent(cleanCode)}`;
+      originBase = window.location.origin;
+    } else {
+      originBase = (getActiveApiBaseUrl() || FALLBACK_PRODUCTION_API_URL).replace(/\/+$/, '');
     }
-    const base = getActiveApiBaseUrl() || DEFAULT_PRODUCTION_API_URL;
-    return `${base.replace(/\/+$/, '')}/?challenge=${encodeURIComponent(cleanCode)}`;
+
+    let url = `${originBase}/?challenge=${encodeURIComponent(cleanCode)}`;
+    if (challenge && Array.isArray(challenge.quiz?.questions) && challenge.quiz.questions.length <= 25) {
+      try {
+        const compact = {
+          c: challenge.code,
+          n: challenge.challengerName,
+          s: challenge.challengerScore,
+          m: challenge.markingScheme,
+          t: challenge.quiz.title,
+          u: challenge.quiz.subject,
+          l: challenge.quiz.language,
+          q: challenge.quiz.questions.map((q) => ({
+            i: q.id,
+            q: q.question,
+            o: q.options,
+            a: q.correctIndex,
+            e: (q.explanation || '').slice(0, 220),
+          })),
+        };
+        const bytes = new TextEncoder().encode(JSON.stringify(compact));
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const b64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        if (b64.length <= 6500) {
+          url += `&sqc=${b64}`;
+        }
+      } catch {
+        // Ignore encoding errors
+      }
+    }
+    return url;
   },
 
   async createFriendChallenge(payload: {
@@ -1656,49 +1914,242 @@ export const api = {
       durationSeconds: number;
     } | null;
   }): Promise<{ challenge: import('../types').FriendChallenge; shareUrl: string }> {
-    const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
-      '/api/challenges',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
+    let challenge: import('../types').FriendChallenge | null = null;
     try {
-      window.localStorage.setItem(
-        `sq_challenge_${res.challenge.code}`,
-        JSON.stringify(res.challenge)
+      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+        '/api/challenges',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        10_000
       );
+      if (res?.challenge?.code) {
+        challenge = res.challenge;
+      }
+    } catch {
+      // Fall back to local + Firestore cloud challenge generation below
+    }
+
+    if (!challenge) {
+      const code = `SQ-${Date.now().toString(36).toUpperCase().slice(-4)}${Math.random()
+        .toString(36)
+        .toUpperCase()
+        .slice(2, 4)}`;
+      const nowIso = new Date().toISOString();
+      const challengerName = (payload.challengerName || 'StudyQuiz Student').trim().slice(0, 48);
+      const correctMarks = Math.max(0.25, Number(payload.markingScheme?.correctMarks) || 1);
+      const negativeMarks = Math.max(0, Number(payload.markingScheme?.negativeMarks) || 0);
+      const questions = (payload.quiz?.questions ?? []).slice(0, 100).map((q, idx) =>
+        normalizeQuizQuestion(q, idx)
+      );
+      const maxScore = Number((questions.length * correctMarks).toFixed(2));
+      const challengerScore = payload.challengerScore
+        ? {
+            score: Number(Number(payload.challengerScore.score || 0).toFixed(2)),
+            maxScore,
+            scorePercent: Math.max(0, Math.min(100, Math.round(payload.challengerScore.scorePercent || 0))),
+            accuracyPercent: Math.max(
+              0,
+              Math.min(100, Math.round(payload.challengerScore.accuracyPercent || 0))
+            ),
+            durationSeconds: Math.max(1, Math.round(payload.challengerScore.durationSeconds || 60)),
+          }
+        : null;
+
+      challenge = {
+        code,
+        challengerName,
+        challengerScore,
+        markingScheme: payload.markingScheme,
+        quiz: {
+          ...normalizeQuizFile(payload.quiz),
+          id: `challenge-${code.toLowerCase()}`,
+          questions,
+          authorName: challengerName,
+          isCommunity: false,
+          isShared: false,
+          sourceSummary: `Friend Challenge by ${challengerName} (${code})`,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        leaderboard: challengerScore
+          ? [
+              {
+                playerName: challengerName,
+                ...challengerScore,
+                completedAt: nowIso,
+              },
+            ]
+          : [],
+        createdAt: nowIso,
+      };
+    }
+
+    try {
+      window.localStorage.setItem(`sq_challenge_${challenge.code}`, JSON.stringify(challenge));
     } catch {
       // ignore storage quota
     }
+    void publishFriendChallengeToCloud(challenge);
+
     return {
-      challenge: res.challenge,
-      shareUrl: api.buildChallengeShareUrl(res.challenge.code),
+      challenge,
+      shareUrl: api.buildChallengeShareUrl(challenge.code, challenge),
     };
   },
 
-  async getFriendChallenge(code: string): Promise<import('../types').FriendChallenge> {
-    const clean = code.trim().toUpperCase();
-    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
-    try {
-      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
-        `/api/challenges/${encodeURIComponent(normalized)}`,
-        { method: 'GET' }
-      );
-      return res.challenge;
-    } catch (err) {
+  async getFriendChallenge(codeOrUrl: string): Promise<import('../types').FriendChallenge> {
+    const raw = codeOrUrl.trim();
+
+    // 1. Check if raw string or current browser URL contains an embedded &sqc=... payload
+    const extractSqcParam = (input: string): string | null => {
+      const m = input.match(/[?&]sqc=([A-Za-z0-9_-]+)/);
+      return m?.[1] ?? null;
+    };
+    const sqcParam =
+      extractSqcParam(raw) ??
+      (typeof window !== 'undefined' ? extractSqcParam(window.location.search) : null);
+
+    if (sqcParam) {
       try {
-        const cached =
-          window.localStorage.getItem(`sq_challenge_${normalized}`) ??
-          window.localStorage.getItem(`sq_challenge_${clean}`);
-        if (cached) {
-          return JSON.parse(cached) as import('../types').FriendChallenge;
+        const b64 = sqcParam.replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
         }
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+          c: string;
+          n: string;
+          s: import('../types').FriendChallenge['challengerScore'];
+          m: import('../types').ExamMarkingScheme;
+          t: string;
+          u: string;
+          l: string;
+          q: Array<{ i: string; q: string; o: string[]; a: number; e?: string }>;
+        };
+        if (parsed && parsed.c && Array.isArray(parsed.q) && parsed.q.length > 0) {
+          const nowIso = new Date().toISOString();
+          const questions = parsed.q.map((item, idx) =>
+            normalizeQuizQuestion(
+              {
+                id: item.i || `ch-q-${idx + 1}`,
+                question: item.q,
+                options: [
+                  item.o?.[0] ?? 'A',
+                  item.o?.[1] ?? 'B',
+                  item.o?.[2] ?? 'C',
+                  item.o?.[3] ?? 'D',
+                ] as [string, string, string, string],
+                correctIndex: item.a,
+                explanation: item.e || '',
+              },
+              idx
+            )
+          );
+          const decodedChallenge: import('../types').FriendChallenge = {
+            code: parsed.c.toUpperCase(),
+            challengerName: parsed.n || 'Student',
+            challengerScore: parsed.s ?? null,
+            markingScheme: parsed.m,
+            quiz: normalizeQuizFile({
+              id: `challenge-${parsed.c.toLowerCase()}`,
+              title: parsed.t || 'Friend Challenge Quiz',
+              subject: parsed.u || 'General',
+              language: parsed.l || 'Hindi',
+              questions,
+              authorName: parsed.n || 'Student',
+              sourceSummary: `Friend Challenge (${parsed.c.toUpperCase()})`,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+            leaderboard: parsed.s
+              ? [
+                  {
+                    playerName: parsed.n || 'Student',
+                    ...parsed.s,
+                    completedAt: nowIso,
+                  },
+                ]
+              : [],
+            createdAt: nowIso,
+          };
+          try {
+            window.localStorage.setItem(
+              `sq_challenge_${decodedChallenge.code}`,
+              JSON.stringify(decodedChallenge)
+            );
+          } catch {
+            // ignore
+          }
+          return decodedChallenge;
+        }
+      } catch {
+        // Continue to code lookup
+      }
+    }
+
+    let extractedCode = raw;
+    if (raw.includes('challenge=')) {
+      const match = raw.match(/[?&]challenge=([A-Za-z0-9-]+)/i);
+      if (match?.[1]) extractedCode = match[1];
+    }
+    const clean = extractedCode.trim().toUpperCase();
+    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
+
+    // 2. Check localStorage cache first for instant loading
+    try {
+      const cached =
+        window.localStorage.getItem(`sq_challenge_${normalized}`) ??
+        window.localStorage.getItem(`sq_challenge_${clean}`);
+      if (cached) {
+        return JSON.parse(cached) as import('../types').FriendChallenge;
+      }
+    } catch {
+      // ignore
+    }
+
+    // 3. Check Firebase Firestore (/sharedQuizzes/challenge_{code}) for cross-device codes
+    const cloudChallenge = await fetchFriendChallengeFromCloud(normalized);
+    if (cloudChallenge) {
+      try {
+        window.localStorage.setItem(
+          `sq_challenge_${cloudChallenge.code}`,
+          JSON.stringify(cloudChallenge)
+        );
       } catch {
         // ignore
       }
-      throw err;
+      return cloudChallenge;
     }
+
+    // 4. Try backend /api/challenges/:code
+    try {
+      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+        `/api/challenges/${encodeURIComponent(normalized)}`,
+        { method: 'GET' },
+        10_000
+      );
+      if (res?.challenge) {
+        try {
+          window.localStorage.setItem(
+            `sq_challenge_${res.challenge.code}`,
+            JSON.stringify(res.challenge)
+          );
+        } catch {
+          // ignore
+        }
+        return res.challenge;
+      }
+    } catch {
+      // Fall through to friendly not-found error
+    }
+
+    throw new Error(
+      `Challenge "${normalized}" was not found. Ask your friend to share the full Challenge Link or verify the code.`
+    );
   },
 
   async submitChallengeScore(
@@ -1709,16 +2160,87 @@ export const api = {
       durationSeconds: number;
     }
   ): Promise<import('../types').FriendChallenge | null> {
+    const clean = code.trim().toUpperCase();
+    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
     try {
-      const clean = code.trim().toUpperCase();
       const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
-        `/api/challenges/${encodeURIComponent(clean)}/score`,
+        `/api/challenges/${encodeURIComponent(normalized)}/score`,
         {
           method: 'POST',
           body: JSON.stringify(entry),
-        }
+        },
+        10_000
       );
-      return res.challenge;
+      if (res?.challenge) {
+        try {
+          window.localStorage.setItem(
+            `sq_challenge_${normalized}`,
+            JSON.stringify(res.challenge)
+          );
+        } catch {
+          // ignore
+        }
+        return res.challenge;
+      }
+    } catch {
+      // Fall back to local authoritative grading below
+    }
+
+    try {
+      const cachedRaw =
+        window.localStorage.getItem(`sq_challenge_${normalized}`) ??
+        window.localStorage.getItem(`sq_challenge_${clean}`);
+      if (!cachedRaw) return null;
+      const challenge = JSON.parse(cachedRaw) as import('../types').FriendChallenge;
+      const questions = challenge.quiz?.questions ?? [];
+      const selectedById = new Map<string, number>();
+      for (const a of entry.answers ?? []) {
+        if (a && typeof a.questionId === 'string' && typeof a.selectedIndex === 'number') {
+          selectedById.set(a.questionId, a.selectedIndex);
+        }
+      }
+      const correctMarks = challenge.markingScheme?.correctMarks ?? 1;
+      const negativeMarks = challenge.markingScheme?.negativeMarks ?? 0;
+      let correctCount = 0;
+      let wrongCount = 0;
+      for (const q of questions) {
+        const sel = selectedById.get(q.id);
+        if (sel === undefined) continue;
+        if (sel === Number(q.correctIndex)) correctCount += 1;
+        else wrongCount += 1;
+      }
+      const totalCount = Math.max(1, questions.length);
+      const answeredCount = correctCount + wrongCount;
+      const maxScore = Number((totalCount * correctMarks).toFixed(2));
+      const rawScore = Number((correctCount * correctMarks - wrongCount * negativeMarks).toFixed(2));
+      const scorePercent = maxScore > 0 ? Math.max(0, Math.round((rawScore / maxScore) * 100)) : 0;
+      const accuracyPercent =
+        answeredCount > 0 ? Math.round((correctCount / answeredCount) * 100) : 0;
+
+      const nextBoard = [
+        ...(challenge.leaderboard ?? []),
+        {
+          playerName: (entry.playerName || 'Challenger').trim().slice(0, 48),
+          score: rawScore,
+          maxScore,
+          scorePercent,
+          accuracyPercent,
+          durationSeconds: Math.max(1, Math.round(entry.durationSeconds || 1)),
+          completedAt: new Date().toISOString(),
+        },
+      ]
+        .sort((a, b) => {
+          if (b.scorePercent !== a.scorePercent) return b.scorePercent - a.scorePercent;
+          return a.durationSeconds - b.durationSeconds;
+        })
+        .slice(0, 50);
+
+      const updated: import('../types').FriendChallenge = {
+        ...challenge,
+        leaderboard: nextBoard,
+      };
+      window.localStorage.setItem(`sq_challenge_${normalized}`, JSON.stringify(updated));
+      return updated;
     } catch {
       return null;
     }
@@ -2235,7 +2757,22 @@ export const api = {
         140_000
       );
 
-      const normalizedQuiz = normalizeQuizFile(res.quiz);
+      const isAllSubjectQuiz = options.chapterId === '__ALL_SUBJECT__';
+      const isAllPartQuiz = options.chapterId === '__ALL_PART__';
+      const scopeLevel = isAllSubjectQuiz ? 'subject' : isAllPartQuiz ? 'part' : 'chapter';
+      const scopeTag = `[SQ_SCOPE:${scopeLevel}:${options.classId.toLowerCase()}:${options.boardId.toLowerCase()}:${options.subjectId.toLowerCase()}:${(isAllSubjectQuiz ? '-' : options.partId || '-').toLowerCase()}:${(isAllSubjectQuiz || isAllPartQuiz ? '-' : options.chapterId).toLowerCase()}]`;
+
+      const rawSummary = res.quiz.sourceSummary || '';
+      const scopedSummary = rawSummary.includes('[SQ_SCOPE:')
+        ? rawSummary
+        : `${rawSummary ? `${rawSummary} ` : ''}${scopeTag}`.slice(0, 580);
+      const normalizedQuiz = normalizeQuizFile({
+        ...res.quiz,
+        sourceSummary: scopedSummary,
+        isShared:
+          (Array.isArray(res.quiz.questions) && res.quiz.questions.length >= 50) ||
+          Boolean(res.quiz.isShared),
+      });
       syncServerSnapshotToLocal({ quizzes: [normalizedQuiz] });
       return {
         ...res,
@@ -2243,24 +2780,43 @@ export const api = {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isAllSubjectQuiz = options.chapterId === '__ALL_SUBJECT__';
+      const isAllPartQuiz = options.chapterId === '__ALL_PART__';
       const isLegacy404 =
         (err instanceof ApiHttpError && (err.status === 404 || err.nonJson)) ||
-        /404|older version|unexpected response/i.test(msg);
+        /404|older version|unexpected response|Chapter not found:\s*__ALL_/i.test(msg);
       if (!isLegacy404) {
         throw err;
       }
 
-      // Automatic compatibility fallback for older deployed servers without /api/subjects/chapter/quiz:
-      // Uses local chapter sections + verified syllabus topics and routes through /api/chat (forceQuiz: true)
-      // or /api/study/extract-preview, which exist on all deployed servers since v1.0!
+      // Automatic compatibility fallback for older deployed servers without /api/subjects/chapter/quiz
       await localOfflineStore.ensureSeedHydrated();
+      const localSyllabus = localOfflineStore.buildLocalSubjectsSyllabus({
+        classId: options.classId,
+        boardId: options.boardId,
+        classLabel: options.classLabel,
+      });
+      const targetSubject =
+        localSyllabus.subjects.find((s) => s.id === options.subjectId) ??
+        localSyllabus.subjects[0];
+      const targetPart =
+        targetSubject?.hasParts && targetSubject.parts
+          ? targetSubject.parts.find((p) => p.id === options.partId) ??
+            targetSubject.parts[0] ??
+            null
+          : null;
+      const firstChapterId =
+        targetPart?.chapters[0]?.id ??
+        targetSubject?.chapters?.[0]?.id ??
+        options.chapterId;
+
       const localBundle = localOfflineStore.buildLocalChapterBundle({
         classId: options.classId,
         classLabel: options.classLabel,
         boardId: options.boardId,
         subjectId: options.subjectId,
-        partId: options.partId ?? null,
-        chapterId: options.chapterId,
+        partId: options.partId ?? targetPart?.id ?? null,
+        chapterId: isAllSubjectQuiz || isAllPartQuiz ? firstChapterId : options.chapterId,
       });
 
       const savedSectionsList = Object.values(localBundle.sections).filter(
@@ -2288,15 +2844,31 @@ export const api = {
             ? 'Deep Conceptual & HOTS Reasoning Questions'
             : options.focus === 'numerical'
               ? 'Numerical, Formula & Application Problems'
-              : 'Balanced Mix of All Chapter Topics';
+              : 'Balanced Mix of All Syllabus Topics';
+
+      const allTargetChapters = isAllSubjectQuiz
+        ? targetSubject?.hasParts && targetSubject.parts
+          ? targetSubject.parts.flatMap((p) => p.chapters)
+          : targetSubject?.chapters ?? [localBundle.chapter]
+        : isAllPartQuiz && targetPart
+          ? targetPart.chapters
+          : [localBundle.chapter];
+
+      const scopeTitleLabel = isAllSubjectQuiz
+        ? localBundle.subject.displayName
+        : isAllPartQuiz && localBundle.part
+          ? `${localBundle.subject.displayName} · ${localBundle.part.displayName}`
+          : `Ch ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name}`;
 
       const quizPrompt = [
         `Create a ${requestedCount}-question MCQ quiz for:`,
         `- Class & Board: ${localBundle.classLabel} (${localBundle.board.name})`,
-        `- Subject: ${localBundle.subject.displayName}${localBundle.part ? ` · ${localBundle.part.displayName}` : ''}`,
-        `- Chapter ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name}`,
+        `- Subject Scope: ${scopeTitleLabel}`,
+        isAllSubjectQuiz || isAllPartQuiz
+          ? `- Chapters Covered (${allTargetChapters.length}): ${allTargetChapters.map((c) => `Ch ${c.chapterNumber} ${c.name}`).join('; ')}`
+          : `- Chapter ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name}`,
         `- Official Textbook: ${localBundle.chapter.textbookReference}`,
-        `- Verified Syllabus Topics: ${localBundle.chapter.syllabusTopics.join(', ')}`,
+        `- Verified Syllabus Topics: ${allTargetChapters.flatMap((c) => c.syllabusTopics).slice(0, 35).join(', ')}`,
         `- Question Focus: ${focusLabel}`,
         `- Difficulty: ${options.difficulty.toUpperCase()}`,
         `- Output Language: ${langDirective}`,
@@ -2312,12 +2884,22 @@ export const api = {
             ? 'Conceptual'
             : options.focus === 'numerical'
               ? 'Numerical'
-              : 'Mixed';
-      const desiredTitle = `Ch ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name} (${focusShort})`;
-      const desiredSubject = localBundle.part
-        ? `${localBundle.subject.displayName} · ${localBundle.part.displayName}`
-        : localBundle.subject.displayName;
-      const sourceLabel = `Subjects · ${localBundle.classLabel} (${localBundle.board.shortName})`;
+              : isAllSubjectQuiz || isAllPartQuiz
+                ? 'Complete Syllabus'
+                : 'Mixed';
+      const desiredTitle =
+        isAllSubjectQuiz || isAllPartQuiz
+          ? `${scopeTitleLabel} · Full Quiz (${focusShort})`
+          : `Ch ${localBundle.chapter.chapterNumber}: ${localBundle.chapter.name} (${focusShort})`;
+      const desiredSubject =
+        isAllSubjectQuiz
+          ? localBundle.subject.displayName
+          : localBundle.part
+            ? `${localBundle.subject.displayName} · ${localBundle.part.displayName}`
+            : localBundle.subject.displayName;
+      const scopeLevel = isAllSubjectQuiz ? 'subject' : isAllPartQuiz ? 'part' : 'chapter';
+      const scopeTag = `[SQ_SCOPE:${scopeLevel}:${options.classId.toLowerCase()}:${options.boardId.toLowerCase()}:${options.subjectId.toLowerCase()}:${(isAllSubjectQuiz ? '-' : options.partId || '-').toLowerCase()}:${(isAllSubjectQuiz || isAllPartQuiz ? '-' : options.chapterId).toLowerCase()}]`;
+      const sourceLabel = `Subjects · ${localBundle.classLabel} (${localBundle.board.shortName}) ${scopeTag}`;
 
       try {
         const chatQuizRes = await api.sendAiChat({
@@ -2331,6 +2913,9 @@ export const api = {
             title: desiredTitle,
             subject: desiredSubject,
             sourceSummary: sourceLabel,
+            isShared:
+              chatQuizRes.createdQuiz.questions.length >= 50 ||
+              localSnapshot.settings.autoShareQuizzes,
           });
           syncServerSnapshotToLocal({ quizzes: [customizedQuiz] });
           return {
@@ -2363,7 +2948,7 @@ export const api = {
         pinned: false,
         captureCount: 1,
         bestScorePercent: null,
-        isShared: localSnapshot.settings.autoShareQuizzes && previewRes.questions.length >= 50,
+        isShared: previewRes.questions.length >= 50 || localSnapshot.settings.autoShareQuizzes,
         sharedAt: null,
         authorName: options.userName || currentProfile.userName || 'Student',
         isCommunity: false,

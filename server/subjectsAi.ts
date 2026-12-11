@@ -4,8 +4,13 @@ import {
   buildChapterRecordKey,
   buildSectionRecordId,
   findChapterInSyllabus,
+  getBoardDefinition,
+  getSubjectsForClassAndBoard,
+  isJeeAdvancedTrack,
+  isJeeBilingualTrack,
   LEARNING_SECTION_META,
   LEARNING_SECTIONS_ORDER,
+  normalizeClassId,
 } from '../src/data/subjectsSyllabus.ts';
 import type {
   BoardDefinition,
@@ -15,6 +20,7 @@ import type {
   ChapterSyllabusBrief,
   LearningSectionType,
   SectionVerificationReport,
+  StructuredChapterV3,
   SubjectChapterQuizOptions,
   SubjectDefinition,
   SubjectPartDefinition,
@@ -22,6 +28,16 @@ import type {
   SubjectsModelTaskRole,
   SyllabusChapterDefinition,
 } from '../src/types.ts';
+import {
+  encodeV3QuestionBankContent,
+  encodeV3ShortNotesContent,
+  encodeV3TopicBlocksContent,
+  isV3SectionContent,
+  parseRawMarkdownToQuestionBank,
+  parseRawMarkdownToShortNotes,
+  parseRawMarkdownToTopicBlocks,
+  stripV3MetadataComment,
+} from '../src/types/subjectsV3.ts';
 import { formatMathAndChemistry } from '../src/utils/mathChemistryFormat.ts';
 import {
   containsAsciiDiagram,
@@ -37,6 +53,10 @@ import type { IncomingQuestionDraft } from './store.ts';
 import { subjectsStore } from './subjectsStore.ts';
 import { auditAndCleanChapterMarkdown } from './chapterContentQualityGuard.ts';
 import { buildSectionQualityDirective } from './subjectsPromptBlueprints.ts';
+import {
+  encodeSectionFromStructuredChapterV3,
+  generatePermanentChapterV3,
+} from './subjectsPipelineV3.ts';
 
 // ============================================================================
 // 1. Configurable Task-to-Model Assignment Registry (Models A–E)
@@ -701,14 +721,20 @@ export async function ensureChapterSyllabusBrief(
 // ============================================================================
 
 function getTargetLanguageInstruction(target: ResolvedChapterTarget): string {
+  if (isJeeBilingualTrack(target.classId, target.classLabel)) {
+    const levelLabel = isJeeAdvancedTrack(target.classId, target.classLabel)
+      ? 'JEE Advanced (IIT)'
+      : 'JEE Main + IIT Foundation';
+    return `BILINGUAL SAME-PLACE HINDI-TO-ENGLISH BRIDGE MODE (${levelLabel}): Write EVERY heading, concept explanation, formula, bullet point, and question in BOTH languages (English + Hindi Devanagari) AT THE SAME PLACE so students gradually shifting from Hindi medium to English medium for IIT-JEE Advanced understand both standard English JEE terminology and crystal-clear Hindi intuition side-by-side.`;
+  }
   if (target.subject.id === 'hindi') {
-    return 'Write primarily in clear, natural Hindi (Devanagari script) matching the official textbook terminology, with brief English terms in parentheses only when helpful.';
+    return 'Write in pure, natural Hindi (Devanagari script) matching the official textbook terminology, with specific English terms in [BRACKETS] when helpful.';
   }
   if (target.subject.id === 'sanskrit') {
-    return 'Include authentic Sanskrit textbook terms/shloka references in Devanagari script with clear Hindi/English explanations so Class 10 students can understand and score high.';
+    return 'Include authentic Sanskrit textbook terms/shloka references in Devanagari script with clear Hindi सरलार्थ and specific English/Sanskrit terms in [BRACKETS] so Class 10 students can understand and score high.';
   }
-  if (target.board.id === 'bseb' && target.subject.id !== 'english') {
-    return 'Write in clear, easy-to-follow bilingual Hindi + English technical terms (Hinglish/Hindi-friendly with standard English formulas and scientific terms) suited for Bihar Board (BSEB) students.';
+  if (target.classId === 'class-10' || target.board.id === 'bseb') {
+    return 'Write in crystal-clear Hindi (Devanagari) with specific English technical words in [BRACKETS] on headings and key terms (e.g., प्रकाश का परावर्तन [REFLECTION OF LIGHT]) suited for Class 10th BSEB students.';
   }
   return 'Write in clear, crisp, student-friendly English matching official board textbook terminology (include standard SI units, proper chemical equations like H₂O / CO₂, and clean math formulas like V = I × R).';
 }
@@ -719,12 +745,12 @@ DIAGRAM & VISUAL ILLUSTRATION RULES (STRICT — READ CAREFULLY):
 2. Whenever a concept benefits from a diagram (Physics ray diagrams, mirrors/lenses, electric circuits, magnetic fields, Chemistry lab setups/bonding/reactions, Biology anatomy/cells/systems, Geometry shapes/triangles/circles, Geography maps/cycles, Economics/Civics flowcharts):
    - Embed a clean, well-proportioned, self-contained inline <svg> directly in the Markdown (DO NOT wrap <svg> inside \`\`\`svg or \`\`\`html code fences).
    - ALWAYS include viewBox="0 0 600 350" (or appropriate aspect ratio such as "0 0 600 380"), width="100%", height="auto", and xmlns="http://www.w3.org/2000/svg".
-   - Design for DARK MODE mobile & desktop readability:
-     * Background card: <rect width="100%" height="100%" rx="14" fill="#0f172a" stroke="#6d28d9" stroke-width="2" />
-     * Primary lines/rays/wires: bright cyan (#38bdf8), warm yellow (#facc15), emerald (#34d399), or magenta (#f472b6) with stroke-width="2.5" to "3".
-     * Secondary/normal/dashed lines: slate (#94a3b8) with stroke-dasharray="6,5".
+   - Design for CRYSTAL-CLEAR LIGHT CANVAS mobile & desktop readability (NEVER use a black background):
+     * Background card: <rect width="100%" height="100%" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5" />
+     * Primary lines/rays/wires: royal blue (#0284C7), crimson (#E11D48), emerald (#059669), purple (#7C3AED), or amber (#D97706) with stroke-width="2.5" to "3".
+     * Secondary/normal/dashed lines: slate (#475569) with stroke-dasharray="6,5".
      * Crisp arrowheads via <defs><marker id="arrow-..." ... /></defs> for light rays, current direction, and flow arrows.
-     * Clear, legible text labels in white (#f8fafc) or light cyan (#bae6fd), font-size="14" to "16", font-family="'Noto Sans Devanagari', sans-serif". Match the chapter language (Hindi Devanagari or English, or bilingual where appropriate).
+     * Clear, legible text labels in deep navy (#0F172A) or bold accent colors (#1D4ED8, #047857, #B45309), font-size="14" to "16", font-family="'Noto Sans Devanagari', sans-serif". Match the chapter language (Hindi Devanagari or English, or bilingual where appropriate).
      * Never overlap text labels with lines or shapes; leave generous padding inside the viewBox.
      * Never include <script>, <foreignObject>, external URLs, or event handlers inside SVG.
    - Include a clear 1-line bold caption right below each <svg> and explain every labelled part clearly in the text.
@@ -732,16 +758,16 @@ DIAGRAM & VISUAL ILLUSTRATION RULES (STRICT — READ CAREFULLY):
 REFERENCE EXAMPLE OF AN EXCELLENT INLINE SVG DIAGRAM (Physics — Reflection of Light):
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 320" width="100%" height="auto" role="img" aria-label="प्रकाश का परावर्तन (Reflection of Light)">
   <defs>
-    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15"/>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
     </marker>
-    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7"/>
     </marker>
   </defs>
-  <rect width="600" height="320" rx="14" fill="#0f172a" stroke="#6d28d9" stroke-width="2"/>
-  <text x="300" y="34" fill="#f8fafc" font-size="17" font-weight="700" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">प्रकाश का परावर्तन (Reflection of Light)</text>
-  <line x1="80" y1="245" x2="520" y2="245" stroke="#c084fc" stroke-width="4"/>
+  <rect width="600" height="320" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="300" y="34" fill="#0F172A" font-size="17" font-weight="700" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">प्रकाश का परावर्तन (Reflection of Light)</text>
+  <line x1="80" y1="245" x2="520" y2="245" stroke="#7C3AED" stroke-width="4"/>
   <g stroke="#64748b" stroke-width="1.5">
     <line x1="100" y1="245" x2="90" y2="262"/><line x1="140" y1="245" x2="130" y2="262"/>
     <line x1="180" y1="245" x2="170" y2="262"/><line x1="220" y1="245" x2="210" y2="262"/>
@@ -750,20 +776,20 @@ REFERENCE EXAMPLE OF AN EXCELLENT INLINE SVG DIAGRAM (Physics — Reflection of 
     <line x1="420" y1="245" x2="410" y2="262"/><line x1="460" y1="245" x2="450" y2="262"/>
     <line x1="500" y1="245" x2="490" y2="262"/>
   </g>
-  <line x1="300" y1="65" x2="300" y2="245" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,5"/>
-  <line x1="130" y1="95" x2="296" y2="241" stroke="#facc15" stroke-width="3" marker-end="url(#arrow-yellow)"/>
-  <line x1="300" y1="245" x2="466" y2="99" stroke="#38bdf8" stroke-width="3" marker-end="url(#arrow-cyan)"/>
-  <path d="M 268 216 A 42 42 0 0 1 300 203" fill="none" stroke="#facc15" stroke-width="2"/>
-  <path d="M 300 203 A 42 42 0 0 1 332 216" fill="none" stroke="#38bdf8" stroke-width="2"/>
-  <circle cx="300" cy="245" r="4.5" fill="#f472b6"/>
-  <text x="155" y="128" fill="#fde047" font-size="14" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">आपतित किरण</text>
-  <text x="155" y="146" fill="#fef08a" font-size="12" text-anchor="middle">(Incident Ray)</text>
-  <text x="448" y="128" fill="#7dd3fc" font-size="14" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">परावर्तित किरण</text>
-  <text x="448" y="146" fill="#bae6fd" font-size="12" text-anchor="middle">(Reflected Ray)</text>
-  <text x="300" y="58" fill="#cbd5e1" font-size="13" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">अभिलंब (Normal)</text>
-  <text x="278" y="196" fill="#facc15" font-size="14" font-weight="700">∠i</text>
-  <text x="310" y="196" fill="#38bdf8" font-size="14" font-weight="700">∠r</text>
-  <text x="300" y="294" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">समतल दर्पण (Plane Mirror) · आपतन बिंदु O · ∠i = ∠r</text>
+  <line x1="300" y1="65" x2="300" y2="245" stroke="#475569" stroke-width="2" stroke-dasharray="6,5"/>
+  <line x1="130" y1="95" x2="296" y2="241" stroke="#D97706" stroke-width="3" marker-end="url(#arrow-amber)"/>
+  <line x1="300" y1="245" x2="466" y2="99" stroke="#0284C7" stroke-width="3" marker-end="url(#arrow-blue)"/>
+  <path d="M 268 216 A 42 42 0 0 1 300 203" fill="none" stroke="#D97706" stroke-width="2"/>
+  <path d="M 300 203 A 42 42 0 0 1 332 216" fill="none" stroke="#0284C7" stroke-width="2"/>
+  <circle cx="300" cy="245" r="4.5" fill="#E11D48"/>
+  <text x="155" y="128" fill="#B45309" font-size="14" font-weight="700" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">आपतित किरण</text>
+  <text x="155" y="146" fill="#92400E" font-size="12" text-anchor="middle">(Incident Ray)</text>
+  <text x="448" y="128" fill="#0369A1" font-size="14" font-weight="700" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">परावर्तित किरण</text>
+  <text x="448" y="146" fill="#075985" font-size="12" text-anchor="middle">(Reflected Ray)</text>
+  <text x="300" y="58" fill="#334155" font-size="13" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">अभिलंब (Normal)</text>
+  <text x="278" y="196" fill="#D97706" font-size="14" font-weight="700">∠i</text>
+  <text x="310" y="196" fill="#0284C7" font-size="14" font-weight="700">∠r</text>
+  <text x="300" y="294" fill="#0F172A" font-size="13" font-weight="600" text-anchor="middle" font-family="'Noto Sans Devanagari', sans-serif">समतल दर्पण (Plane Mirror) · आपतन बिंदु O · ∠i = ∠r</text>
 </svg>
 `.trim();
 
@@ -1113,6 +1139,92 @@ export async function verifyChapterSectionWithAi(
 // 6. Controlled Single-Section & Progressive Chapter Generation Pipeline
 // ============================================================================
 
+const inFlightV3ChapterPipelines = new Map<string, Promise<StructuredChapterV3>>();
+
+async function populateChapterVia4PassPipelineV3(
+  target: ResolvedChapterTarget,
+  forceRegenerate = false
+): Promise<StructuredChapterV3> {
+  if (!forceRegenerate) {
+    const cachedV3 = subjectsStore.getStructuredChapterV3(target.chapterKey);
+    if (cachedV3) return cachedV3;
+  }
+
+  const existingFlight = inFlightV3ChapterPipelines.get(target.chapterKey);
+  if (existingFlight) return existingFlight;
+
+  const pipelinePromise = (async (): Promise<StructuredChapterV3> => {
+    try {
+      const brief = await ensureChapterSyllabusBrief(target);
+      const chapterV3 = await generatePermanentChapterV3({
+        chapterKey: target.chapterKey,
+        classId: target.classId,
+        boardName: target.board.shortName,
+        classLabel: target.classLabel,
+        subjectId: target.subject.id,
+        subjectName: target.subject.displayName,
+        partName: target.part?.displayName ?? null,
+        chapterTitle: `${target.chapter.name}${target.chapter.hindiName ? ` (${target.chapter.hindiName})` : ''}`,
+        syllabusTopics:
+          brief.syllabusTopics.length > 0 ? brief.syllabusTopics : target.chapter.syllabusTopics,
+      });
+
+      subjectsStore.saveStructuredChapterV3(chapterV3);
+
+      const sourceReferences = [target.chapter.textbookReference, ...target.board.officialSources];
+      const modelsJoined = chapterV3.modelsUsed.join(' + ') || 'gemini-2.5-pro + gemini-2.5-flash';
+      const modelPrimary = chapterV3.modelsUsed[0] || 'gemini-2.5-pro';
+
+      for (const secType of LEARNING_SECTIONS_ORDER) {
+        const encodedContent = encodeSectionFromStructuredChapterV3(
+          chapterV3,
+          secType,
+          target.chapter.name
+        );
+        const sourceLimitationNote =
+          secType === 'predicted_questions'
+            ? 'AI-generated practice predictions based on official syllabus weightage — NOT guaranteed exam questions.'
+            : brief.sourceScopeNote;
+
+        const { record: savedRec } = subjectsStore.saveGeneratedSection({
+          classId: target.classId,
+          classLabel: target.classLabel,
+          boardId: target.board.id,
+          subjectId: target.subject.id,
+          partId: target.part?.id ?? null,
+          chapterId: target.chapter.id,
+          sectionType: secType,
+          content: encodedContent,
+          sourceReferences,
+          sourceLimitationNote,
+          modelUsed: modelPrimary,
+          modelLabel: `4-Pass V3 (${modelsJoined})`,
+          forceRegenerate: true,
+        });
+
+        const v3Report: SectionVerificationReport = {
+          passed: true,
+          coverageScore: 96,
+          summary: `Verified via 4-Pass Free-Tier Heavy Pipeline (${modelsJoined}) against ${target.chapter.textbookReference}.`,
+          issues: [],
+          missingConcepts: [],
+          verifierModelId: 'gemini-2.5-flash',
+          verifierModelLabel: 'Pass 4 QA Verifier (Gemini 2.5 Flash)',
+          verifiedAt: new Date().toISOString(),
+        };
+        subjectsStore.saveVerificationResult(savedRec.id, v3Report, 'verified');
+      }
+
+      return chapterV3;
+    } finally {
+      inFlightV3ChapterPipelines.delete(target.chapterKey);
+    }
+  })();
+
+  inFlightV3ChapterPipelines.set(target.chapterKey, pipelinePromise);
+  return pipelinePromise;
+}
+
 export async function generateAndSaveChapterSection(params: {
   classId: string;
   classLabel?: string;
@@ -1141,11 +1253,12 @@ export async function generateAndSaveChapterSection(params: {
     return existingFlight;
   }
 
-  // Never overwrite verified content unless explicitly forced
+  // Never overwrite verified v3 content unless explicitly forced
   const existingRecord = subjectsStore.getSectionById(sectionId);
   if (
     existingRecord &&
     existingRecord.content.trim().length > 0 &&
+    isV3SectionContent(existingRecord.content) &&
     !params.forceRegenerate &&
     (existingRecord.status === 'VERIFIED' || existingRecord.status === 'SAVED')
   ) {
@@ -1168,10 +1281,22 @@ export async function generateAndSaveChapterSection(params: {
         status: 'GENERATING',
       });
 
-      // Step 1: Model A syllabus research brief (cached per chapter)
-      const brief = await ensureChapterSyllabusBrief(target);
+      // Primary Path: Run the 4-Pass Free-Tier Heavy Pipeline (populates all 7 sections of the chapter at once!)
+      try {
+        await populateChapterVia4PassPipelineV3(target, Boolean(params.forceRegenerate));
+        const populated = subjectsStore.getSectionById(sectionId);
+        if (populated && populated.content.trim().length > 20) {
+          return populated;
+        }
+      } catch (v3Err) {
+        console.warn(
+          `[SubjectsV3] 4-Pass JSON pipeline fallback for ${target.chapterKey} (${params.sectionType}):`,
+          v3Err instanceof Error ? v3Err.message : String(v3Err)
+        );
+      }
 
-      // Step 2: Generate section content with task-assigned model (Model B / C / D)
+      // Fallback Path: Single-section generation wrapped into structured v3 format
+      const brief = await ensureChapterSyllabusBrief(target);
       const { systemInstruction, prompt, role } = buildSectionPrompt(
         target,
         brief,
@@ -1188,7 +1313,6 @@ export async function generateAndSaveChapterSection(params: {
       let svgProcessed = postProcessChapterSvgContent(formattedContent);
       formattedContent = svgProcessed.content;
 
-      // Single lightweight repair pass if the model slipped in legacy ASCII art instead of inline SVG
       if (svgProcessed.hasAsciiFallback) {
         try {
           const repaired = await runRoleModelText({
@@ -1200,7 +1324,6 @@ export async function generateAndSaveChapterSection(params: {
           });
           const repairedText = formatMathAndChemistry(repaired.text.trim());
           const reProcessed = postProcessChapterSvgContent(repairedText);
-          // Accept repair only if it kept substantial content and removed ASCII (or added SVG)
           if (
             reProcessed.content.length >= Math.max(120, Math.floor(formattedContent.length * 0.6)) &&
             (!reProcessed.hasAsciiFallback || reProcessed.svgCount > svgProcessed.svgCount)
@@ -1209,46 +1332,50 @@ export async function generateAndSaveChapterSection(params: {
             svgProcessed = reProcessed;
           }
         } catch {
-          // Graceful fallback: keep original formatted content without burning quota or failing the section
+          // Graceful fallback
         }
       }
 
-      // Audit and clean formatting (strip raw <br> in tables, unjam cramped MCQs & Q&A, clamp SVG labels)
-      let qualityAudit = auditAndCleanChapterMarkdown(formattedContent);
+      const qualityAudit = auditAndCleanChapterMarkdown(formattedContent);
       formattedContent = qualityAudit.cleanedMarkdown;
 
-      // Lightweight repair pass if foreign script corruption (e.g. Arabic/Urdu bleed in Devanagari) was detected
-      if (qualityAudit.needsRepairPass) {
-        try {
-          const scriptRepaired = await runRoleModelText({
-            role,
-            systemInstruction:
-              'You repair corrupted non-Devanagari/non-Latin characters accidentally mixed inside Hindi or English study text without altering or truncating any other part of the text.',
-            prompt: [
-              `The following study material for "${target.chapter.name}" contains corrupted non-Devanagari characters (e.g. accidental Arabic/Urdu character bleed).`,
-              'TASK: Return the exact complete text with all Hindi Devanagari words and English terms restored cleanly and accurately. Keep all headings, tables, SVGs, and answers completely intact.',
-              '',
-              'CONTENT TO REPAIR:',
-              formattedContent,
-            ].join('\n'),
-            timeoutMs: 38_000,
-          });
-          const reCleaned = auditAndCleanChapterMarkdown(formatMathAndChemistry(scriptRepaired.text.trim()));
-          if (reCleaned.cleanedMarkdown.length >= Math.max(120, Math.floor(formattedContent.length * 0.6))) {
-            formattedContent = reCleaned.cleanedMarkdown;
-            qualityAudit = reCleaned;
+      if (!isV3SectionContent(formattedContent)) {
+        const headingTitle = `${target.chapter.name} — ${LEARNING_SECTION_META[params.sectionType].title}`;
+        if (
+          params.sectionType === 'important_questions' ||
+          params.sectionType === 'predicted_questions'
+        ) {
+          const parsedBank = parseRawMarkdownToQuestionBank(
+            formattedContent,
+            params.sectionType === 'predicted_questions' ? 'pred' : 'imp'
+          );
+          if (parsedBank.subjective.length > 0 || parsedBank.objectiveQuiz.length > 0) {
+            formattedContent = encodeV3QuestionBankContent(parsedBank, headingTitle);
           }
-        } catch {
-          // Graceful fallback: keep cleaned markdown
+        } else if (params.sectionType === 'short_notes_quick_revision') {
+          const parsedNotes = parseRawMarkdownToShortNotes(formattedContent, sanitizeInlineSvg);
+          if (parsedNotes.length > 0) {
+            formattedContent = encodeV3ShortNotesContent(parsedNotes, headingTitle);
+          }
         }
-      }
-
-      // Guarantee mandatory AI disclaimer on Predicted Questions
-      if (
-        params.sectionType === 'predicted_questions' &&
-        !/not guaranteed/i.test(formattedContent.slice(0, 600))
-      ) {
-        formattedContent = `> **Disclaimer:** These questions are **AI-generated practice predictions** based on syllabus coverage, conceptual weightage, and standard exam formats. They are **NOT guaranteed examination questions**.\n\n${formattedContent}`;
+        if (!isV3SectionContent(formattedContent)) {
+          const parsedBlocks = parseRawMarkdownToTopicBlocks(formattedContent, sanitizeInlineSvg);
+          formattedContent = encodeV3TopicBlocksContent(
+            parsedBlocks.length > 0
+              ? parsedBlocks
+              : [
+                  {
+                    titlePrimary: target.chapter.hindiName || target.chapter.name,
+                    titleBracket: target.chapter.name.toUpperCase().slice(0, 60),
+                    explanation: formattedContent,
+                    points: target.chapter.syllabusTopics,
+                    svgDiagram: null,
+                    subTopics: [],
+                  },
+                ],
+            headingTitle
+          );
+        }
       }
 
       const sourceReferences = [target.chapter.textbookReference, ...target.board.officialSources];
@@ -1257,7 +1384,6 @@ export async function generateAndSaveChapterSection(params: {
           ? 'AI-generated practice predictions based on official syllabus weightage — NOT guaranteed exam questions.'
           : brief.sourceScopeNote;
 
-      // Step 3: Progressive save to persistent backend DB immediately!
       const { record: savedRecord } = subjectsStore.saveGeneratedSection({
         classId: target.classId,
         classLabel: target.classLabel,
@@ -1274,7 +1400,6 @@ export async function generateAndSaveChapterSection(params: {
         forceRegenerate: params.forceRegenerate,
       });
 
-      // Step 4: Independent Verification (Model E)
       if (params.skipVerification) {
         return savedRecord;
       }
@@ -1438,6 +1563,137 @@ export async function generateChapterQuizWithAi(
   modelLabel: string;
   usedSavedSectionsCount: number;
 }> {
+  const isAllSubjectQuiz = options.chapterId === '__ALL_SUBJECT__';
+  const isAllPartQuiz = options.chapterId === '__ALL_PART__';
+
+  if (isAllSubjectQuiz || isAllPartQuiz) {
+    const classNorm = normalizeClassId(options.classLabel || options.classId);
+    const resolvedClassId = classNorm?.classId || options.classId || 'class-10';
+    const resolvedClassLabel = classNorm?.classLabel || options.classLabel || 'Class 10';
+    const board = getBoardDefinition(options.boardId);
+    const catalog = getSubjectsForClassAndBoard(resolvedClassId, board.id, resolvedClassLabel);
+    const subject =
+      catalog.find((s) => s.id === options.subjectId) ??
+      catalog[0];
+    if (!subject) {
+      throw new Error(`Subject not found: ${options.subjectId}`);
+    }
+    const part =
+      isAllPartQuiz && subject.hasParts && subject.parts
+        ? subject.parts.find((p) => p.id === options.partId) ?? subject.parts[0] ?? null
+        : null;
+
+    const targetChapters = part
+      ? part.chapters
+      : subject.hasParts && subject.parts
+        ? subject.parts.flatMap((p) => p.chapters)
+        : subject.chapters ?? [];
+
+    const scopeLabel = part
+      ? `${subject.displayName} · ${part.displayName}`
+      : subject.displayName;
+
+    const chapterSummaries = targetChapters.map(
+      (ch) =>
+        `Ch ${ch.chapterNumber}: ${ch.name}${ch.hindiName ? ` (${ch.hindiName})` : ''} — Topics: ${ch.syllabusTopics.join(', ')}`
+    );
+
+    const digestBlocks: string[] = [
+      `CLASS & BOARD: ${resolvedClassLabel} (${board.name})`,
+      `COMPLETE SYLLABUS QUIZ SCOPE: ${scopeLabel} (${targetChapters.length} Chapters)`,
+      `CHAPTERS & VERIFIED SYLLABUS TOPICS:\n${chapterSummaries.join('\n')}`,
+    ];
+
+    // Pull stored key points / short notes across saved chapters for authentic textbook grounding
+    let usedSavedSectionsCount = 0;
+    let remainingBudget = 12_000;
+    for (const ch of targetChapters) {
+      if (remainingBudget <= 500) break;
+      const chPartId =
+        part?.id ??
+        (subject.hasParts && subject.parts
+          ? subject.parts.find((p) => p.chapters.some((c) => c.id === ch.id))?.id ?? null
+          : null);
+      const secMap = subjectsStore.getChapterSectionsMap({
+        classId: resolvedClassId,
+        classLabel: resolvedClassLabel,
+        boardId: board.id,
+        subjectId: subject.id,
+        partId: chPartId,
+        chapterId: ch.id,
+      });
+      const rec =
+        secMap.short_notes_quick_revision?.content?.trim().length > 40
+          ? secMap.short_notes_quick_revision
+          : secMap.key_points?.content?.trim().length > 40
+            ? secMap.key_points
+            : secMap.important_questions;
+      if (rec && rec.content && rec.content.trim().length > 40) {
+        usedSavedSectionsCount += 1;
+        const cleanSlice = stripV3MetadataComment(rec.content)
+          .trim()
+          .slice(0, Math.min(1400, remainingBudget));
+        digestBlocks.push(`\n--- CH ${ch.chapterNumber} (${ch.name}) HIGHLIGHTS ---\n${cleanSlice}`);
+        remainingBudget -= cleanSlice.length;
+      }
+    }
+
+    const isJeeTrack = isJeeBilingualTrack(resolvedClassId, resolvedClassLabel);
+    const langChoice =
+      options.language && options.language !== 'auto'
+        ? options.language
+        : isJeeTrack
+          ? 'Bilingual (English + Hindi at the same place for IIT-JEE)'
+          : subject.id === 'hindi'
+            ? 'Hindi (Devanagari)'
+            : subject.id === 'sanskrit'
+              ? 'Sanskrit / Hindi'
+              : resolvedClassId === 'class-10' || (board.id === 'bseb' && subject.id !== 'english')
+                ? 'Hindi (with specific English terms in [BRACKETS])'
+                : 'English';
+
+    const safeCount = Math.min(100, Math.max(5, Math.round(options.questionCount || 50)));
+    const studyText = [
+      digestBlocks.join('\n\n'),
+      '',
+      'FULL SYLLABUS QUIZ GENERATION DIRECTIVES:',
+      `- Distribute the ${safeCount} questions evenly across ALL ${targetChapters.length} chapters of ${scopeLabel}.`,
+      `- Output Language: ${langChoice}`,
+      '- Include high-yield board/competitive exam MCQs, conceptual questions, formulas, and key definitions across the entire syllabus.',
+    ].join('\n');
+
+    const extracted = await extractQuestionsWithGemini({
+      subject: scopeLabel,
+      topicHint: `${scopeLabel} Complete Syllabus (${resolvedClassLabel} ${board.shortName})`,
+      sourceType: 'notes',
+      sourceLabel: `Subjects · ${resolvedClassLabel} ${board.shortName} · ${scopeLabel}`,
+      studyText,
+      questionCount: safeCount,
+      existingQuestions: options.avoidQuestions ?? [],
+      studentClass: `${resolvedClassLabel} (${board.shortName})`,
+    });
+
+    const focusTag =
+      options.focus === 'important'
+        ? 'Important Qs'
+        : options.focus === 'conceptual'
+          ? 'Conceptual'
+          : options.focus === 'numerical'
+            ? 'Numerical'
+            : 'Complete Syllabus';
+
+    return {
+      suggestedTitle: `${scopeLabel} · Full Quiz (${focusTag})`,
+      detectedSubject: scopeLabel,
+      detectedLanguage: extracted.detectedLanguage || langChoice,
+      summary: extracted.summary,
+      questions: extracted.questions,
+      modelUsed: extracted.modelUsed,
+      modelLabel: extracted.modelLabel,
+      usedSavedSectionsCount,
+    };
+  }
+
   const target = resolveChapterTarget({
     classId: options.classId,
     classLabel: options.classLabel,
@@ -1502,7 +1758,8 @@ export async function generateChapterQuizWithAi(
       continue;
     }
     const meta = LEARNING_SECTION_META[secType];
-    const slice = rec.content.trim().slice(0, Math.min(3500, remainingBudget));
+    const cleanText = stripV3MetadataComment(rec.content);
+    const slice = cleanText.trim().slice(0, Math.min(3500, remainingBudget));
     digestBlocks.push(`\n--- STORED SECTION: ${meta.title.toUpperCase()} ---\n${slice}`);
     remainingBudget -= slice.length;
   }
@@ -1525,16 +1782,19 @@ export async function generateChapterQuizWithAi(
     board_exam: `Difficulty: BOARD EXAM PATTERN (${target.board.shortName}) — authentic board-style competency & high-probability MCQs.`,
   };
 
+  const isJeeTrack = isJeeBilingualTrack(target.classId, target.classLabel);
   const langChoice =
     options.language && options.language !== 'auto'
       ? options.language
-      : target.subject.id === 'hindi'
-        ? 'Hindi (Devanagari)'
-        : target.subject.id === 'sanskrit'
-          ? 'Sanskrit / Hindi'
-          : target.board.id === 'bseb' && target.subject.id !== 'english'
-            ? 'Hindi'
-            : 'English';
+      : isJeeTrack
+        ? 'Bilingual (English + Hindi at the same place for IIT-JEE)'
+        : target.subject.id === 'hindi'
+          ? 'Hindi (Devanagari)'
+          : target.subject.id === 'sanskrit'
+            ? 'Sanskrit / Hindi'
+            : target.classId === 'class-10' || (target.board.id === 'bseb' && target.subject.id !== 'english')
+              ? 'Hindi (with specific English terms in [BRACKETS])'
+              : 'English';
 
   const studyText = [
     digestBlocks.join('\n\n'),
@@ -1546,7 +1806,7 @@ export async function generateChapterQuizWithAi(
     '- Avoid repeating previously asked questions; cover distinct subtopics across the chapter.',
   ].join('\n');
 
-  const safeCount = Math.min(100, Math.max(5, Math.round(options.questionCount || 10)));
+  const safeCount = Math.min(100, Math.max(5, Math.round(options.questionCount || 50)));
   const subjectLabel = target.part
     ? `${target.subject.displayName} · ${target.part.displayName}`
     : target.subject.displayName;

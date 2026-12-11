@@ -7,12 +7,15 @@ import {
   buildChapterExportFolderPath,
   buildChapterRecordKey,
   buildSectionRecordId,
+  doesClassRequireBoard,
   EDUCATION_BOARDS,
   findChapterInSyllabus,
+  formatProfileClassAndBoard,
   getSubjectsForClassAndBoard,
   LEARNING_SECTIONS_ORDER,
   normalizeBoardId,
   normalizeClassId,
+  parseProfileClassAndBoard,
 } from '../src/data/subjectsSyllabus';
 import { computeChapterProgress, SubjectsContentStore } from './subjectsStore';
 
@@ -84,7 +87,7 @@ test('Switching board from BSEB to CBSE or ICSE updates syllabus chapters cleanl
   assert.ok(icseEng?.chapters?.[0].name.includes('Julius Caesar'));
 });
 
-test('normalizeClassId extracts both class and board when present, and null board when absent', () => {
+test('normalizeClassId extracts both class and board when present, and maps JEE / JEE Advance tracks accurately', () => {
   const withBoard = normalizeClassId('Class 10 (Bihar Board)');
   assert.equal(withBoard.classId, 'class-10');
   assert.equal(withBoard.classLabel, 'Class 10');
@@ -93,9 +96,14 @@ test('normalizeClassId extracts both class and board when present, and null boar
   const withoutBoard = normalizeClassId('Class 10');
   assert.equal(withoutBoard.classId, 'class-10');
   assert.equal(withoutBoard.extractedBoardId, null);
+
+  assert.equal(normalizeClassId('CLASS 11 JEE').classId, 'class-11-jee');
+  assert.equal(normalizeClassId('CLASS 11 JEE ADVANCE').classId, 'class-11-jee-adv');
+  assert.equal(normalizeClassId('CLASS 12TH JEE').classId, 'class-12-jee');
+  assert.equal(normalizeClassId('CLASS 12TH JEE ADVANCE').classId, 'class-12-jee-adv');
 });
 
-test('Deterministic IDs and ZIP export folder paths are clean and Firestore-safe', () => {
+test('Deterministic IDs use v3__ prefix and ZIP export folder paths are clean and Firestore-safe', () => {
   const secId = buildSectionRecordId({
     classId: 'class-10',
     boardId: 'bseb',
@@ -104,6 +112,7 @@ test('Deterministic IDs and ZIP export folder paths are clean and Firestore-safe
     chapterId: 'c10_bseb_phy_ch03_electricity',
     sectionType: 'full_explanation',
   });
+  assert.ok(secId.startsWith('v3__'), 'Section ID must start with v3__ prefix');
   assert.match(secId, /^[a-zA-Z0-9_-]{1,128}$/);
 
   const chKey = buildChapterRecordKey({
@@ -125,7 +134,7 @@ test('Deterministic IDs and ZIP export folder paths are clean and Firestore-safe
   assert.equal(folder, 'Class_10/Science/Physics/Chapter_03_Electricity');
 });
 
-test('SubjectsContentStore persists sections atomically, archives versions, protects verified content, and recovers stale states', () => {
+test('SubjectsContentStore persists v3 sections atomically, purges legacy v1/v2 records, archives versions, protects verified content, and recovers stale states', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studyquiz-subjects-test-'));
   try {
     const store = new SubjectsContentStore(tmpDir, 'test-subjects.db.json', null);
@@ -133,7 +142,7 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
     // Save preference
     const savedPref = store.saveUserPreference('client-test-1', {
       classId: 'class-10',
-      classLabel: 'Class 10',
+      classLabel: 'Class 10th BSEB',
       boardId: 'bseb',
     });
     assert.equal(savedPref.boardId, 'bseb');
@@ -150,7 +159,7 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
 
     const baseTarget = {
       classId: 'class-10',
-      classLabel: 'Class 10',
+      classLabel: 'Class 10th BSEB',
       boardId: 'bseb' as const,
       subjectId: 'science',
       partId: 'physics',
@@ -158,17 +167,18 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
       sectionType: 'full_explanation' as const,
     };
 
-    // Save v1 content
+    // Save first v3 content
     const v1Res = store.saveGeneratedSection({
       ...baseTarget,
-      content: '## विद्युत धारा (Electric Current)\nओम का नियम: V = IR ...',
+      content: '## विद्युत धारा [Electric Current]\nओम का नियम [Ohm\'s Law]: V = IR ...',
       sourceReferences: ['BSEB / SCERT विज्ञान कक्षा 10'],
       sourceLimitationNote: null,
-      modelUsed: 'gemini-4-hydrogen',
-      modelLabel: 'Gemini 4 Hydrogen',
+      modelUsed: 'gemini-2.5-pro',
+      modelLabel: 'Gemini 2.5 Pro (4-Pass Pipeline V3)',
     });
     assert.equal(v1Res.skippedBecauseVerified, false);
     assert.equal(v1Res.record.version, 1);
+    assert.equal(v1Res.record.schemaVersion, 3);
     assert.equal(v1Res.record.status, 'SAVED');
 
     // Mark as VERIFIED
@@ -180,8 +190,8 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
         summary: 'Complete BSEB syllabus coverage.',
         issues: [],
         missingConcepts: [],
-        verifierModelId: 'gemini-3-flash-preview',
-        verifierModelLabel: 'Gemini 3 Flash',
+        verifierModelId: 'gemini-2.5-flash',
+        verifierModelLabel: 'Gemini 2.5 Flash',
         verifiedAt: new Date().toISOString(),
       },
       'verified'
@@ -194,8 +204,8 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
       content: 'Overwritten draft',
       sourceReferences: [],
       sourceLimitationNote: null,
-      modelUsed: 'gemini-3.5-flash-lite',
-      modelLabel: 'Gemini 3.5 Flash Lite',
+      modelUsed: 'gemini-2.5-flash',
+      modelLabel: 'Gemini 2.5 Flash',
       forceRegenerate: false,
     });
     assert.equal(protectedRes.skippedBecauseVerified, true);
@@ -205,11 +215,11 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
     // Forced regeneration archives v1 into versionHistory and increments to v2
     const v2Res = store.saveGeneratedSection({
       ...baseTarget,
-      content: '## विद्युत धारा (Revised v2)\nविस्तृत व्याख्या और सूत्र V = IR, P = VI',
+      content: '## विद्युत धारा [Electric Current] (Revised)\nविस्तृत व्याख्या और सूत्र V = IR, P = VI',
       sourceReferences: ['BSEB / SCERT विज्ञान कक्षा 10'],
       sourceLimitationNote: null,
-      modelUsed: 'gemini-4-hydrogen',
-      modelLabel: 'Gemini 4 Hydrogen',
+      modelUsed: 'gemini-2.5-pro',
+      modelLabel: 'Gemini 2.5 Pro (4-Pass Pipeline V3)',
       forceRegenerate: true,
     });
     assert.equal(v2Res.skippedBecauseVerified, false);
@@ -227,7 +237,7 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
     const reloadedStore = new SubjectsContentStore(tmpDir, 'test-subjects.db.json', null);
     const sectionsMap = reloadedStore.getChapterSectionsMap({
       classId: 'class-10',
-      classLabel: 'Class 10',
+      classLabel: 'Class 10th BSEB',
       boardId: 'bseb',
       subjectId: 'science',
       partId: 'physics',
@@ -243,7 +253,7 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
     assert.equal(progress.savedSections, 1);
     assert.equal(progress.completionPercent, Math.round((1 / 7) * 100));
 
-    // Seed snapshot export -> fresh install store auto-hydrates without any prior DB
+    // Seed snapshot export -> fresh install store auto-hydrates v3 sections without any prior DB
     const seedPath = path.join(tmpDir, 'subjects-seed.json');
     const exported = reloadedStore.exportPublicSeedSnapshot(seedPath);
     assert.equal(exported.count, 1);
@@ -251,26 +261,73 @@ test('SubjectsContentStore persists sections atomically, archives versions, prot
 
     const freshInstallStore = new SubjectsContentStore(tmpDir, 'fresh-install.db.json', seedPath);
     const hydratedRec = freshInstallStore.getSectionById(v2Res.record.id);
-    assert.ok(hydratedRec, 'Fresh install store must auto-hydrate exported seed sections');
+    assert.ok(hydratedRec, 'Fresh install store must auto-hydrate exported v3 seed sections');
     assert.ok(hydratedRec.content.includes('विस्तृत व्याख्या'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('Autonomous global generator prioritizes Bihar Board (BSEB) Class 10 before CBSE and ICSE', async () => {
+test('Autonomous global generator follows exact 5-track priority sequence: 1. Class 10th BSEB -> 2. CLASS 11 JEE -> 3. CLASS 11 JEE ADVANCE -> 4. CLASS 12TH JEE -> 5. CLASS 12TH JEE ADVANCE', async () => {
   const { buildGlobalAutopilotQueue } = await import('./subjectsAutoGenerator');
   const queue = buildGlobalAutopilotQueue();
-  assert.ok(queue.length >= 400, 'Queue should cover all Class 10 BSEB, CBSE, and ICSE sections');
+  assert.equal(
+    queue.length,
+    1225,
+    `Queue should cover all 1225 sections across the 5 priority tracks (Class 10th BSEB + Class 11/12 JEE & JEE Advance), got ${queue.length}`
+  );
 
-  const firstBsebIdx = queue.findIndex((item) => item.boardId === 'bseb' && item.classId === 'class-10');
-  const lastBsebIdx = queue.map((i) => i.boardId).lastIndexOf('bseb');
-  const firstCbseIdx = queue.findIndex((item) => item.boardId === 'cbse' && item.classId === 'class-10');
-  const firstIcseIdx = queue.findIndex((item) => item.boardId === 'icse' && item.classId === 'class-10');
+  const idx10Bseb = queue.findIndex((i) => i.classId === 'class-10' && i.boardId === 'bseb');
+  const idx11Jee = queue.findIndex((i) => i.classId === 'class-11-jee');
+  const idx11JeeAdv = queue.findIndex((i) => i.classId === 'class-11-jee-adv');
+  const idx12Jee = queue.findIndex((i) => i.classId === 'class-12-jee');
+  const idx12JeeAdv = queue.findIndex((i) => i.classId === 'class-12-jee-adv');
 
-  assert.equal(firstBsebIdx, 0, 'Bihar Board (BSEB) Class 10 must be index 0');
-  assert.ok(lastBsebIdx < firstCbseIdx, 'All BSEB Class 10 sections must queue before CBSE');
-  assert.ok(firstCbseIdx < firstIcseIdx, 'CBSE Class 10 sections must queue before ICSE');
+  assert.equal(idx10Bseb, 0, '1. Class 10th BSEB must start at index 0');
+  assert.ok(idx10Bseb < idx11Jee, '1. Class 10th BSEB must precede 2. CLASS 11 JEE');
+  assert.ok(idx11Jee < idx11JeeAdv, '2. CLASS 11 JEE must precede 3. CLASS 11 JEE ADVANCE');
+  assert.ok(idx11JeeAdv < idx12Jee, '3. CLASS 11 JEE ADVANCE must precede 4. CLASS 12TH JEE');
+  assert.ok(idx12Jee < idx12JeeAdv, '4. CLASS 12TH JEE must precede 5. CLASS 12TH JEE ADVANCE');
+});
+
+test('getSubjectPedagogyProfile enforces Hindi+[English terms] for Class 10th BSEB and Bilingual Same-Place Hindi-to-English transition for Class 11/12 JEE & JEE Advance', async () => {
+  const { getSubjectPedagogyProfile } = await import('./subjectsPipelineV3');
+
+  const class10Sci = getSubjectPedagogyProfile({
+    classId: 'class-10',
+    boardName: 'Bihar Board (BSEB)',
+    classLabel: 'Class 10th BSEB',
+    subjectId: 'science',
+    subjectName: 'Science',
+    partName: 'Physics',
+  });
+  assert.equal(class10Sci.isJeeBilingual, false);
+  assert.equal(class10Sci.isJeeAdv, false);
+  assert.ok(class10Sci.languageRule.includes('Hindi (Devanagari)'));
+
+  const class11JeePhy = getSubjectPedagogyProfile({
+    classId: 'class-11-jee',
+    boardName: 'BSEB / JEE',
+    classLabel: 'CLASS 11 JEE',
+    subjectId: 'physics',
+    subjectName: 'Physics',
+    partName: 'Mechanics',
+  });
+  assert.equal(class11JeePhy.isJeeBilingual, true);
+  assert.equal(class11JeePhy.isJeeAdv, false);
+  assert.ok(class11JeePhy.languageRule.includes('BILINGUAL SAME-PLACE HINDI-TO-ENGLISH IIT-JEE BRIDGE FORMAT'));
+
+  const class12JeeAdvMath = getSubjectPedagogyProfile({
+    classId: 'class-12-jee-adv',
+    boardName: 'BSEB / IIT-JEE Advanced',
+    classLabel: 'CLASS 12TH JEE ADVANCE',
+    subjectId: 'maths',
+    subjectName: 'Mathematics',
+    partName: 'Calculus',
+  });
+  assert.equal(class12JeeAdvMath.isJeeBilingual, true);
+  assert.equal(class12JeeAdvMath.isJeeAdv, true);
+  assert.ok(class12JeeAdvMath.role.includes('IIT-JEE Advanced'));
 });
 
 test('Global public shared quizzes enforce 50+ questions threshold, strip private stats, and update cleanly', async () => {
@@ -452,7 +509,7 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
     const store = new SubjectsContentStore(tmpDir, 'test-svg-upgrade.db.json', null);
     const target = {
       classId: 'class-10',
-      classLabel: 'Class 10',
+      classLabel: 'Class 10th BSEB',
       boardId: 'bseb' as const,
       subjectId: 'science',
       partId: 'physics',
@@ -475,8 +532,8 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
       ...target,
       content: asciiContent,
       sourceReferences: ['BSEB'],
-      modelUsed: 'gemini-3-flash-preview',
-      modelLabel: 'Gemini 3 Flash',
+      modelUsed: 'gemini-2.5-flash',
+      modelLabel: 'Gemini 2.5 Flash',
     });
     store.saveVerificationResult(
       v1.record.id,
@@ -486,8 +543,8 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
         summary: 'Verified',
         issues: [],
         missingConcepts: [],
-        verifierModelId: 'gemini-3-flash-preview',
-        verifierModelLabel: 'Gemini 3 Flash',
+        verifierModelId: 'gemini-2.5-flash',
+        verifierModelLabel: 'Gemini 2.5 Flash',
         verifiedAt: new Date().toISOString(),
       },
       'verified'
@@ -501,8 +558,8 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
       ...target,
       content: svgContent,
       sourceReferences: ['BSEB'],
-      modelUsed: 'gemini-4-hydrogen',
-      modelLabel: 'Gemini 4 Hydrogen',
+      modelUsed: 'gemini-2.5-pro',
+      modelLabel: 'Gemini 2.5 Pro',
       forceRegenerate: false,
     });
     assert.equal(upgraded.skippedBecauseVerified, false);
@@ -521,66 +578,505 @@ test('SubjectsContentStore upgrades VERIFIED legacy ASCII sections to SVG-clean 
   }
 });
 
-test('localOfflineStore hydrates full 600+ section public/subjects-seed.json in memory without localStorage quota overflow and builds offline syllabus + chapter bundles', async () => {
+test('V3 hybrid section encoder/decoder round-trips Topic Blocks, Question Banks (SEE ANSWER + Instant Quiz), and Short Notes while rejecting legacy v1/v2 records in localOfflineStore', async () => {
+  const {
+    decodeV3SectionPayload,
+    encodeV3QuestionBankContent,
+    encodeV3ShortNotesContent,
+    encodeV3TopicBlocksContent,
+    stripV3MetadataComment,
+    SUBJECTS_SCHEMA_VERSION,
+  } = await import('../src/types/subjectsV3');
   const { localOfflineStore } = await import('../src/services/localOfflineStore');
-  const seedPath = path.resolve(process.cwd(), 'public', 'subjects-seed.json');
-  assert.ok(fs.existsSync(seedPath), 'public/subjects-seed.json must exist');
 
-  const rawSeed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
-    sections: import('../src/types').ChapterSectionRecord[];
-  };
-  assert.ok(
-    Array.isArray(rawSeed.sections) && rawSeed.sections.length >= 595,
-    `Expected at least 595 sections in public/subjects-seed.json, found ${rawSeed.sections?.length ?? 0}`
+  assert.equal(SUBJECTS_SCHEMA_VERSION, 3);
+
+  const topicEncoded = encodeV3TopicBlocksContent(
+    [
+      {
+        titlePrimary: '1. कूलॉम्ब का नियम',
+        titleBracket: "COULOMB'S LAW",
+        explanation:
+          'दो बिंदु आवेशों [Point Charges] के बीच लगने वाला बल उनके गुणनफल के समानुपाती होता है।',
+        points: ['F = k q1 q2 / r^2', 'SI मात्रक न्यूटन [Newton] है।'],
+        subTopics: [
+          {
+            titlePrimary: 'परावैद्युतांक',
+            titleBracket: 'RELATIVE PERMITTIVITY',
+            explanation: 'माध्यम की विद्युतशीलता और निर्वात की विद्युतशीलता का अनुपात।',
+            points: ['ε_r = ε / ε_0'],
+          },
+        ],
+      },
+    ],
+    'Full Explanation'
   );
 
-  // Save all 600+ sections into localOfflineStore (must not throw QuotaExceededError!)
-  localOfflineStore.saveCachedChapterSections(rawSeed.sections);
+  const decodedTopics = decodeV3SectionPayload(topicEncoded);
+  assert.ok(decodedTopics && decodedTopics.kind === 'topic_blocks');
+  assert.equal(decodedTopics.blocks.length, 1);
+  assert.equal(decodedTopics.blocks[0].subTopics?.length, 1);
+  assert.ok(!stripV3MetadataComment(topicEncoded).includes('SQ_SCHEMA_V3_JSON'));
 
-  const cachedAll = localOfflineStore.listAllCachedChapterSections({
-    boardId: 'bseb',
-    classId: 'class-10',
+  const qBankEncoded = encodeV3QuestionBankContent(
+    {
+      subjective: [
+        {
+          id: 'imp-subj-1',
+          q: "ओम का नियम [Ohm's Law] क्या है?",
+          marks: 2,
+          answer:
+            'नियत ताप पर चालक के सिरों का विभवांतर [Potential Difference] प्रवाहित धारा के समानुपाती होता है (V = IR)।',
+        },
+      ],
+      objectiveQuiz: [
+        {
+          id: 'imp-mcq-1',
+          q: 'प्रतिरोध [Resistance] का SI मात्रक क्या है?',
+          hint: 'V / I का मात्रक सोचें।',
+          options: [
+            {
+              id: 'A',
+              text: 'ओम [Ohm (Ω)]',
+              isCorrect: true,
+              feedback: 'सही! प्रतिरोध का SI मात्रक ओम (Ω) होता है।',
+            },
+            {
+              id: 'B',
+              text: 'वोल्ट [Volt]',
+              isCorrect: false,
+              feedback: 'गलत। वोल्ट विभवांतर का मात्रक है।',
+            },
+            {
+              id: 'C',
+              text: 'एम्पियर [Ampere]',
+              isCorrect: false,
+              feedback: 'गलत। एम्पियर विद्युत धारा का मात्रक है।',
+            },
+            {
+              id: 'D',
+              text: 'वाट [Watt]',
+              isCorrect: false,
+              feedback: 'गलत। वाट विद्युत शक्ति का मात्रक है।',
+            },
+          ],
+        },
+      ],
+    },
+    'Important Questions'
+  );
+
+  const decodedQBank = decodeV3SectionPayload(qBankEncoded);
+  assert.ok(decodedQBank && decodedQBank.kind === 'question_bank');
+  assert.equal(decodedQBank.bank.subjective.length, 1);
+  assert.equal(decodedQBank.bank.objectiveQuiz.length, 1);
+
+  const notesEncoded = encodeV3ShortNotesContent(
+    [
+      {
+        heading: 'विद्युत धारा [Electric Current]',
+        microPoints: ['• I = Q / t', '↳ SI मात्रक: एम्पियर [Ampere]'],
+      },
+    ],
+    'Short Notes / Quick Revision'
+  );
+  const decodedNotes = decodeV3SectionPayload(notesEncoded);
+  assert.ok(decodedNotes && decodedNotes.kind === 'short_notes');
+  assert.equal(decodedNotes.notes.length, 1);
+
+  // Verify public/subjects-seed.json is clean v3 schema
+  const seedPath = path.resolve(process.cwd(), 'public', 'subjects-seed.json');
+  const rawSeed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+    version: number;
+    schemaVersion: number;
+    sections: import('../src/types').ChapterSectionRecord[];
+  };
+  assert.equal(rawSeed.schemaVersion, 3, 'public/subjects-seed.json must be at schemaVersion 3');
+
+  // Legacy v1/v2 records without v3__ prefix or SQ_SCHEMA_V3_JSON marker must be rejected by localOfflineStore
+  const savedLegacyCount = localOfflineStore.saveCachedChapterSections([
+    {
+      id: 'legacy_v1_record_id',
+      classId: 'class-10',
+      classLabel: 'Class 10th BSEB',
+      boardId: 'bseb',
+      subjectId: 'science',
+      partId: 'physics',
+      chapterId: 'c10_bseb_phy_ch01_light',
+      sectionType: 'full_explanation',
+      content: 'Old legacy v1 markdown without v3 schema payload',
+      sourceReferences: [],
+      sourceLimitationNote: null,
+      modelUsed: 'legacy',
+      modelLabel: 'Legacy',
+      modelTaskRole: 'MODEL_B_EDUCATIONAL_CONTENT',
+      status: 'VERIFIED',
+      verificationStatus: 'verified',
+      verificationReport: null,
+      errorMessage: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      version: 1,
+      versionHistory: [],
+    },
+  ]);
+
+  assert.equal(savedLegacyCount, 0, 'Must reject legacy non-v3 record');
+  assert.equal(
+    localOfflineStore.getCachedChapterSection('legacy_v1_record_id'),
+    null,
+    'localOfflineStore must reject legacy v1/v2 records so old content never reappears'
+  );
+});
+
+test('doesClassRequireBoard hides Education Board for JEE / JEE Advance tracks and requires Board for school classes', () => {
+  assert.equal(doesClassRequireBoard('class-10'), true);
+  assert.equal(doesClassRequireBoard('Class 10th BSEB'), true);
+  assert.equal(doesClassRequireBoard('class-11-jee'), false);
+  assert.equal(doesClassRequireBoard('class-11-jee-adv'), false);
+  assert.equal(doesClassRequireBoard('class-12-jee'), false);
+  assert.equal(doesClassRequireBoard('class-12-jee-adv'), false);
+  assert.equal(doesClassRequireBoard('other', 'NEET Preparation'), false);
+  assert.equal(doesClassRequireBoard('other', 'Class 9th'), true);
+
+  assert.equal(
+    formatProfileClassAndBoard({ classId: 'class-10', boardKey: 'bseb' }).formattedStudentClass,
+    'Class 10th BSEB (Bihar Board)'
+  );
+  assert.equal(
+    formatProfileClassAndBoard({ classId: 'class-10', boardKey: 'cbse' }).formattedStudentClass,
+    'Class 10th (CBSE)'
+  );
+  assert.equal(
+    formatProfileClassAndBoard({ classId: 'class-11-jee', boardKey: 'bseb' }).formattedStudentClass,
+    'CLASS 11 JEE'
+  );
+  assert.equal(
+    formatProfileClassAndBoard({ classId: 'class-12-jee-adv', boardKey: 'cbse' }).formattedStudentClass,
+    'CLASS 12TH JEE ADVANCE'
+  );
+
+  const parsedBseb = parseProfileClassAndBoard('Class 10th (Bihar Board)');
+  assert.equal(parsedBseb.classId, 'class-10');
+  assert.equal(parsedBseb.boardId, 'bseb');
+  assert.equal(parsedBseb.requiresBoard, true);
+
+  const parsedJee = parseProfileClassAndBoard('CLASS 11 JEE ADVANCE');
+  assert.equal(parsedJee.classId, 'class-11-jee-adv');
+  assert.equal(parsedJee.requiresBoard, false);
+});
+
+test('upgradeV3SectionColorsAndSvgsInPlace enriches existing V3 chapters with multi-color glowing tokens and converts black SVG backgrounds to crystal-clear #F8FAFC light canvas', async () => {
+  const {
+    decodeV3SectionPayload,
+    encodeV3TopicBlocksContent,
+    upgradeV3SectionColorsAndSvgsInPlace,
+  } = await import('../src/types/subjectsV3');
+  const { sanitizeInlineSvg } = await import('../src/utils/svgDiagramUtils');
+
+  const existingV3 = encodeV3TopicBlocksContent([
+    {
+      titlePrimary: 'प्रकाश का परावर्तन',
+      titleBracket: 'REFLECTION OF LIGHT',
+      explanation: 'प्रकाश की किरण [Ray of Light] दर्पण से टकराकर उसी माध्यम में लौट जाती है। ∠i = ∠r होता है।',
+      points: [
+        'प्रथम नियम: आपतित किरण, परावर्तित किरण और अभिलंब एक ही तल में होते हैं।',
+        'द्वितीय नियम: आपतन कोण और परावर्तन कोण बराबर होते हैं (∠i = ∠r)।',
+      ],
+      svgDiagram:
+        '<svg viewBox="0 0 600 320"><rect width="600" height="320" fill="#0f172a"/><text x="300" y="40" fill="#f8fafc">परावर्तन आरेख</text><line x1="100" y1="200" x2="500" y2="200" stroke="#38bdf8"/></svg>',
+      subTopics: [],
+    },
+  ]);
+
+  const upgraded = upgradeV3SectionColorsAndSvgsInPlace(existingV3, sanitizeInlineSvg);
+  const decoded = decodeV3SectionPayload(upgraded);
+  assert.ok(decoded && decoded.kind === 'topic_blocks');
+  const block = decoded.blocks[0];
+
+  // Must preserve existing text while enriching with glowing multi-color tokens & formula tokens
+  assert.ok(block.explanation.includes('{{glow-'), 'Existing explanation must be enriched with glowing tokens');
+  assert.ok(block.points[0].includes('{{glow-'), 'Existing bullet points must be enriched with glowing tokens');
+
+  // Must convert black/dark SVG background (#0f172a) to crystal-clear light canvas (#F8FAFC) and white text (#f8fafc) to high-contrast (#0F172A)
+  assert.ok(block.svgDiagram?.includes('#F8FAFC'), 'SVG must use #F8FAFC light canvas instead of black');
+  assert.ok(!block.svgDiagram?.includes('#0f172a'), 'SVG must not retain dark #0f172a background');
+  assert.ok(block.svgDiagram?.includes('#0F172A'), 'White SVG text must be remapped to high-contrast #0F172A');
+});
+
+test('synthesizeCompleteChapterV3 enforces 100% syllabus topic coverage across all sections and arranges all 6 sibling sections inside Full Explanation', async () => {
+  const { synthesizeCompleteChapterV3 } = await import('../src/types/subjectsV3');
+  const { sanitizeInlineSvg } = await import('../src/utils/svgDiagramUtils');
+
+  const syllabusTopics = [
+    'रासायनिक समीकरण [Chemical Equations]',
+    'संतुलित रासायनिक समीकरण [Balanced Chemical Equations]',
+    'संयोजन एवं वियोजन अभिक्रिया [Combination and Decomposition Reactions]',
+    'विस्थापन एवं द्विविस्थापन [Displacement and Double Displacement]',
+    'उपचयन एवं अपचयन [Oxidation and Reduction]',
+    'संक्षारण एवं विकृतगंधिता [Corrosion and Rancidity]',
+  ];
+
+  // Simulate an incomplete chapter where AI only emitted 1 topic in fullExplanation and 0 blocks in keyPoints
+  const synthesized = synthesizeCompleteChapterV3({
+    chapterName: 'रासायनिक अभिक्रियाएँ एवं समीकरण',
+    syllabusTopics,
+    fullExplanation: [
+      {
+        titlePrimary: 'रासायनिक समीकरण',
+        titleBracket: 'CHEMICAL EQUATIONS',
+        explanation: 'अभिकारकों और उत्पादों को सूत्रों द्वारा लिखना रासायनिक समीकरण कहलाता है।',
+        points: ['द्रव्यमान संरक्षण का नियम लागू होता है।'],
+        subTopics: [],
+      },
+    ],
+    keyPoints: [],
+    mainTopics: [
+      {
+        titlePrimary: 'संतुलित रासायनिक समीकरण',
+        titleBracket: 'BALANCED CHEMICAL EQUATIONS',
+        explanation: 'तीर के दोनों ओर परमाणुओं की संख्या समान होती है।',
+        points: ['हिट एंड ट्रायल विधि का प्रयोग किया जाता है।'],
+        subTopics: [],
+      },
+    ],
+    lessImportantTopics: [],
+    importantQuestions: {
+      subjective: [
+        {
+          id: 'imp-1',
+          q: 'संतुलित रासायनिक समीकरण क्या है?',
+          marks: 2,
+          answer: 'जिसमें दोनों ओर प्रत्येक तत्व के परमाणुओं की संख्या समान हो।',
+        },
+      ],
+      objectiveQuiz: [],
+    },
+    predictedQuestions: {
+      subjective: [
+        {
+          id: 'pred-1',
+          q: 'संक्षारण क्या है? उदाहरण दें।',
+          marks: 2,
+          answer: 'धातुओं का वायु एवं नमी से धीरे-धीरे नष्ट होना संक्षारण कहलाता है।',
+        },
+      ],
+      objectiveQuiz: [],
+    },
+    shortNotesQuickRevision: [
+      {
+        heading: 'रासायनिक समीकरण [Chemical Equations]',
+        microPoints: ['अभिकारक बाईं ओर तथा उत्पाद दाईं ओर लिखे जाते हैं।', '2Mg + O₂ → 2MgO'],
+      },
+    ],
+    svgNormalizer: sanitizeInlineSvg,
   });
-  assert.ok(cachedAll.length >= 595, `Expected >= 595 cached BSEB Class 10 sections, got ${cachedAll.length}`);
 
-  // Build local syllabus for Class 10 Bihar Board (offline / APK fallback when remote server returns HTML 200)
-  const localSyllabus = localOfflineStore.buildLocalSubjectsSyllabus({
+  assert.ok(
+    synthesized.fullExplanation.length >= syllabusTopics.length + 2,
+    'Full Explanation must cover all syllabus topics plus arranged sibling compendiums'
+  );
+  assert.ok(
+    synthesized.keyPoints.length >= 4,
+    'Key Points must be populated across all syllabus topics (never 0 blocks)'
+  );
+  assert.ok(
+    synthesized.mainTopics.length >= 4,
+    'Main Topics must cover the chapter topics'
+  );
+  assert.ok(
+    synthesized.lessImportantTopics.length >= 4,
+    'Less Important section must also be populated'
+  );
+
+  // Verify Full Explanation includes arranged content from the other 6 sections
+  const fullTitles = synthesized.fullExplanation
+    .map((b) => (b.titleBracket || '').toUpperCase())
+    .join(' | ');
+  assert.ok(
+    fullTitles.includes('MASTER QUICK REVISION & FORMULA COMPENDIUM') &&
+      fullTitles.includes('COMPLETE EXAM Q&A & NUMERICAL MASTERY'),
+    'Full Explanation must arrange Short Notes and Important/Predicted Q&A inside itself'
+  );
+});
+
+test('quizCurriculumMatcher routes quizzes created anywhere in the app to Subject, Sub-Subject Part, and Chapter QUIZ buttons', async () => {
+  const {
+    attachCurriculumScopeToQuiz,
+    filterQuizzesForCurriculumLevel,
+    inferCurriculumScopeFromQuiz,
+  } = await import('../src/utils/quizCurriculumMatcher');
+
+  const bsebSubjects = getSubjectsForClassAndBoard('class-10', 'bseb');
+  const firstPhyChapterId = bsebSubjects[0].parts![0].chapters[0].id;
+
+  const dummy50Questions = Array.from({ length: 50 }, (_, i) => ({
+    id: `q-${i + 1}`,
+    question: `Sample Question ${i + 1}`,
+    options: ['A', 'B', 'C', 'D'] as [string, string, string, string],
+    correctIndex: 0,
+    explanation: 'Exp',
+    hint: 'Hint',
+    importance: 'high' as const,
+    conceptTag: 'Science',
+    sourceLabel: 'Test',
+    sourceType: 'notes' as const,
+    flashcardFront: 'Front',
+    flashcardBack: 'Back',
+    bookmarked: false,
+    attempts: 0,
+    wrongCount: 0,
+    skippedCount: 0,
+    lastAnsweredCorrect: null,
+    spacedRepetition: {
+      intervalDays: 1,
+      easeFactor: 2.5,
+      repetitions: 0,
+      nextReviewAt: new Date().toISOString(),
+    },
+    createdAt: new Date().toISOString(),
+  }));
+
+  // 1. Whole Subject Quiz (Science) created in AI Chat without explicit tag
+  const scienceWholeQuiz = attachCurriculumScopeToQuiz(
+    {
+      id: 'qz-sci-whole',
+      title: 'Class 10 Science Full Syllabus Marathon Quiz',
+      subject: 'Science (विज्ञान)',
+      language: 'Hindi',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      pinned: false,
+      captureCount: 1,
+      bestScorePercent: null,
+      isShared: false,
+      sharedAt: null,
+      authorName: 'Ashish',
+      isCommunity: false,
+      sourceSummary: 'Created from AI Chat',
+      questions: dummy50Questions,
+      attemptHistory: [],
+    },
+    null,
+    'Class 10th BSEB (Bihar Board)'
+  );
+  assert.equal(scienceWholeQuiz.isShared, true, '50+ question quiz must auto-mark isShared=true');
+
+  // 2. Sub-Subject Quiz (Physics) created in Home Quiz Generator
+  const physicsPartQuiz = attachCurriculumScopeToQuiz(
+    {
+      ...scienceWholeQuiz,
+      id: 'qz-phy-part',
+      title: 'Physics Complete Objective Test (भौतिकी)',
+      subject: 'Physics (भौतिकी)',
+      sourceSummary: 'Created from Quiz Generator',
+    },
+    null,
+    'Class 10th BSEB (Bihar Board)'
+  );
+
+  // 3. Specific Chapter Quiz (Reflection & Refraction of Light)
+  const lightChapterQuiz = attachCurriculumScopeToQuiz(
+    {
+      ...scienceWholeQuiz,
+      id: 'qz-phy-ch01',
+      title: 'प्रकाश का परावर्तन तथा अपवर्तन (Light - Reflection and Refraction) Quiz',
+      subject: 'Science · Physics',
+      sourceSummary: 'Created from Chapter Workspace',
+    },
+    null,
+    'Class 10th BSEB (Bihar Board)'
+  );
+
+  const inferredChapter = inferCurriculumScopeFromQuiz(lightChapterQuiz, 'class-10', 'bseb');
+  assert.equal(inferredChapter?.level, 'chapter');
+  assert.equal(inferredChapter?.subjectId, 'science');
+  assert.equal(inferredChapter?.partId, 'physics');
+  assert.equal(inferredChapter?.chapterId, firstPhyChapterId);
+
+  const allQuizzes = [scienceWholeQuiz, physicsPartQuiz, lightChapterQuiz];
+
+  // Filter at Level 1 (Whole Science — shown above Physics/Chemistry/Biology)
+  const level1Science = filterQuizzesForCurriculumLevel(allQuizzes, {
+    level: 'subject',
     classId: 'class-10',
     boardId: 'bseb',
-    classLabel: 'Class 10',
+    subjectId: 'science',
   });
-  assert.equal(localSyllabus.subjects.length, 6);
+  assert.deepEqual(
+    level1Science.map((q) => q.id),
+    ['qz-sci-whole']
+  );
 
-  const firstPhysicsChId = localSyllabus.subjects[0].parts![0].chapters[0].id;
-  const ch1Prog = localSyllabus.chapterProgress[firstPhysicsChId];
-  assert.ok(ch1Prog, 'Must compute progress for Physics Chapter 1');
-  assert.equal(ch1Prog.savedSections, 7);
-  assert.equal(ch1Prog.completionPercent, 100);
-
-  // Build local chapter bundle for Physics Chapter 1 (offline / APK fallback when /api/subjects/chapter returns unexpected 200 HTML)
-  const localBundle = localOfflineStore.buildLocalChapterBundle({
+  // Filter at Level 2 (Physics Sub-Subject — shown before all Physics chapter names)
+  const level2Physics = filterQuizzesForCurriculumLevel(allQuizzes, {
+    level: 'part',
     classId: 'class-10',
-    classLabel: 'Class 10',
     boardId: 'bseb',
     subjectId: 'science',
     partId: 'physics',
-    chapterId: firstPhysicsChId,
   });
-  assert.equal(localBundle.progress.savedSections, 7);
-  assert.equal(localBundle.progress.completionPercent, 100);
-  for (const secType of LEARNING_SECTIONS_ORDER) {
-    assert.ok(
-      localBundle.sections[secType].content.trim().length >= 100,
-      `Section ${secType} must be populated in offline/APK bundle`
-    );
-  }
+  assert.deepEqual(
+    level2Physics.map((q) => q.id),
+    ['qz-phy-part']
+  );
 
-  // Local autopilot status must reflect all 595/595 BSEB Class 10 sections
-  const localStatus = localOfflineStore.getLocalAutopilotStatus('bseb', 'class-10');
-  assert.equal(localStatus.priorityBoardTotal, 595);
-  assert.equal(localStatus.priorityBoardCompleted, 595);
-  assert.equal(localStatus.priorityBoardPercent, 100);
+  // Filter at Level 3 (Specific Chapter — shown below all 7 learning sections)
+  const level3LightCh = filterQuizzesForCurriculumLevel(allQuizzes, {
+    level: 'chapter',
+    classId: 'class-10',
+    boardId: 'bseb',
+    subjectId: 'science',
+    partId: 'physics',
+    chapterId: firstPhyChapterId,
+  });
+  assert.deepEqual(
+    level3LightCh.map((q) => q.id),
+    ['qz-phy-ch01']
+  );
 });
 
+test('glowing color tag parser repairs glowcyan/nested/unclosed tags without double-wrapping and SVG sanitizer scopes styles strictly to .sq-diagram-svg', async () => {
+  const {
+    enrichMarkdownWithSemanticColors,
+    repairAndNormalizeColorTokens,
+    normalizeSemanticTagKey,
+  } = await import('../src/components/RichAiText');
+  const { enrichV3TextWithGlowingColors } = await import('../src/types/subjectsV3');
+  const { sanitizeInlineSvg } = await import('../src/utils/svgDiagramUtils');
+
+  // 1. Non-hyphenated & underscore glow tag keys normalize cleanly
+  assert.equal(normalizeSemanticTagKey('glowcyan'), 'glow-cyan');
+  assert.equal(normalizeSemanticTagKey('glow_purple'), 'glow-purple');
+  assert.equal(normalizeSemanticTagKey('glowGold'), 'glow-gold');
+
+  // 2. Existing {{glow-gold:[ANGLE OF INCIDENCE]}} must NEVER be double-wrapped
+  const preEnriched =
+    'आपतन कोण {{glow-gold:[ANGLE OF INCIDENCE]}} हमेशा परावर्तन कोण {{glow-green:[ANGLE OF REFLECTION]}} के बराबर होता है (∠{{formula:i =}}∠r)।';
+  const afterRich = enrichMarkdownWithSemanticColors(preEnriched);
+  assert.ok(!afterRich.includes('{{glow-gold:{{'), 'Must not double-wrap existing glow tag');
+  assert.ok(afterRich.includes('{{glow-gold:[ANGLE OF INCIDENCE]}}'));
+  assert.ok(afterRich.includes('{{formula:∠i = ∠r}}'), 'Must repair split angle formula');
+
+  const afterV3 = enrichV3TextWithGlowingColors(afterRich);
+  assert.ok(!afterV3.includes('{{glow-gold:{{'), 'V3 enricher must not double-wrap existing glow tag');
+
+  // 3. Raw AI {{glowcyan:...}}, ⟪glow-cyan:...}}, and single-brace unclosed tags normalize cleanly
+  const brokenAiText =
+    '{{glowcyan:D = b^2 - 4ac}} और ⟪glow-gold:[CONVERGING MIRROR]}} तथा {{glow_purple:मूल वास्तविक}';
+  const repaired = repairAndNormalizeColorTokens(brokenAiText);
+  assert.equal(
+    repaired,
+    '{{glow-cyan:D = b^2 - 4ac}} और {{glow-gold:[CONVERGING MIRROR]}} तथा {{glow-purple:मूल वास्तविक}}'
+  );
+
+  // 4. SVG sanitizer must NEVER emit global unscoped `svg{background-color:...}` that turns Lucide button icons white
+  const rawSvg =
+    '<svg viewBox="0 0 600 350"><style>svg{background-color:#000;}text{fill:#fff;}</style><rect width="600" height="350" fill="#000"/><text x="20" y="30">Test</text></svg>';
+  const cleanedSvg = sanitizeInlineSvg(rawSvg);
+  assert.ok(cleanedSvg.includes('class="sq-diagram-svg"'));
+  assert.ok(cleanedSvg.includes('.sq-diagram-svg{background-color:#F8FAFC;}'));
+  assert.ok(!/(^|[}\s,;])svg\s*\{/i.test(cleanedSvg), 'Must not contain unscoped global svg{} rule');
+});
 
 

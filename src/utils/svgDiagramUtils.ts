@@ -88,7 +88,8 @@ function sanitizeSvgStyleBlock(css: string): string {
   return css
     .replace(/@import\b[^;]*;?/gi, '')
     .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/url\s*\(\s*['"]?\s*(?:https?:|javascript:|vbscript:|data:)[^)]*\)/gi, 'none');
+    .replace(/url\s*\(\s*['"]?\s*(?:https?:|javascript:|vbscript:|data:)[^)]*\)/gi, 'none')
+    .replace(/(^|[}\s,;])svg(\s*\{)/gi, '$1.sq-diagram-svg$2');
 }
 
 /**
@@ -176,9 +177,14 @@ export function sanitizeInlineSvg(rawSvg: string): string {
     attrs = attrs
       .replace(/\s*\bwidth\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       .replace(/\s*\bheight\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/\s*\bpreserveAspectRatio\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+      .replace(/\s*\bpreserveAspectRatio\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\s*\bclass\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
 
-    attrs += ' width="100%" height="auto" preserveAspectRatio="xMidYMid meet"';
+    attrs += ' class="sq-diagram-svg" width="100%" height="auto" preserveAspectRatio="xMidYMid meet"';
+
+    if (!/\bstyle\s*=/i.test(attrs)) {
+      attrs += ' style="background-color:#F8FAFC;"';
+    }
 
     if (!/\brole\s*=/i.test(attrs)) {
       attrs += ' role="img"';
@@ -187,15 +193,91 @@ export function sanitizeInlineSvg(rawSvg: string): string {
     return `<svg${attrs}>`;
   });
 
-  // 5. Inject crisp Devanagari + Latin font fallback if no <style> exists
-  if (!/<style\b/i.test(svg)) {
-    svg = svg.replace(
-      /(<svg\b[^>]*>)/i,
-      `$1<style>text{font-family:${SVG_FONT_FAMILY};}</style>`
+/**
+ * Converts dark/black SVG backgrounds into a crystal-clear light textbook canvas (#F8FAFC)
+ * and remaps pale/white text or strokes to rich high-contrast textbook colors so every
+ * diagram (both pre-existing and newly generated) is 100% legible.
+ */
+function normalizeSvgForHighClarityLightCanvas(svgInput: string): string {
+  let svg = svgInput;
+
+  // 1. Replace dark/black fills on <rect> elements with clean light canvas/box fills
+  svg = svg.replace(/<rect\b([^>]*)>/gi, (fullRect, attrs: string) => {
+    const isFullCanvas =
+      /\bwidth\s*=\s*["'](?:100%|5\d\d|6\d\d|7\d\d|8\d\d)["']/i.test(attrs) &&
+      /\bheight\s*=\s*["'](?:100%|2\d\d|3\d\d|4\d\d|5\d\d)["']/i.test(attrs);
+
+    const updatedAttrs = attrs.replace(
+      /\bfill\s*=\s*(["'])\s*(?:#0f172a|#020617|#000000|#000|black|#111827|#1e293b|#18181b|#090d16|#0c0a09|#172554|#1e1b4b|#27272a|#334155|rgb\(\s*(?:0|15|17|30)\b[^)]*\))\s*\1/gi,
+      (_m, quote: string) => `fill=${quote}${isFullCanvas ? '#F8FAFC' : '#EFF6FF'}${quote}`
     );
+    return `<rect${updatedAttrs}>`;
+  });
+
+  // 2. Remap white/near-white fills & strokes on non-rect elements (text, tspan, line, path, etc.) to deep navy #0F172A
+  svg = svg.replace(
+    /<(text|tspan|line|path|polyline|polygon|circle|ellipse|g)\b([^>]*)>/gi,
+    (_full, tag: string, attrs: string) => {
+      const updated = attrs
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#ffffff|#fff|white|#f8fafc|#f1f5f9|#e2e8f0|#cbd5e1|#94a3b8)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#0F172A${quote}`
+        )
+        // Remap pale dark-mode neon shades to vibrant high-contrast textbook colors on light canvas
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#38bdf8|#7dd3fc|#67e8f9|#a5f3fc)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#0284C7${quote}`
+        )
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#facc15|#fde047|#fef08a|#fcd34d)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#D97706${quote}`
+        )
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#4ade80|#86efac|#6ee7b7)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#059669${quote}`
+        )
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#f472b6|#f9a8d4|#fda4af)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#E11D48${quote}`
+        )
+        .replace(
+          /\b(fill|stroke)\s*=\s*(["'])\s*(?:#c084fc|#d8b4fe|#a78bfa)\s*\2/gi,
+          (_m, prop: string, quote: string) => `${prop}=${quote}#7C3AED${quote}`
+        );
+      return `<${tag}${updated}>`;
+    }
+  );
+
+  // 3. Also remap white/pale text or stroke colors inside <style> blocks
+  svg = svg.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, css: string) => {
+    const updatedCss = css
+      .replace(
+        /\b(fill|stroke|color)\s*:\s*(?:#ffffff|#fff|white|#f8fafc|#f1f5f9|#e2e8f0|#cbd5e1)\b/gi,
+        '$1: #0F172A'
+      )
+      .replace(
+        /\bbackground(?:-color)?\s*:\s*(?:#0f172a|#020617|#000000|#000|black|#111827|#1e293b)\b/gi,
+        'background-color: #F8FAFC'
+      );
+    return `<style>${updatedCss}</style>`;
+  });
+
+  return svg;
+}
+
+  // 5. Normalize dark/black SVG backgrounds & low-contrast white-on-light strokes/labels to a crystal-clear #F8FAFC canvas
+  svg = normalizeSvgForHighClarityLightCanvas(svg);
+
+  // 6. Inject crisp Devanagari + Latin font fallback and clean #F8FAFC background canvas SCOPED strictly to .sq-diagram-svg
+  // (NEVER use unscoped `svg{...}` which would turn Lucide button icons white if rendered inline in the DOM!)
+  const baseStyleRule = `.sq-diagram-svg{background-color:#F8FAFC;}.sq-diagram-svg text{font-family:${SVG_FONT_FAMILY};fill:#0F172A;font-weight:600;}`;
+  if (!/<style\b/i.test(svg)) {
+    svg = svg.replace(/(<svg\b[^>]*>)/i, `$1<style>${baseStyleRule}</style>`);
+  } else {
+    svg = svg.replace(/<style\b[^>]*>/i, (openTag) => `${openTag}${baseStyleRule}`);
   }
 
-  // 6. Escape stray unescaped ampersands (& -> &amp;) so strict image/svg+xml parsers never fail
+  // 7. Escape stray unescaped ampersands (& -> &amp;) so strict image/svg+xml parsers never fail
   svg = svg.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g, '&amp;');
 
   return svg;

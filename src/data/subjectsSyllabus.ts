@@ -142,14 +142,266 @@ export const EDUCATION_BOARDS: BoardDefinition[] = [
 ];
 
 export const CLASS_DEFINITIONS: ClassDefinition[] = [
-  { id: 'class-6', label: 'Class 6', shortLabel: '6th', phase: 'C', fullSupport: false },
-  { id: 'class-7', label: 'Class 7', shortLabel: '7th', phase: 'C', fullSupport: false },
-  { id: 'class-8', label: 'Class 8', shortLabel: '8th', phase: 'C', fullSupport: false },
-  { id: 'class-9', label: 'Class 9', shortLabel: '9th', phase: 'B', fullSupport: false },
-  { id: 'class-10', label: 'Class 10', shortLabel: '10th', phase: 'A', fullSupport: true },
+  { id: 'class-10', label: 'Class 10th BSEB', shortLabel: '10th BSEB', phase: 'A', fullSupport: true },
+  { id: 'class-11-jee', label: 'CLASS 11 JEE', shortLabel: '11th JEE', phase: 'A', fullSupport: true },
+  { id: 'class-11-jee-adv', label: 'CLASS 11 JEE ADVANCE', shortLabel: '11th JEE Adv', phase: 'A', fullSupport: true },
+  { id: 'class-12-jee', label: 'CLASS 12TH JEE', shortLabel: '12th JEE', phase: 'A', fullSupport: true },
+  { id: 'class-12-jee-adv', label: 'CLASS 12TH JEE ADVANCE', shortLabel: '12th JEE Adv', phase: 'A', fullSupport: true },
   { id: 'class-11', label: 'Class 11', shortLabel: '11th', phase: 'B', fullSupport: false },
   { id: 'class-12', label: 'Class 12', shortLabel: '12th', phase: 'B', fullSupport: false },
+  { id: 'class-9', label: 'Class 9', shortLabel: '9th', phase: 'B', fullSupport: false },
+  { id: 'class-8', label: 'Class 8', shortLabel: '8th', phase: 'C', fullSupport: false },
+  { id: 'class-7', label: 'Class 7', shortLabel: '7th', phase: 'C', fullSupport: false },
+  { id: 'class-6', label: 'Class 6', shortLabel: '6th', phase: 'C', fullSupport: false },
 ];
+
+export const PRIORITY_GENERATION_SEQUENCE = [
+  {
+    step: 1,
+    classId: 'class-10',
+    classLabel: 'Class 10th BSEB',
+    boardId: 'bseb' as BoardId,
+    languageMode: 'hindi_with_english_terms' as const,
+  },
+  {
+    step: 2,
+    classId: 'class-11-jee',
+    classLabel: 'CLASS 11 JEE',
+    boardId: 'bseb' as BoardId,
+    languageMode: 'bilingual_hindi_english_bridge' as const,
+  },
+  {
+    step: 3,
+    classId: 'class-11-jee-adv',
+    classLabel: 'CLASS 11 JEE ADVANCE',
+    boardId: 'bseb' as BoardId,
+    languageMode: 'bilingual_hindi_english_bridge' as const,
+  },
+  {
+    step: 4,
+    classId: 'class-12-jee',
+    classLabel: 'CLASS 12TH JEE',
+    boardId: 'bseb' as BoardId,
+    languageMode: 'bilingual_hindi_english_bridge' as const,
+  },
+  {
+    step: 5,
+    classId: 'class-12-jee-adv',
+    classLabel: 'CLASS 12TH JEE ADVANCE',
+    boardId: 'bseb' as BoardId,
+    languageMode: 'bilingual_hindi_english_bridge' as const,
+  },
+] as const;
+
+export function isJeeBilingualTrack(classId: string, classLabel?: string | null): boolean {
+  const combined = `${classId || ''} ${classLabel || ''}`.toLowerCase();
+  return /\b(jee|iit|advance|adv)\b/.test(combined);
+}
+
+export function isJeeAdvancedTrack(classId: string, classLabel?: string | null): boolean {
+  const combined = `${classId || ''} ${classLabel || ''}`.toLowerCase();
+  return /\b(adv|advance|advanced|iit)\b/.test(combined);
+}
+
+/**
+ * Returns false for national competitive tracks (JEE Main, JEE Advance, IIT, NEET)
+ * where asking for a school/state board is unnecessary, and true for school classes (6th–12th).
+ */
+export function doesClassRequireBoard(
+  classIdOrLabel: string | null | undefined,
+  extraLabel?: string | null
+): boolean {
+  const combined = `${classIdOrLabel || ''} ${extraLabel || ''}`.toLowerCase();
+  if (!combined.trim()) return true;
+  if (/\b(jee|iit|neet|advance|adv|competitive)\b/.test(combined)) {
+    return false;
+  }
+  return true;
+}
+
+export const PROFILE_BOARD_PRESETS: Array<{
+  key: string;
+  boardId: BoardId;
+  label: string;
+  shortLabel: string;
+}> = [
+  { key: 'bseb', boardId: 'bseb', label: 'Bihar Board (BSEB)', shortLabel: 'Bihar Board' },
+  { key: 'cbse', boardId: 'cbse', label: 'CBSE (NCERT)', shortLabel: 'CBSE' },
+  { key: 'icse', boardId: 'icse', label: 'ICSE (CISCE)', shortLabel: 'ICSE' },
+  { key: 'up', boardId: 'other', label: 'UP Board', shortLabel: 'UP Board' },
+  { key: 'other', boardId: 'other', label: 'Other Board', shortLabel: 'Other' },
+];
+
+export function parseProfileClassAndBoard(rawStudentClass: string | null | undefined): {
+  classId: string;
+  classLabel: string;
+  customClassInput: string;
+  boardKey: string;
+  boardId: BoardId;
+  customBoardInput: string;
+  requiresBoard: boolean;
+} {
+  const raw = (rawStudentClass || '').trim();
+  if (!raw) {
+    return {
+      classId: 'class-10',
+      classLabel: 'Class 10th BSEB',
+      customClassInput: '',
+      boardKey: 'bseb',
+      boardId: 'bseb',
+      customBoardInput: '',
+      requiresBoard: true,
+    };
+  }
+
+  // Extract optional parenthetical board e.g. "Class 10th (Bihar Board)"
+  const parenMatch = raw.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+  const classPart = (parenMatch ? parenMatch[1] : raw).trim();
+  const boardPart = (parenMatch ? parenMatch[2] : '').trim();
+
+  const lowerClass = classPart.toLowerCase();
+  const lowerFull = raw.toLowerCase();
+
+  let classId = 'class-10';
+  let classLabel = 'Class 10th BSEB';
+  let customClassInput = '';
+
+  const isJee = /\b(jee|iit)\b/.test(lowerFull);
+  const isAdv = /\b(adv|advance|advanced|iit)\b/.test(lowerFull);
+
+  if (isJee && /\b11(?:th)?\b/.test(lowerFull)) {
+    classId = isAdv ? 'class-11-jee-adv' : 'class-11-jee';
+    classLabel = isAdv ? 'CLASS 11 JEE ADVANCE' : 'CLASS 11 JEE';
+  } else if (isJee && /\b12(?:th)?\b/.test(lowerFull)) {
+    classId = isAdv ? 'class-12-jee-adv' : 'class-12-jee';
+    classLabel = isAdv ? 'CLASS 12TH JEE ADVANCE' : 'CLASS 12TH JEE';
+  } else if (/\b10(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-10';
+    classLabel = 'Class 10th';
+  } else if (/\b11(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-11';
+    classLabel = 'Class 11';
+  } else if (/\b12(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-12';
+    classLabel = 'Class 12';
+  } else if (/\b9(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-9';
+    classLabel = 'Class 9';
+  } else if (/\b8(?:th)?\b/.test(lowerClass) || /6\s*[–-]\s*8/.test(lowerClass)) {
+    classId = 'class-8';
+    classLabel = 'Class 8';
+  } else if (/\b7(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-7';
+    classLabel = 'Class 7';
+  } else if (/\b6(?:th)?\b/.test(lowerClass)) {
+    classId = 'class-6';
+    classLabel = 'Class 6';
+  } else {
+    classId = 'other';
+    classLabel = classPart || 'Custom Class';
+    customClassInput = classPart;
+  }
+
+  const requiresBoard = doesClassRequireBoard(classId, classPart);
+
+  let boardKey = 'bseb';
+  let boardId: BoardId = 'bseb';
+  let customBoardInput = '';
+
+  const boardProbe = `${boardPart} ${raw}`.toLowerCase();
+  if (/\b(bseb|bihar\s*board)\b/.test(boardProbe)) {
+    boardKey = 'bseb';
+    boardId = 'bseb';
+  } else if (/\b(cbse|ncert)\b/.test(boardProbe)) {
+    boardKey = 'cbse';
+    boardId = 'cbse';
+  } else if (/\b(icse|cisce|isc)\b/.test(boardProbe)) {
+    boardKey = 'icse';
+    boardId = 'icse';
+  } else if (/\b(up\s*board|upmsp)\b/.test(boardProbe)) {
+    boardKey = 'up';
+    boardId = 'other';
+  } else if (boardPart && !/board\s*exam/i.test(boardPart)) {
+    boardKey = 'other';
+    boardId = 'other';
+    customBoardInput = boardPart;
+  }
+
+  return {
+    classId,
+    classLabel,
+    customClassInput,
+    boardKey,
+    boardId,
+    customBoardInput,
+    requiresBoard,
+  };
+}
+
+export function formatProfileClassAndBoard(params: {
+  classId: string;
+  customClassInput?: string;
+  boardKey: string;
+  customBoardInput?: string;
+}): {
+  formattedStudentClass: string;
+  resolvedClassId: string;
+  resolvedClassLabel: string;
+  resolvedBoardId: BoardId;
+} {
+  let resolvedClassId = params.classId;
+  let resolvedClassLabel = 'Class 10th';
+
+  if (params.classId === 'other') {
+    const cleaned = (params.customClassInput || '').trim() || 'Custom Class';
+    const slug = cleaned
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 36);
+    resolvedClassId = `custom-${slug || 'other'}`;
+    resolvedClassLabel = cleaned.slice(0, 48);
+  } else {
+    const found = CLASS_DEFINITIONS.find((c) => c.id === params.classId);
+    if (found) {
+      resolvedClassId = found.id;
+      resolvedClassLabel = found.id === 'class-10' ? 'Class 10th' : found.label;
+    }
+  }
+
+  const requiresBoard = doesClassRequireBoard(resolvedClassId, resolvedClassLabel);
+  if (!requiresBoard) {
+    return {
+      formattedStudentClass: resolvedClassLabel,
+      resolvedClassId,
+      resolvedClassLabel,
+      resolvedBoardId: 'bseb',
+    };
+  }
+
+  const preset =
+    PROFILE_BOARD_PRESETS.find((b) => b.key === params.boardKey) ?? PROFILE_BOARD_PRESETS[0];
+  const resolvedBoardId: BoardId = preset.boardId;
+  const boardDisplay =
+    params.boardKey === 'other'
+      ? (params.customBoardInput || '').trim() || 'State Board'
+      : preset.shortLabel;
+
+  const formattedStudentClass =
+    resolvedClassId === 'class-10' && resolvedBoardId === 'bseb'
+      ? 'Class 10th BSEB (Bihar Board)'
+      : `${resolvedClassLabel} (${boardDisplay})`;
+
+  return {
+    formattedStudentClass,
+    resolvedClassId,
+    resolvedClassLabel:
+      resolvedClassId === 'class-10' && resolvedBoardId === 'bseb'
+        ? 'Class 10th BSEB'
+        : resolvedClassLabel,
+    resolvedBoardId,
+  };
+}
 
 function slugifyId(raw: string): string {
   return raw
@@ -1259,6 +1511,24 @@ export function normalizeClassId(rawClass: string | null | undefined): {
     extractedBoardId = 'other';
   }
 
+  // Check for JEE Main / JEE Advance tracks first (Class 11 JEE, Class 11 JEE Advance, Class 12th JEE, Class 12th JEE Advance)
+  const isJee = /\b(jee|iit)\b/i.test(cleaned);
+  const isAdv = /\b(adv|advance|advanced|iit)\b/i.test(cleaned);
+  if (isJee && /\b11(?:th)?\b/i.test(cleaned)) {
+    return {
+      classId: isAdv ? 'class-11-jee-adv' : 'class-11-jee',
+      classLabel: isAdv ? 'CLASS 11 JEE ADVANCE' : 'CLASS 11 JEE',
+      extractedBoardId: extractedBoardId ?? 'bseb',
+    };
+  }
+  if (isJee && /\b12(?:th)?\b/i.test(cleaned)) {
+    return {
+      classId: isAdv ? 'class-12-jee-adv' : 'class-12-jee',
+      classLabel: isAdv ? 'CLASS 12TH JEE ADVANCE' : 'CLASS 12TH JEE',
+      extractedBoardId: extractedBoardId ?? 'bseb',
+    };
+  }
+
   const numMatch = cleaned.match(/\b(6|7|8|9|10|11|12)(?:th)?\b/i);
   if (numMatch && !/6\s*[–-]\s*8/.test(cleaned)) {
     const n = numMatch[1];
@@ -1291,6 +1561,543 @@ export function getBoardDefinition(boardId: BoardId): BoardDefinition {
   return EDUCATION_BOARDS.find((b) => b.id === boardId) ?? EDUCATION_BOARDS[0];
 }
 
+function buildJeeSubjectsForClass(classId: string, classLabel: string): SubjectDefinition[] {
+  const is12 = classId.includes('12') || /\b12/i.test(classLabel);
+  const isAdv = isJeeAdvancedTrack(classId, classLabel);
+  const trackTag = isAdv ? 'JEE Advanced (IIT-JEE)' : 'JEE Main + Foundation';
+  const prefix = `${classId.replace(/[^a-z0-9]/gi, '_')}`;
+  const langTag = 'Hindi + English Bilingual Bridge (हिन्दी से अंग्रेजी IIT-JEE)';
+
+  return [
+    {
+      id: 'physics',
+      name: 'PHYSICS (भौतिकी — JEE)',
+      displayName: `Physics (${isAdv ? 'JEE Advance' : 'JEE Main'})`,
+      icon: 'atom',
+      accent: 'amber',
+      description: `${classLabel} · ${trackTag} · ${langTag}`,
+      hasParts: false,
+      chapters: makeChapters(
+        `${prefix}_phy`,
+        `NCERT + H.C. Verma + ${trackTag} Physics (${classLabel})`,
+        is12
+          ? [
+              {
+                number: 1,
+                name: 'Electrostatics, Gauss Law & Electric Potential (स्थिरवैद्युतिकी एवं विद्युत विभव)',
+                hindiName: 'स्थिरवैद्युतिकी, गाउस का नियम एवं विद्युत विभव',
+                topics: [
+                  'Coulomb Law in vector form, electric field intensity & superposition principle',
+                  'Electric dipole in uniform & non-uniform fields, torque and potential energy',
+                  'Gauss Law applications: conducting/non-conducting spheres, infinite sheet & cylinder',
+                  'Electric potential, equipotential surfaces, self-energy & conducting shell problems (JEE Adv)',
+                ],
+              },
+              {
+                number: 2,
+                name: 'Capacitors & Dielectrics (संधारित्र एवं परावैद्युत)',
+                hindiName: 'संधारित्र एवं परावैद्युत',
+                topics: [
+                  'Parallel plate, spherical & cylindrical capacitors, energy density',
+                  'Series/parallel networks, nodal analysis, charge redistribution & heat loss on switching',
+                  'Dielectric insertion with battery connected vs disconnected, force on dielectric slab',
+                ],
+              },
+              {
+                number: 3,
+                name: 'Current Electricity & RC Circuits (विद्युत धारा एवं RC परिपथ)',
+                hindiName: 'विद्युत धारा एवं RC परिपथ',
+                topics: [
+                  'Drift velocity, Ohm law in microscopic form, temperature dependence of resistivity',
+                  'Kirchhoff laws (KCL/KVL), symmetry circuits, Wheatstone bridge, meter bridge & potentiometer',
+                  'Transient charging and discharging of RC circuits with multi-switch JEE Advanced cases',
+                ],
+              },
+              {
+                number: 4,
+                name: 'Moving Charges & Magnetism (गतिमान आवेश एवं चुंबकत्व)',
+                hindiName: 'गतिमान आवेश एवं चुंबकत्व',
+                topics: [
+                  'Biot-Savart Law & Ampere Circuital Law for straight wire, circular loop, solenoid & toroid',
+                  'Lorentz force, helical path of charged particle in crossed E and B fields, cyclotron',
+                  'Magnetic dipole moment, torque on current loop & moving coil galvanometer',
+                ],
+              },
+              {
+                number: 5,
+                name: 'Electromagnetic Induction & Alternating Current (EMI एवं AC)',
+                hindiName: 'विद्युत चुंबकीय प्रेरण एवं प्रत्यावर्ती धारा',
+                topics: [
+                  'Faraday & Lenz law, motional EMF in translating and rotating rods in magnetic field',
+                  'Induced electric field (non-conservative), self & mutual inductance, LR circuit growth/decay',
+                  'Series LCR phasor diagram, resonance, quality factor, average/RMS power & LC oscillations',
+                ],
+              },
+              {
+                number: 6,
+                name: 'Ray Optics & Optical Instruments (किरण प्रकाशिकी)',
+                hindiName: 'किरण प्रकाशिकी एवं प्रकाशिक यंत्र',
+                topics: [
+                  'Reflection by plane & spherical mirrors, velocity of image in moving mirrors',
+                  'Refraction, Snell law, total internal reflection (TIR), prism dispersion & minimum deviation',
+                  'Refraction at spherical surfaces, Lens Maker formula, silvered lenses & cutting of lenses',
+                ],
+              },
+              {
+                number: 7,
+                name: 'Wave Optics (तरंग प्रकाशिकी — YDSE & Diffraction)',
+                hindiName: 'तरंग प्रकाशिकी — व्यतिकरण एवं विवर्तन',
+                topics: [
+                  'Huygens principle, coherent sources, interference & path difference',
+                  'Young Double Slit Experiment (YDSE), thin glass slab insertion, bichromatic light & oblique incidence',
+                  'Single-slit diffraction, resolving power & Malus law of polarisation',
+                ],
+              },
+              {
+                number: 8,
+                name: 'Modern Physics & Semiconductors (आधुनिक भौतिकी)',
+                hindiName: 'आधुनिक भौतिकी — फोटोन, परमाणु एवं नाभिक',
+                topics: [
+                  'Photoelectric effect, Einstein equation, stopping potential, de Broglie matter waves & radiation pressure',
+                  'Bohr atomic model, hydrogen spectrum, X-rays (Moseley law)',
+                  'Nuclear binding energy, Q-value of nuclear reactions, radioactive decay kinetics & logic gates',
+                ],
+              },
+            ]
+          : [
+              {
+                number: 1,
+                name: 'Units, Dimensions & Error Analysis (मात्रक, विमाएँ एवं त्रुटि विश्लेषण)',
+                hindiName: 'मात्रक, विमाएँ एवं त्रुटि विश्लेषण',
+                topics: [
+                  'Fundamental & derived dimensions, principle of homogeneity & dimensional formula derivations',
+                  'Significant figures, propagation of errors in products/powers',
+                  'Vernier Callipers & Screw Gauge zero error and least count numericals',
+                ],
+              },
+              {
+                number: 2,
+                name: 'Kinematics — 1D, Projectile & Relative Motion (शुद्धगतिकी एवं प्रक्षेप्य गति)',
+                hindiName: 'शुद्धगतिकी — एकविमीय, प्रक्षेप्य एवं सापेक्ष गति',
+                topics: [
+                  'Calculus-based motion (v = dx/dt, a = v dv/dx), motion graphs (x-t, v-t, a-t)',
+                  'Ground-to-ground & inclined-plane projectile motion, equation of trajectory',
+                  'Relative velocity in 2D: river-swimmer, rain-man & closest approach problems',
+                ],
+              },
+              {
+                number: 3,
+                name: 'Laws of Motion & Friction (गति के नियम एवं घर्षण)',
+                hindiName: 'गति के नियम एवं घर्षण',
+                topics: [
+                  'Free Body Diagrams (FBD), pulley-wedge constraint relations, pseudo force in non-inertial frames',
+                  'Static and kinetic friction, angle of repose, two-block friction problems',
+                  'Dynamics of circular motion, banking of roads & conical pendulum',
+                ],
+              },
+              {
+                number: 4,
+                name: 'Work, Energy, Power & Vertical Circular Motion (कार्य, ऊर्जा एवं शक्ति)',
+                hindiName: 'कार्य, ऊर्जा, शक्ति एवं ऊर्ध्वाधर वृत्तीय गति',
+                topics: [
+                  'Work done by variable force, Work-Energy Theorem & spring potential energy',
+                  'Conservative vs non-conservative forces (F = -dU/dx), stable/unstable equilibrium',
+                  'Vertical circular motion critical velocities & instantaneous power (P = F·v)',
+                ],
+              },
+              {
+                number: 5,
+                name: 'Centre of Mass, Impulse & Collisions (द्रव्यमान केंद्र एवं संघट्ट)',
+                hindiName: 'द्रव्यमान केंद्र, आवेग एवं संघट्ट',
+                topics: [
+                  'COM of continuous bodies (rod, disc, cone, hemisphere) & cavity problems',
+                  'Conservation of linear momentum, C-frame (centre of mass frame) analysis',
+                  'Coefficient of restitution (e), head-on & oblique 2D collisions, variable mass (rocket propulsion)',
+                ],
+              },
+              {
+                number: 6,
+                name: 'Rotational Mechanics (घूर्णन यांत्रिकी एवं लोटनिक गति)',
+                hindiName: 'घूर्णन यांत्रिकी एवं जड़त्व आघूर्ण',
+                topics: [
+                  'Moment of inertia, Parallel & Perpendicular Axis Theorems',
+                  'Torque (τ = Iα), angular momentum conservation (L = Iω + r × mv), toppling vs slipping',
+                  'Pure rolling on horizontal and inclined planes, instantaneous axis of rotation (IAOR)',
+                ],
+              },
+              {
+                number: 7,
+                name: 'Gravitation & Mechanical Properties of Matter (गुरुत्वाकर्षण एवं तरल यांत्रिकी)',
+                hindiName: 'गुरुत्वाकर्षण, प्रत्यास्थता एवं तरल यांत्रिकी',
+                topics: [
+                  'Gravitational field & potential of shells/spheres, escape velocity, Kepler laws & satellite energy',
+                  'Hydrostatics, Archimedes principle, Pascal law, continuity equation & Bernoulli theorem',
+                  'Surface tension, excess pressure in drops/bubbles, capillarity, Stokes law & terminal velocity',
+                ],
+              },
+              {
+                number: 8,
+                name: 'Thermodynamics, KTG, SHM & Waves (ऊष्मागतिकी, सरल आवर्त गति एवं तरंगें)',
+                hindiName: 'ऊष्मागतिकी, अणुगति सिद्धांत, SHM एवं तरंगें',
+                topics: [
+                  'Kinetic Theory of Gases (RMS/average/most probable speeds), degrees of freedom & equipartition of energy',
+                  'First Law of Thermodynamics, isothermal, adiabatic, polytropic processes & Carnot cycle efficiency',
+                  'SHM phasor diagram, spring-block systems, superposition of waves, standing waves in strings/organ pipes & Doppler effect',
+                ],
+              },
+            ]
+      ),
+    },
+    {
+      id: 'chemistry',
+      name: 'CHEMISTRY (रसायन विज्ञान — JEE)',
+      displayName: `Chemistry (${isAdv ? 'JEE Advance' : 'JEE Main'})`,
+      icon: 'flask',
+      accent: 'cyan',
+      description: `${classLabel} · Physical, Organic & Inorganic Chemistry · ${langTag}`,
+      hasParts: true,
+      parts: [
+        {
+          id: 'physical-chemistry',
+          name: 'PHYSICAL CHEMISTRY',
+          displayName: 'Physical Chemistry (भौतिक रसायन)',
+          icon: 'atom',
+          accent: 'amber',
+          description: `${classLabel} Physical Chemistry (${trackTag})`,
+          chapters: makeChapters(
+            `${prefix}_pchem`,
+            `NCERT + JEE Physical Chemistry (${classLabel})`,
+            is12
+              ? [
+                  {
+                    number: 1,
+                    name: 'Solutions & Colligative Properties (विलयन एवं अणुसंख्य गुणधर्म)',
+                    hindiName: 'विलयन एवं अणुसंख्य गुणधर्म',
+                    topics: [
+                      'Raoult law, ideal & non-ideal solutions, azeotropes & Henry law',
+                      'Relative lowering of vapour pressure, elevation in boiling point, depression in freezing point & osmotic pressure',
+                      'Van’t Hoff factor (i) for association and dissociation of electrolytes',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 'Electrochemistry (वैद्युत रसायन एवं नर्नस्ट समीकरण)',
+                    hindiName: 'वैद्युत रसायन एवं नर्नस्ट समीकरण',
+                    topics: [
+                      'Galvanic cell, standard electrode potential, Nernst equation & Gibbs free energy',
+                      'Molar conductivity, Kohlrausch law & conductometric titrations',
+                      'Faraday laws of electrolysis, product of electrolysis & batteries',
+                    ],
+                  },
+                  {
+                    number: 3,
+                    name: 'Chemical Kinetics (रासायनिक बलगतिकी)',
+                    hindiName: 'रासायनिक बलगतिकी',
+                    topics: [
+                      'Order & molecularity, integrated rate laws for zero and first order reactions, half-life',
+                      'Parallel, sequential & reversible first-order kinetics (JEE Advanced)',
+                      'Arrhenius equation, activation energy & collision theory',
+                    ],
+                  },
+                ]
+              : [
+                  {
+                    number: 1,
+                    name: 'Mole Concept, Stoichiometry & Redox (मोल अवधारणा एवं रेडॉक्स)',
+                    hindiName: 'मोल अवधारणा, रससमीकरणमिति एवं रेडॉक्स',
+                    topics: [
+                      'Molarity, molality, mole fraction, limiting reagent & percentage yield',
+                      'Equivalent concept, n-factor calculation in redox/disproportionation & back titration',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 'Atomic Structure & Chemical Bonding (परमाणु संरचना एवं रासायनिक आबंधन)',
+                    hindiName: 'परमाणु संरचना एवं रासायनिक आबंधन',
+                    topics: [
+                      'Bohr model, photoelectric effect, de Broglie wavelength, Heisenberg uncertainty & quantum numbers',
+                      'VSEPR theory, hybridization, dipole moment, Fajan rules & Molecular Orbital Theory (MOT)',
+                    ],
+                  },
+                  {
+                    number: 3,
+                    name: 'Chemical Thermodynamics & Equilibrium (ऊष्मागतिकी एवं साम्यावस्था)',
+                    hindiName: 'रासायनिक ऊष्मागतिकी, रासायनिक एवं आयनिक साम्य',
+                    topics: [
+                      'Enthalpy, Hess law, entropy (ΔS), Gibbs free energy (ΔG = ΔH - TΔS) & spontaneity',
+                      'Kp, Kc, Le Chatelier principle, degree of dissociation',
+                      'Ostwald dilution law, pH of buffers, salt hydrolysis & solubility product (Ksp)',
+                    ],
+                  },
+                ]
+          ),
+        },
+        {
+          id: 'organic-chemistry',
+          name: 'ORGANIC CHEMISTRY',
+          displayName: 'Organic Chemistry (कार्बनिक रसायन)',
+          icon: 'flask',
+          accent: 'rose',
+          description: `${classLabel} Organic Chemistry Mechanisms (${trackTag})`,
+          chapters: makeChapters(
+            `${prefix}_ochem`,
+            `NCERT + M.S. Chouhan JEE Organic Chemistry (${classLabel})`,
+            is12
+              ? [
+                  {
+                    number: 1,
+                    name: 'Haloalkanes, Haloarenes, Alcohols, Phenols & Ethers (SN1, SN2, E1, E2)',
+                    hindiName: 'हैलोऐल्केन, ऐल्कोहॉल, फीनॉल एवं ईथर',
+                    topics: [
+                      'Stereochemistry & mechanism of SN1, SN2, E1, E2 and E1cB reactions',
+                      'Grignard reagent reactions, Lucas test, Reimer-Tiemann, Kolbe reaction & Williamson synthesis',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 'Aldehydes, Ketones & Carboxylic Acids (कार्बोनिल यौगिक एवं नाम अभिक्रियाएँ)',
+                    hindiName: 'ऐल्डिहाइड, कीटोन एवं कार्बोक्सिलिक अम्ल',
+                    topics: [
+                      'Nucleophilic addition, Aldol condensation (cross & intramolecular), Cannizzaro & Perkin reaction',
+                      'Clemmensen vs Wolff-Kishner reduction, Haloform test, Tollens & Fehling tests',
+                    ],
+                  },
+                  {
+                    number: 3,
+                    name: 'Amines, Diazonium Salts & Biomolecules (ऐमीन एवं जैव-अणु)',
+                    hindiName: 'ऐमीन, डाइऐजोनियम लवण एवं जैव-अणु',
+                    topics: [
+                      'Basicity order of amines, Hoffmann bromamide degradation, Gabriel phthalimide synthesis & carbylamine test',
+                      'Carbohydrates (glucose anomers, mutarotation), amino acids, peptides & nucleic acids',
+                    ],
+                  },
+                ]
+              : [
+                  {
+                    number: 1,
+                    name: 'IUPAC Nomenclature & Structural/Stereo Isomerism (नामकरण एवं समावयवता)',
+                    hindiName: 'IUPAC नामकरण एवं त्रिविम समावयवता',
+                    topics: [
+                      'IUPAC priority rules for polyfunctional compounds & bicyclic systems',
+                      'Geometrical (E/Z, cis-trans), optical isomerism (R/S, chiral centers, meso compounds, enantiomers & diastereomers)',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 'General Organic Chemistry — GOC (सामान्य कार्बनिक रसायन)',
+                    hindiName: 'सामान्य कार्बनिक रसायन (GOC — इलेक्ट्रॉनिक प्रभाव)',
+                    topics: [
+                      'Inductive effect, resonance/mesomeric effect, hyperconjugation & aromaticity (Hückel rule)',
+                      'Stability of carbocations, carbanions & free radicals; acidic & basic strength comparison',
+                    ],
+                  },
+                  {
+                    number: 3,
+                    name: 'Hydrocarbons — Alkanes, Alkenes, Alkynes & Benzene (हाइड्रोकार्बन)',
+                    hindiName: 'हाइड्रोकार्बन — ऐल्केन, ऐल्कीन, ऐल्काइन एवं बेंजीन',
+                    topics: [
+                      'Markovnikov & anti-Markovnikov (Kharasch) addition, ozonolysis, hydroboration-oxidation',
+                      'Electrophilic aromatic substitution (nitration, Friedel-Crafts alkylation/acylation) & directing effects',
+                    ],
+                  },
+                ]
+          ),
+        },
+        {
+          id: 'inorganic-chemistry',
+          name: 'INORGANIC CHEMISTRY',
+          displayName: 'Inorganic Chemistry (अकार्बनिक रसायन)',
+          icon: 'leaf',
+          accent: 'emerald',
+          description: `${classLabel} Inorganic Chemistry (${trackTag})`,
+          chapters: makeChapters(
+            `${prefix}_ichem`,
+            `NCERT + J.D. Lee JEE Inorganic Chemistry (${classLabel})`,
+            is12
+              ? [
+                  {
+                    number: 1,
+                    name: 'Coordination Compounds (उपसहसंयोजन यौगिक)',
+                    hindiName: 'उपसहसंयोजन यौगिक',
+                    topics: [
+                      'Werner theory, EAN rule, IUPAC naming of coordination complexes',
+                      'Valence Bond Theory (VBT), Crystal Field Theory (CFT — octahedral & tetrahedral splitting), magnetic moment',
+                      'Structural & stereoisomerism (geometrical & optical) in 4- and 6-coordinate complexes, metal carbonyl synergic bonding',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 'd- and f-Block Elements & Qualitative Analysis (d एवं f-ब्लॉक तत्व)',
+                    hindiName: 'd एवं f-ब्लॉक तत्व एवं गुणात्मक विश्लेषण',
+                    topics: [
+                      'Transition metal properties, lanthanoid contraction, preparation & oxidizing properties of KMnO4 and K2Cr2O7',
+                      'Salt analysis: cation group reagents, flame test, borax bead test & brown ring test',
+                    ],
+                  },
+                ]
+              : [
+                  {
+                    number: 1,
+                    name: 'Periodic Table & Periodicity (आवर्त सारणी एवं आवर्तिता)',
+                    hindiName: 'आवर्त सारणी एवं आवर्त गुणधर्म',
+                    topics: [
+                      'Effective nuclear charge (Zeff), atomic & ionic radii exceptions, ionization energy',
+                      'Electron gain enthalpy & electronegativity scales (Pauling, Mulliken)',
+                    ],
+                  },
+                  {
+                    number: 2,
+                    name: 's-Block & p-Block Elements (s-ब्लॉक एवं p-ब्लॉक तत्व)',
+                    hindiName: 's-ब्लॉक एवं p-ब्लॉक तत्व (बोरॉन एवं कार्बन परिवार)',
+                    topics: [
+                      'Anomalous behavior of Li & Be, diborane (B2H6) banana bonding, borax & boric acid',
+                      'Allotropes of carbon, silicates & silicones',
+                    ],
+                  },
+                ]
+          ),
+        },
+      ],
+    },
+    {
+      id: 'maths',
+      name: 'MATHEMATICS (गणित — JEE)',
+      displayName: `Mathematics (${isAdv ? 'JEE Advance' : 'JEE Main'})`,
+      icon: 'calculator',
+      accent: 'emerald',
+      description: `${classLabel} · Calculus, Algebra, Coordinate Geometry & Vectors · ${langTag}`,
+      hasParts: false,
+      chapters: makeChapters(
+        `${prefix}_math`,
+        `NCERT + Cengage JEE Mathematics (${classLabel})`,
+        is12
+          ? [
+              {
+                number: 1,
+                name: 'Relations, Functions & Inverse Trigonometric Functions (संबंध, फलन एवं ITF)',
+                hindiName: 'संबंध, फलन एवं प्रतिलोम त्रिकोणमितीय फलन',
+                topics: [
+                  'Domain, range, one-one (injective), onto (surjective), composite, inverse & functional equations',
+                  'Principal value branches, properties & graphs of Inverse Trigonometric Functions',
+                ],
+              },
+              {
+                number: 2,
+                name: 'Matrices & Determinants (आव्यूह एवं सारणिक)',
+                hindiName: 'आव्यूह एवं सारणिक',
+                topics: [
+                  'Matrix multiplication, symmetric/skew-symmetric, orthogonal & idempotent matrices',
+                  'Adjoint & inverse properties (|adj A| = |A|^(n-1)), Cramer rule & consistency of linear equations',
+                ],
+              },
+              {
+                number: 3,
+                name: 'Continuity, Differentiability & Application of Derivatives (कलन एवं AOD)',
+                hindiName: 'सांतत्य, अवकलनीयता एवं अवकलज के अनुप्रयोग',
+                topics: [
+                  'LHL/RHL continuity, differentiability at sharp corners, Rolle & Lagrange Mean Value Theorems',
+                  'Tangents & normals, monotonicity, maxima & minima optimization problems',
+                ],
+              },
+              {
+                number: 4,
+                name: 'Indefinite & Definite Integration & Area Under Curves (समाकलन एवं क्षेत्रफल)',
+                hindiName: 'अनिश्चित एवं निश्चित समाकलन एवं वक्रों का क्षेत्रफल',
+                topics: [
+                  'Integration by substitution, parts, partial fractions & reduction formulas',
+                  'King property, Queen property, Leibniz rule, limit of a sum & bounded area between curves',
+                ],
+              },
+              {
+                number: 5,
+                name: 'Differential Equations (अवकल समीकरण)',
+                hindiName: 'अवकल समीकरण',
+                topics: [
+                  'Order & degree, variable separable, homogeneous & linear differential equations (Integrating Factor)',
+                  'Exact differential forms & orthogonal trajectories',
+                ],
+              },
+              {
+                number: 6,
+                name: 'Vector Algebra & 3D Coordinate Geometry (सदिश एवं त्रिविमीय ज्यामिति)',
+                hindiName: 'सदिश बीजगणित एवं त्रिविमीय ज्यामिति (3D)',
+                topics: [
+                  'Scalar (dot) & vector (cross) products, scalar & vector triple products',
+                  'Direction cosines, skew lines shortest distance, equations of lines & planes in 3D',
+                ],
+              },
+              {
+                number: 7,
+                name: 'Probability & Bayes Theorem (प्रायिकता एवं बेज प्रमेय)',
+                hindiName: 'प्रायिकता एवं बेज प्रमेय',
+                topics: [
+                  'Conditional probability, multiplication theorem, independent events',
+                  'Total probability theorem, Bayes theorem & binomial probability distribution',
+                ],
+              },
+            ]
+          : [
+              {
+                number: 1,
+                name: 'Quadratic Equations & Complex Numbers (द्विघात समीकरण एवं सम्मिश्र संख्याएँ)',
+                hindiName: 'द्विघात समीकरण एवं सम्मिश्र संख्याएँ',
+                topics: [
+                  'Nature of roots, location of roots on number line, common roots & transformation of equations',
+                  'Argand plane, Euler form, De Moivre theorem, nth roots of unity & rotation theorem in complex plane',
+                ],
+              },
+              {
+                number: 2,
+                name: 'Sequences & Series, Permutations & Binomial Theorem (श्रेणी, क्रमचय-संचय एवं द्विपद प्रमेय)',
+                hindiName: 'अनुक्रम एवं श्रेणी, क्रमचय-संचय एवं द्विपद प्रमेय',
+                topics: [
+                  'AP, GP, AGP, telescoping series & AM-GM-HM inequalities',
+                  'Circular permutations, distribution of objects (beggar method), Principle of Inclusion-Exclusion & derangements',
+                  'Binomial general term, greatest term & combinatorial series identities',
+                ],
+              },
+              {
+                number: 3,
+                name: 'Trigonometric Functions & Equations (त्रिकोणमितीय फलन एवं समीकरण)',
+                hindiName: 'त्रिकोणमितीय फलन एवं समीकरण',
+                topics: [
+                  'Compound, multiple & sub-multiple angles, conditional identities, max/min of a cos θ + b sin θ',
+                  'General solutions of trigonometric equations & inequalities',
+                ],
+              },
+              {
+                number: 4,
+                name: 'Coordinate Geometry — Straight Lines & Circles (सरल रेखा एवं वृत्त)',
+                hindiName: 'निर्देशांक ज्यामिति — सरल रेखा एवं वृत्त',
+                topics: [
+                  'Slope forms, family of lines (L1 + λL2 = 0), angle bisectors & pair of straight lines',
+                  'Equation of circle, tangent, normal, chord of contact, radical axis & orthogonal circles',
+                ],
+              },
+              {
+                number: 5,
+                name: 'Conic Sections — Parabola, Ellipse & Hyperbola (शंकु परिच्छेद)',
+                hindiName: 'शंकु परिच्छेद — परवलय, दीर्घवृत्त एवं अतिपरवलय',
+                topics: [
+                  'Standard forms, parametric coordinates, focal chords, tangents & normals of parabola (y² = 4ax)',
+                  'Eccentricity, director circle, auxiliary circle & reflection properties of ellipse and hyperbola',
+                ],
+              },
+              {
+                number: 6,
+                name: 'Limits, Derivatives & Statistics (सीमा, अवकलज एवं सांख्यिकी)',
+                hindiName: 'सीमा, अवकलज एवं सांख्यिकी',
+                topics: [
+                  'Indeterminate forms (0/0, ∞/∞, 1^∞), L’Hôpital rule, series expansion limits & sandwich theorem',
+                  'First principle derivative, variance & standard deviation',
+                ],
+              },
+            ]
+      ),
+    },
+  ];
+}
+
 export function getSubjectsForClassAndBoard(
   classId: string,
   boardId: BoardId,
@@ -1303,6 +2110,9 @@ export function getSubjectsForClassAndBoard(
   }
   const classDef = CLASS_DEFINITIONS.find((c) => c.id === classId);
   const label = classDef?.label || customClassLabel?.trim() || 'Custom Class';
+  if (isJeeBilingualTrack(classId, label)) {
+    return buildJeeSubjectsForClass(classId, label);
+  }
   return buildSecondarySubjectsForClass(classId, label, boardId);
 }
 
@@ -1365,7 +2175,7 @@ export function buildSectionRecordId(params: {
     params.chapterId,
     params.sectionType,
   ].map((s) => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_'));
-  const raw = segs.join('__');
+  const raw = `v3__${segs.join('__')}`;
   if (raw.length <= 120) return raw;
 
   let h = 2166136261;

@@ -22,35 +22,240 @@ export function normalizeStrayHtmlFormatting(raw: string): string {
 }
 
 const LEAD_TERM_COLOR_CYCLE = [
+  'glow-cyan',
+  'glow-gold',
+  'glow-green',
+  'glow-purple',
+  'glow-pink',
+  'glow-orange',
+  'glow-blue',
+  'glow-neon',
   'cyan',
   'gold',
   'green',
   'purple',
-  'orange',
   'pink',
+  'orange',
+  'blue',
 ] as const;
 
-/**
- * Automatically enriches plain Markdown bold labels, answers, formulas, exam tips,
- * warnings, and bullet/numbered lead-ins with rich multi-color & glow tokens so
- * Subject Section content (including all 600+ pre-seeded sections), Full Explain,
- * Ask Specific Doubt, AI Chat, and Device Assistant Popup all render with rich
- * color combinations.
- */
-export function enrichMarkdownWithSemanticColors(raw: string): string {
-  if (!raw) return '';
-  let cycleIdx = 0;
+const BRACKET_GLOW_CYCLE = [
+  'glow-cyan',
+  'glow-gold',
+  'glow-purple',
+  'glow-green',
+  'glow-pink',
+  'glow-orange',
+  'glow-blue',
+] as const;
 
-  // 1. Enrich semantic bold labels like **Correct Answer:**, **Answer:**, **Formula:**, **Exam Tip:**, **Exception:**
-  const withSemanticLabels = raw.replace(
-    /\*\*([^*\n]{2,72}?)\*\*/g,
+export function normalizeSemanticTagKey(rawKey: string): string {
+  const k = (rawKey || '').trim().toLowerCase().replace(/_/g, '-');
+  const ALIASES: Record<string, string> = {
+    glowcyan: 'glow-cyan',
+    'glow-cyan': 'glow-cyan',
+    glowsky: 'glow-blue',
+    'glow-sky': 'glow-blue',
+    glowteal: 'glow-cyan',
+    'glow-teal': 'glow-cyan',
+    glowgold: 'glow-gold',
+    'glow-gold': 'glow-gold',
+    glowyellow: 'glow-gold',
+    'glow-yellow': 'glow-gold',
+    glowamber: 'glow-orange',
+    'glow-amber': 'glow-orange',
+    glowgreen: 'glow-green',
+    'glow-green': 'glow-green',
+    glowemerald: 'glow-green',
+    'glow-emerald': 'glow-green',
+    glowpurple: 'glow-purple',
+    'glow-purple': 'glow-purple',
+    glowfuchsia: 'glow-purple',
+    'glow-fuchsia': 'glow-purple',
+    glowviolet: 'glow-purple',
+    'glow-violet': 'glow-purple',
+    glowindigo: 'glow-blue',
+    'glow-indigo': 'glow-blue',
+    glowpink: 'glow-pink',
+    'glow-pink': 'glow-pink',
+    glowrose: 'glow-pink',
+    'glow-rose': 'glow-pink',
+    gloworange: 'glow-orange',
+    'glow-orange': 'glow-orange',
+    glowblue: 'glow-blue',
+    'glow-blue': 'glow-blue',
+    glowred: 'glow-red',
+    'glow-red': 'glow-red',
+    glowcrimson: 'glow-red',
+    'glow-crimson': 'glow-red',
+    glowneon: 'glow-neon',
+    'glow-neon': 'glow-neon',
+    glowlime: 'glow-neon',
+    'glow-lime': 'glow-neon',
+    glowwhite: 'glow-white',
+    'glow-white': 'glow-white',
+    glow: 'glow-cyan',
+    yellow: 'gold',
+    sky: 'blue',
+    teal: 'cyan',
+    fuchsia: 'purple',
+    lime: 'neon',
+    indigo: 'blue',
+    crimson: 'red',
+  };
+  if (ALIASES[k]) return ALIASES[k];
+  if (k.startsWith('glow-') || k.startsWith('glow')) {
+    const colorPart = k.replace(/^glow-?/, '');
+    if (ALIASES[`glow-${colorPart}`]) return ALIASES[`glow-${colorPart}`];
+    return 'glow-cyan';
+  }
+  return k;
+}
+
+/**
+ * Repairs and normalizes all glowing/semantic color tokens:
+ * - Converts non-hyphenated AI tags ({{glowcyan:...}}, {{glow_purple:...}}, {{glowgold:...}}) to canonical keys
+ * - Repairs split/nested formula tokens (e.g. ∠{{formula:i =}}∠r -> {{formula:∠i = ∠r}})
+ * - Flattens nested {{outer:...{{inner:...}}...}} tags so outer/inner braces never leak onto screen
+ * - Repairs single-closing-brace or unclosed {{tag:... tokens and strips orphaned empty tags
+ */
+export function repairAndNormalizeColorTokens(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    .replace(/⟪\s*([a-zA-Z0-9_-]+)\s*:/g, '{{$1:')
+    .replace(/(\{\{[a-zA-Z0-9_-]+:[^\n⟪⟫]+?)⟫/g, '$1}}');
+
+  // 1. Repair broken/split formula fragments from legacy regexes
+  text = text
+    .replace(/∠\s*\{\{formula:\s*i\s*=\s*(?:∠\s*)?\}\}\s*(?:∠\s*)?r/g, '{{formula:∠i = ∠r}}')
+    .replace(
+      /1\/v\s*([+-])\s*1\/\{\{formula:\s*u\s*=\s*1\/f\s*\}\}/g,
+      '{{formula:1/v $1 1/u = 1/f}}'
+    )
+    .replace(
+      /\{\{formula:\s*m\s*=\s*h\s*\}\}['\u2032]\s*(?:\{\{formula:\s*)?\/\s*(?:\{\{formula:\s*)?h\s*=\s*(-?v)(?:\}\})?\/u\s*\(?(\}\})?/g,
+      "{{formula:m = h'/h = $1/u}}"
+    )
+    .replace(
+      /\{\{formula:\s*sin\s+i\s*\/\s*sin\s+r\s*=\s*\}\}\s*(स्थिरांक|constant)/gi,
+      '{{formula:sin i / sin r = $1}}'
+    )
+    .replace(/\{\{formula:([^}\n]+?)\}\}(\.\d+)/g, '{{formula:$1$2}}')
+    .replace(/\{\{formula:\s*\(\s*\{\{formula:([^}\n]+?)\}\}\s*\)\s*\}\}/g, '({{formula:$1}})')
+    .replace(
+      /\{\{formula:([^}\n]*?)\{\{formula:([^}\n]+?)\}\}([^}\n]*?)\}\}/g,
+      (_m, a: string, b: string, c: string) =>
+        `{{formula:${(a + b + c).replace(/\($/, '').trim()}}}`
+    );
+
+  // 2. Unwrap multiline {{tag:...\n...}} wrappers so line-by-line markdown parsing never slices a tag in half
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = text.replace(
+      /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[\s\S])*?\n(?:(?!\{\{|\}\})[\s\S])*?)\}\}/g,
+      '$2'
+    );
+    if (next === text) break;
+    text = next;
+  }
+
+  // 3. Flatten nested single-line {{outer:pre{{inner:in}}suf}}
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = text.replace(
+      /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[^\n])*?)\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[^\n])+?)\}\}((?:(?!\{\{|\}\})[^\n])*?)\}\}/g,
+      (_m, outerRaw: string, pre: string, innerRaw: string, inner: string, suf: string) => {
+        const outerKey = normalizeSemanticTagKey(outerRaw);
+        const innerKey = normalizeSemanticTagKey(innerRaw);
+        if (outerKey === 'formula' && innerKey === 'formula') {
+          return `{{formula:${(pre + inner + suf).trim()}}}`;
+        }
+        const prePart = pre.trim() ? `{{${outerKey}:${pre}}}` : pre;
+        const inPart = `{{${innerKey}:${inner}}}`;
+        const sufPart = suf.trim() ? `{{${outerKey}:${suf}}}` : suf;
+        return `${prePart}${inPart}${sufPart}`;
+      }
+    );
+    if (next === text) break;
+    text = next;
+  }
+
+  // 4. Clean each line so no unclosed or orphaned {{tag: or }} ever remains
+  const lines = text.split('\n').map((line) => {
+    let working = line.replace(
+      /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[^\n{}])+)\}(?!\})/g,
+      (_m, k: string, v: string) => `{{${normalizeSemanticTagKey(k)}:${v}}}`
+    );
+
+    const tokens: string[] = [];
+    working = working.replace(
+      /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[^\n])+?)\}\}/g,
+      (_m, k: string, v: string) => {
+        const normKey = normalizeSemanticTagKey(k);
+        const cleanVal = v.replace(/^\*\*([\s\S]+)\*\*$/, '$1').trim();
+        if (!cleanVal) return '';
+        const idx = tokens.length;
+        tokens.push(`{{${normKey}:${cleanVal}}}`);
+        return `\uE000TOK_${idx}\uE001`;
+      }
+    );
+
+    // Strip any orphaned empty {{tag: before end of line or before another token
+    working = working.replace(/\{\{[a-zA-Z0-9_-]+:\s*(?=\uE000|$)/g, '');
+    // Close any remaining unclosed {{tag:text on this line
+    working = working.replace(
+      /\{\{([a-zA-Z0-9_-]+):([^\n\uE000\uE001]+?)(?=\uE000|$)/g,
+      (_m, k: string, v: string) => {
+        const cleanVal = v.replace(/^\*\*|\*\*$/g, '').trim();
+        if (!cleanVal) return '';
+        const idx = tokens.length;
+        tokens.push(`{{${normalizeSemanticTagKey(k)}:${cleanVal}}}`);
+        return `\uE000TOK_${idx}\uE001`;
+      }
+    );
+    // Strip any leftover stray {{tag: or stray }}
+    working = working.replace(/\{\{[a-zA-Z0-9_-]+:/g, '').replace(/\}\}/g, '');
+
+    if (tokens.length > 0) {
+      working = working.replace(/\uE000TOK_(\d+)\uE001/g, (_m, i: string) => tokens[Number(i)] || '');
+    }
+    return working;
+  });
+
+  return lines.join('\n');
+}
+
+/**
+ * Automatically enriches plain Markdown & V3 chapter text (bold labels, [BRACKETED TERMS],
+ * lead-in phrases before colons/dashes, formulas, quotes, answers, exam tips, and warnings)
+ * with rich multi-color & glowing neon tokens across the FULL color palette so both
+ * already-generated chapters and new chapters render with vibrant AI Chat-style glowing text.
+ */
+export function enrichMarkdownWithSemanticColors(raw: string, seedOffset = 0): string {
+  if (!raw) return '';
+  let cycleIdx = seedOffset;
+
+  // 0. Normalize & repair existing {{...}} tokens first, then protect them with placeholders
+  // so existing {{glow-cyan:[ANGLE OF INCIDENCE]}} can NEVER be double-wrapped!
+  const normalized = repairAndNormalizeColorTokens(raw);
+  const protectedTokens: string[] = [];
+  const withProtectedTokens = normalized.replace(
+    /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[^\n])+?)\}\}/g,
+    (full) => {
+      const idx = protectedTokens.length;
+      protectedTokens.push(full);
+      return `\uE000PTOK_${idx}\uE001`;
+    }
+  );
+
+  // 1. Enrich semantic bold labels & general **bold** terms across the full glowing color palette
+  const withSemanticLabels = withProtectedTokens.replace(
+    /\*\*([^*\n\uE000\uE001]{2,80}?)\*\*/g,
     (full, innerRaw: string) => {
       const inner = innerRaw.trim();
       if (!inner || inner.includes('{{') || inner.includes('}}')) {
         return full;
       }
       if (
-        /^(?:correct\s+answer|verified\s+answer|final\s+answer|right\s+option|सही\s+उत्तर|उत्तर)\b/i.test(
+        /^(?:correct\s+answer|verified\s+answer|final\s+answer|right\s+option|सही\s+उत्तर|उत्तर|सही)\b/i.test(
           inner
         )
       ) {
@@ -61,49 +266,86 @@ export function enrichMarkdownWithSemanticColors(raw: string): string {
           inner
         )
       ) {
-        return `{{green:${inner}}}`;
+        return `{{glow-green:${inner}}}`;
       }
       if (
         /^(?:formula|equation|si\s+unit|unit|reaction|chemical\s+equation|derivation|सूत्र|मात्रक|समीकरण)\b/i.test(
           inner
         )
       ) {
-        return `{{cyan:${inner}}}`;
+        return `{{glow-cyan:${inner}}}`;
       }
       if (
         /^(?:exam\s+tip|board\s+tip|memory\s+trick|shortcut|note|remember|key\s+takeaway|परीक्षा\s+टिप|विशेष\s+नोट|याद\s+रखें)\b/i.test(
           inner
         )
       ) {
-        return `{{purple:${inner}}}`;
+        return `{{glow-purple:${inner}}}`;
       }
       if (
-        /^(?:common\s+mistake|mistake|warning|exception|trap|limitation|disadvantage|caution|सावधानी|अपवाद|गलती|सीमाएं)\b/i.test(
+        /^(?:common\s+mistake|mistake|warning|exception|trap|limitation|disadvantage|caution|सावधानी|अपवाद|गलती|सीमाएं|गलत)\b/i.test(
           inner
         )
       ) {
-        return `{{pink:${inner}}}`;
+        return `{{glow-red:${inner}}}`;
       }
       if (
         /^(?:definition|law|theorem|principle|rule|concept|परिभाषा|नियम|सिद्धांत)\b/i.test(
           inner
         )
       ) {
-        return `{{gold:${inner}}}`;
+        return `{{glow-gold:${inner}}}`;
       }
-      return full;
+      // Rotate remaining **bold** terms across the full glowing + rich color palette!
+      const color = LEAD_TERM_COLOR_CYCLE[cycleIdx % LEAD_TERM_COLOR_CYCLE.length];
+      cycleIdx += 1;
+      return `{{${color}:${inner}}}`;
     }
   );
 
-  // 2. Enrich bullet/numbered list lead-in terms (- **Term:** or 1. **Term:**) with a balanced multi-color cycle
-  return withSemanticLabels.replace(
-    /^(\s*(?:[-*•]|\d+[.)])\s+)\*\*([^*\n{}]{2,55}?)\*\*/gm,
-    (_full, prefix: string, term: string) => {
+  // 2. Enrich bullet/numbered list lead-in terms (- Term: or 1. Term —) even when not wrapped in **bold**
+  const withLeadInTerms = withSemanticLabels.replace(
+    /^(\s*(?:[-*•]|\d+[.)])?\s*)([^:\n{}[\]*\uE000\uE001]{2,42}?)\s*([:：]|—|→)/gm,
+    (full, prefix: string, term: string, sep: string) => {
+      const cleanTerm = term.trim();
+      if (
+        !cleanTerm ||
+        cleanTerm.length < 2 ||
+        /^(?:https?|स्टेप|step|q\d+|प्रश्न)/i.test(cleanTerm) ||
+        cleanTerm.includes('{{')
+      ) {
+        return full;
+      }
       const color = LEAD_TERM_COLOR_CYCLE[cycleIdx % LEAD_TERM_COLOR_CYCLE.length];
       cycleIdx += 1;
-      return `${prefix}{{${color}:${term.trim()}}}`;
+      return `${prefix}{{${color}:${cleanTerm}}} ${sep}`;
     }
   );
+
+  // 3. Enrich [BRACKETED ENGLISH / BILINGUAL TERMS] (not markdown links `[label](url)`) with glowing palette colors
+  const withBracketGlow = withLeadInTerms.replace(
+    /\[([^\]\n{}\uE000\uE001]{2,56})\](?!\()/g,
+    (full, innerRaw: string) => {
+      const inner = innerRaw.trim();
+      if (!inner || /^\d+$/.test(inner)) return full;
+      if (/हिन्दी/i.test(inner)) {
+        return `{{glow-gold:[${inner}]}}`;
+      }
+      const color = BRACKET_GLOW_CYCLE[cycleIdx % BRACKET_GLOW_CYCLE.length];
+      cycleIdx += 1;
+      return `{{${color}:[${inner}]}}`;
+    }
+  );
+
+  // 4. Restore protected existing tokens
+  if (protectedTokens.length > 0) {
+    return withBracketGlow.replace(
+      /\uE000PTOK_(\d+)\uE001/g,
+      (_m, idxStr: string) => protectedTokens[Number(idxStr)] || ''
+    );
+  }
+
+  return withBracketGlow;
 }
 
 /**
@@ -114,16 +356,23 @@ export const SEMANTIC_STYLE_MAP: Record<string, string> = {
   green: 'font-display font-bold text-emerald-700 dark:text-emerald-400 tracking-tight',
   emerald: 'font-display font-bold text-emerald-700 dark:text-emerald-400 tracking-tight',
   blue: 'font-display font-bold text-blue-700 dark:text-sky-400 tracking-tight',
+  sky: 'font-display font-bold text-blue-700 dark:text-sky-400 tracking-tight',
+  indigo: 'font-display font-bold text-blue-700 dark:text-sky-400 tracking-tight',
   cyan: 'font-display font-bold text-cyan-700 dark:text-cyan-300 tracking-tight',
+  teal: 'font-display font-bold text-cyan-700 dark:text-cyan-300 tracking-tight',
   red: 'font-display font-bold text-red-700 dark:text-rose-400 tracking-tight',
+  crimson: 'font-display font-bold text-red-700 dark:text-rose-400 tracking-tight',
   pink: 'font-display font-bold text-pink-700 dark:text-pink-400 tracking-tight',
   rose: 'font-display font-bold text-rose-700 dark:text-rose-400 tracking-tight',
   purple: 'font-display font-bold text-purple-700 dark:text-fuchsia-400 tracking-tight',
+  fuchsia: 'font-display font-bold text-purple-700 dark:text-fuchsia-400 tracking-tight',
   violet: 'font-display font-bold text-violet-700 dark:text-violet-300 tracking-tight',
   orange: 'font-display font-bold text-orange-600 dark:text-orange-400 tracking-tight',
   amber: 'font-display font-bold text-amber-700 dark:text-amber-300 tracking-tight',
   gold: 'font-display font-bold text-amber-600 dark:text-yellow-300 tracking-tight',
+  yellow: 'font-display font-bold text-amber-600 dark:text-yellow-300 tracking-tight',
   neon: 'font-display font-extrabold text-lime-600 dark:text-lime-300 tracking-tight',
+  lime: 'font-display font-extrabold text-lime-600 dark:text-lime-300 tracking-tight',
   white: 'font-display font-bold text-slate-900 dark:text-white tracking-tight',
   black:
     'font-display font-extrabold text-black dark:text-slate-100 bg-slate-200/80 dark:bg-slate-800/90 px-1 rounded',
@@ -131,26 +380,82 @@ export const SEMANTIC_STYLE_MAP: Record<string, string> = {
   highlight:
     'rounded-md bg-amber-300/45 px-1.5 py-0.5 font-bold text-slate-950 ring-1 ring-amber-400/50 dark:bg-amber-400/25 dark:text-amber-100',
 
-  // Glowing variants (every core color with soft neon text glow)
+  // Glowing variants (every core color + no-hyphen aliases with soft neon text glow)
   'glow-green':
+    'font-display font-extrabold text-emerald-600 dark:text-emerald-300 drop-shadow-[0_0_8px_rgba(52,211,153,0.75)]',
+  glowgreen:
+    'font-display font-extrabold text-emerald-600 dark:text-emerald-300 drop-shadow-[0_0_8px_rgba(52,211,153,0.75)]',
+  'glow-emerald':
+    'font-display font-extrabold text-emerald-600 dark:text-emerald-300 drop-shadow-[0_0_8px_rgba(52,211,153,0.75)]',
+  glowemerald:
     'font-display font-extrabold text-emerald-600 dark:text-emerald-300 drop-shadow-[0_0_8px_rgba(52,211,153,0.75)]',
   'glow-blue':
     'font-display font-extrabold text-blue-600 dark:text-sky-300 drop-shadow-[0_0_8px_rgba(56,189,248,0.75)]',
+  glowblue:
+    'font-display font-extrabold text-blue-600 dark:text-sky-300 drop-shadow-[0_0_8px_rgba(56,189,248,0.75)]',
+  'glow-sky':
+    'font-display font-extrabold text-blue-600 dark:text-sky-300 drop-shadow-[0_0_8px_rgba(56,189,248,0.75)]',
+  glowsky:
+    'font-display font-extrabold text-blue-600 dark:text-sky-300 drop-shadow-[0_0_8px_rgba(56,189,248,0.75)]',
   'glow-cyan':
+    'font-display font-extrabold text-cyan-600 dark:text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]',
+  glowcyan:
+    'font-display font-extrabold text-cyan-600 dark:text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]',
+  'glow-teal':
+    'font-display font-extrabold text-cyan-600 dark:text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]',
+  glowteal:
     'font-display font-extrabold text-cyan-600 dark:text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.8)]',
   'glow-red':
     'font-display font-extrabold text-red-600 dark:text-rose-400 drop-shadow-[0_0_8px_rgba(251,113,133,0.8)]',
+  glowred:
+    'font-display font-extrabold text-red-600 dark:text-rose-400 drop-shadow-[0_0_8px_rgba(251,113,133,0.8)]',
   'glow-pink':
+    'font-display font-extrabold text-pink-600 dark:text-pink-300 drop-shadow-[0_0_8px_rgba(244,114,182,0.8)]',
+  glowpink:
+    'font-display font-extrabold text-pink-600 dark:text-pink-300 drop-shadow-[0_0_8px_rgba(244,114,182,0.8)]',
+  'glow-rose':
+    'font-display font-extrabold text-pink-600 dark:text-pink-300 drop-shadow-[0_0_8px_rgba(244,114,182,0.8)]',
+  glowrose:
     'font-display font-extrabold text-pink-600 dark:text-pink-300 drop-shadow-[0_0_8px_rgba(244,114,182,0.8)]',
   'glow-purple':
     'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  glowpurple:
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  'glow-fuchsia':
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  glowfuchsia:
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  'glow-violet':
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
+  glowviolet:
+    'font-display font-extrabold text-purple-600 dark:text-fuchsia-300 drop-shadow-[0_0_8px_rgba(217,70,239,0.8)]',
   'glow-orange':
+    'font-display font-extrabold text-orange-600 dark:text-orange-300 drop-shadow-[0_0_8px_rgba(251,146,60,0.8)]',
+  gloworange:
+    'font-display font-extrabold text-orange-600 dark:text-orange-300 drop-shadow-[0_0_8px_rgba(251,146,60,0.8)]',
+  'glow-amber':
+    'font-display font-extrabold text-orange-600 dark:text-orange-300 drop-shadow-[0_0_8px_rgba(251,146,60,0.8)]',
+  glowamber:
     'font-display font-extrabold text-orange-600 dark:text-orange-300 drop-shadow-[0_0_8px_rgba(251,146,60,0.8)]',
   'glow-gold':
     'font-display font-extrabold text-amber-600 dark:text-yellow-300 drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]',
+  glowgold:
+    'font-display font-extrabold text-amber-600 dark:text-yellow-300 drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]',
+  'glow-yellow':
+    'font-display font-extrabold text-amber-600 dark:text-yellow-300 drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]',
+  glowyellow:
+    'font-display font-extrabold text-amber-600 dark:text-yellow-300 drop-shadow-[0_0_8px_rgba(250,204,21,0.8)]',
   'glow-neon':
     'font-display font-extrabold text-lime-600 dark:text-lime-300 drop-shadow-[0_0_10px_rgba(163,230,53,0.85)]',
+  glowneon:
+    'font-display font-extrabold text-lime-600 dark:text-lime-300 drop-shadow-[0_0_10px_rgba(163,230,53,0.85)]',
+  'glow-lime':
+    'font-display font-extrabold text-lime-600 dark:text-lime-300 drop-shadow-[0_0_10px_rgba(163,230,53,0.85)]',
+  glowlime:
+    'font-display font-extrabold text-lime-600 dark:text-lime-300 drop-shadow-[0_0_10px_rgba(163,230,53,0.85)]',
   'glow-white':
+    'font-display font-extrabold text-slate-900 dark:text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.8)]',
+  glowwhite:
     'font-display font-extrabold text-slate-900 dark:text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.8)]',
 
   // Formula & Quote
@@ -195,11 +500,11 @@ function formatLinkLabel(label: string, safeUrl: string): string {
 export function stripRichAiMarkup(raw: string): string {
   if (!raw) return '';
   let text = formatMathAndChemistry(
-    normalizeStrayHtmlFormatting(stripSvgBlocks(raw, ' '))
+    repairAndNormalizeColorTokens(normalizeStrayHtmlFormatting(stripSvgBlocks(raw, ' ')))
   );
   // Iteratively unwrap {{tag:content}} safely up to 3 nesting levels
   for (let pass = 0; pass < 3; pass += 1) {
-    text = text.replace(/\{\{([a-zA-Z-]+):([\s\S]*?)\}\}/g, '$2');
+    text = text.replace(/\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{)[\s\S])*?)\}\}/g, '$2');
     text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
       const cleanLabel = label.trim().replace(/\/+$/, '');
       const cleanUrl = url.trim().replace(/\/+$/, '');
@@ -220,7 +525,7 @@ export function stripRichAiMarkup(raw: string): string {
 
 /**
  * Parses inline semantic formatting safely into React elements (supports nesting up to depth 3):
- * - {{gold:text}} / {{cyan:text}} / {{green:text}} / {{glow-green:text}} / {{formula:text}} / {{quote:text}}
+ * - {{gold:text}} / {{cyan:text}} / {{green:text}} / {{glow-green:text}} / {{glowcyan:text}} / {{formula:text}} / {{quote:text}}
  * - [label](https://...) Markdown links & bare https:// URLs
  * - ==highlighted text==
  * - __underlined text__
@@ -231,9 +536,9 @@ function parseInlineNodes(text: string, depth = 0, keyPrefix = 'n'): React.React
   if (!text) return [];
   if (depth > 3) return [text];
 
-  // Match the earliest valid token among our allowlisted semantic markers (including glow-* hyphenated keys) & safe http/https links
+  // Match the earliest valid token among our allowlisted semantic markers (including glow-* / glow* / _ keys and single braces inside content) & safe http/https links
   const tokenRegex =
-    /\{\{([a-zA-Z-]+):([^}]+)\}\}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()[\]]+)/g;
+    /\{\{([a-zA-Z0-9_-]+):((?:(?!\{\{|\}\})[\s\S])+?)\}\}|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|==([^=\n]+)==|__([^_\n]+)__|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()[\]]+)/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -248,8 +553,11 @@ function parseInlineNodes(text: string, depth = 0, keyPrefix = 'n'): React.React
     const key = `${keyPrefix}-${depth}-${idx++}`;
 
     if (match[1] && match[2] !== undefined) {
-      const styleKey = match[1].toLowerCase();
-      const cls = SEMANTIC_STYLE_MAP[styleKey];
+      const normalizedKey = normalizeSemanticTagKey(match[1]);
+      const cls =
+        SEMANTIC_STYLE_MAP[normalizedKey] ||
+        SEMANTIC_STYLE_MAP[match[1].toLowerCase()] ||
+        SEMANTIC_STYLE_MAP['glow-cyan'];
       const inner = parseInlineNodes(match[2], depth + 1, key);
       if (cls) {
         nodes.push(
@@ -359,11 +667,11 @@ interface RichAiTextProps {
 }
 
 /**
- * Responsive dark-theme card wrapper for a sanitized inline <svg> diagram.
- * Renders via a Blob object URL inside <img> OR strictly allowlist-sanitized SVG DOM so
- * scripts/event handlers can never execute in the page context while scaling crisply on mobile.
+ * Responsive light-canvas card wrapper for a sanitized inline <svg> diagram.
+ * Renders via a sandboxed data:image/svg+xml URI inside <img> so internal SVG <style>
+ * rules can NEVER leak into the page DOM or affect Lucide button icons!
  */
-function InlineSvgDiagramCard({ rawSvg }: { rawSvg: string }) {
+export function InlineSvgDiagramCard({ rawSvg }: { rawSvg: string }) {
   const { safeSvg, ariaLabel, width, height, imgDataUri } = React.useMemo(() => {
     const cleaned = sanitizeInlineSvg(rawSvg);
     if (!cleaned) {
@@ -395,14 +703,14 @@ function InlineSvgDiagramCard({ rawSvg }: { rawSvg: string }) {
   if (!safeSvg || !imgDataUri) return null;
 
   return (
-    <figure className="my-3 w-full overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0f172a] p-2.5 shadow-lg shadow-purple-950/30 dark:border-cyan-400/25">
+    <figure className="my-3 w-full overflow-hidden rounded-2xl border border-slate-300 bg-[#F8FAFC] p-3 shadow-md dark:border-cyan-400/40 dark:bg-[#F8FAFC]">
       <img
         src={imgDataUri}
         alt={ariaLabel}
         width={width}
         height={height}
         decoding="async"
-        className="block h-auto max-h-[440px] w-full max-w-full rounded-xl object-contain"
+        className="block h-auto max-h-[440px] w-full max-w-full rounded-xl bg-[#F8FAFC] object-contain"
       />
     </figure>
   );
@@ -413,8 +721,10 @@ function renderMarkdownChunk(
   segmentKey: string,
   compact: boolean
 ): React.ReactNode[] {
-  const formatted = formatMathAndChemistry(
-    enrichMarkdownWithSemanticColors(normalizeStrayHtmlFormatting(chunk || ''))
+  const formatted = repairAndNormalizeColorTokens(
+    formatMathAndChemistry(
+      enrichMarkdownWithSemanticColors(normalizeStrayHtmlFormatting(chunk || ''))
+    )
   );
   const lines = formatted.split(/\r?\n/);
   const nodes: React.ReactNode[] = [];

@@ -6,12 +6,27 @@ import {
 } from '../data/subjectsSyllabus';
 import { exportFileCrossPlatform } from '../services/nativeFileExporter';
 import type { ChapterLearningBundle, ChapterSectionRecord, LearningSectionType } from '../types';
+import {
+  decodeV3SectionPayload,
+  stripV3MetadataComment,
+  type QuestionBankSectionData,
+  type ShortNotesItem,
+  type SubjectMainTopicBlock,
+} from '../types/subjectsV3';
 import { formatMathAndChemistry } from './mathChemistryFormat';
 import {
   parseSvgViewBox,
   sanitizeInlineSvg,
   splitContentWithSvgBlocks,
 } from './svgDiagramUtils';
+
+export const PDF_SUBJECT_PRINT_COLORS = {
+  mainHeading: '#1D4ED8',      // Deep Royal Blue — प्रकाश [LIGHT]
+  mainExplanation: '#1E293B',  // Dark Slate
+  bulletPoint: '#047857',      // Deep Emerald
+  subHeading: '#6488EA',       // Dim/Soft Royal Blue — फोटोन [PHOTON]
+  subExplanation: '#6B21A8',   // Deep Plum (All Sub-Topic Explanations)
+} as const;
 
 const PAGE_W = 1240; // A4 @ 150 DPI
 const PAGE_H = 1754;
@@ -744,12 +759,12 @@ async function renderMarkdownBlocksToBuffer(buf: PageBuffer, markdown: string): 
       const lineH = block.kind === 'h1' ? 38 : 34;
       ensureSpace(buf, lines.length * lineH + 34);
       buf.y += 14;
-      buf.ctx.fillStyle = '#4c1d95';
+      buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
       for (const line of lines) {
         buf.ctx.fillText(line, MARGIN_X, buf.y);
         buf.y += lineH;
       }
-      buf.ctx.strokeStyle = '#e9d5ff';
+      buf.ctx.strokeStyle = '#bfdbfe';
       buf.ctx.lineWidth = 2;
       buf.ctx.beginPath();
       buf.ctx.moveTo(MARGIN_X, buf.y - 6);
@@ -765,7 +780,7 @@ async function renderMarkdownBlocksToBuffer(buf: PageBuffer, markdown: string): 
       const lineH = 30;
       ensureSpace(buf, lines.length * lineH + 22);
       buf.y += 10;
-      buf.ctx.fillStyle = '#831843';
+      buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.subHeading;
       for (const line of lines) {
         buf.ctx.fillText(line, MARGIN_X, buf.y);
         buf.y += lineH;
@@ -880,10 +895,10 @@ async function renderMarkdownBlocksToBuffer(buf: PageBuffer, markdown: string): 
       for (let idx = 0; idx < lines.length; idx++) {
         ensureSpace(buf, 30);
         if (idx === 0) {
-          buf.ctx.fillStyle = '#9333ea';
+          buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
           buf.ctx.fillText('•', MARGIN_X + leftOffset - 16, buf.y);
         }
-        buf.ctx.fillStyle = '#1e293b';
+        buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
         buf.ctx.font = `500 19px ${FONT_STACK}`;
         buf.ctx.fillText(lines[idx], MARGIN_X + leftOffset, buf.y);
         buf.y += 29;
@@ -900,11 +915,11 @@ async function renderMarkdownBlocksToBuffer(buf: PageBuffer, markdown: string): 
         ensureSpace(buf, 30);
         if (idx === 0) {
           buf.ctx.font = `700 19px ${FONT_STACK}`;
-          buf.ctx.fillStyle = '#831843';
+          buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
           buf.ctx.fillText(block.num, MARGIN_X + 4, buf.y);
         }
         buf.ctx.font = `500 19px ${FONT_STACK}`;
-        buf.ctx.fillStyle = '#1e293b';
+        buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
         buf.ctx.fillText(lines[idx], MARGIN_X + leftOffset, buf.y);
         buf.y += 29;
       }
@@ -917,13 +932,322 @@ async function renderMarkdownBlocksToBuffer(buf: PageBuffer, markdown: string): 
     const lines = wrapText(buf.ctx, block.text, CONTENT_W);
     for (const line of lines) {
       ensureSpace(buf, 30);
-      buf.ctx.fillStyle = '#1e293b';
+      buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
       buf.ctx.font = `500 19px ${FONT_STACK}`;
       buf.ctx.fillText(line, MARGIN_X, buf.y);
       buf.y += 29;
     }
     buf.y += 12;
   }
+}
+
+async function renderV3TopicBlocksToBuffer(
+  buf: PageBuffer,
+  blocks: SubjectMainTopicBlock[]
+): Promise<void> {
+  for (const block of blocks) {
+    // 1) Main Topic Heading (#1D4ED8 Deep Royal Blue)
+    const bracketStr = block.titleBracket ? ` [${block.titleBracket}]` : '';
+    const weightStr = block.examWeightage ? ` (${block.examWeightage})` : '';
+    const headingText = `${block.titlePrimary}${bracketStr}${weightStr}`;
+    buf.ctx.font = `800 25px ${FONT_STACK}`;
+    const hLines = wrapText(buf.ctx, headingText, CONTENT_W);
+    ensureSpace(buf, hLines.length * 35 + 28);
+    buf.y += 14;
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+    for (const hl of hLines) {
+      buf.ctx.fillText(hl, MARGIN_X, buf.y);
+      buf.y += 35;
+    }
+    buf.ctx.strokeStyle = '#bfdbfe';
+    buf.ctx.lineWidth = 2;
+    buf.ctx.beginPath();
+    buf.ctx.moveTo(MARGIN_X, buf.y - 6);
+    buf.ctx.lineTo(MARGIN_X + Math.min(CONTENT_W, 480), buf.y - 6);
+    buf.ctx.stroke();
+    buf.y += 12;
+
+    // 2) Main Topic Explanation (#1E293B Dark Slate)
+    if (block.explanation && block.explanation.trim()) {
+      buf.ctx.font = `500 19px ${FONT_STACK}`;
+      for (const para of block.explanation.split('\n').filter((p) => p.trim())) {
+        const lines = wrapText(buf.ctx, para.trim(), CONTENT_W);
+        for (const line of lines) {
+          ensureSpace(buf, 30);
+          buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
+          buf.ctx.font = `500 19px ${FONT_STACK}`;
+          buf.ctx.fillText(line, MARGIN_X, buf.y);
+          buf.y += 29;
+        }
+        buf.y += 8;
+      }
+    }
+
+    // 3) Bullet Points (#047857 Deep Emerald)
+    if (Array.isArray(block.points) && block.points.length > 0) {
+      for (const pt of block.points) {
+        const cleanPt = pt.replace(/^[•\-*]\s*/, '').trim();
+        if (!cleanPt) continue;
+        buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+        const pLines = wrapText(buf.ctx, cleanPt, CONTENT_W - 28);
+        for (let i = 0; i < pLines.length; i++) {
+          ensureSpace(buf, 29);
+          buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
+          if (i === 0) {
+            buf.ctx.font = `800 19px ${FONT_STACK}`;
+            buf.ctx.fillText('•', MARGIN_X + 4, buf.y);
+          }
+          buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+          buf.ctx.fillText(pLines[i], MARGIN_X + 24, buf.y);
+          buf.y += 28;
+        }
+        buf.y += 4;
+      }
+    }
+
+    // 4) Main Topic SVG Diagram
+    if (block.svgDiagram) {
+      await drawSvgBlockToPdfBuffer(buf, block.svgDiagram);
+    }
+
+    // 5) Sub-Topics (#6488EA Soft Dim Blue heading + #6B21A8 Deep Plum explanation)
+    if (Array.isArray(block.subTopics) && block.subTopics.length > 0) {
+      for (const sub of block.subTopics) {
+        const subBracket = sub.titleBracket ? ` [${sub.titleBracket}]` : '';
+        const subHeadingText = `${sub.titlePrimary}${subBracket}`;
+        buf.ctx.font = `700 21px ${FONT_STACK}`;
+        const shLines = wrapText(buf.ctx, subHeadingText, CONTENT_W - 18);
+        ensureSpace(buf, shLines.length * 31 + 20);
+        buf.y += 10;
+        buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.subHeading;
+        for (const shl of shLines) {
+          buf.ctx.fillText(shl, MARGIN_X + 14, buf.y);
+          buf.y += 31;
+        }
+        buf.y += 4;
+
+        // Sub-Topic Explanation (#6B21A8 Deep Plum for ALL sub-topics)
+        if (sub.explanation && sub.explanation.trim()) {
+          buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+          for (const para of sub.explanation.split('\n').filter((p) => p.trim())) {
+            const sLines = wrapText(buf.ctx, para.trim(), CONTENT_W - 18);
+            for (const sl of sLines) {
+              ensureSpace(buf, 29);
+              buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.subExplanation;
+              buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+              buf.ctx.fillText(sl, MARGIN_X + 14, buf.y);
+              buf.y += 28;
+            }
+            buf.y += 6;
+          }
+        }
+
+        // Sub-Topic Bullets (#047857 Deep Emerald)
+        if (Array.isArray(sub.points) && sub.points.length > 0) {
+          for (const pt of sub.points) {
+            const cleanPt = pt.replace(/^[•\-*]\s*/, '').trim();
+            if (!cleanPt) continue;
+            buf.ctx.font = `500 18px ${FONT_STACK}`;
+            const spLines = wrapText(buf.ctx, cleanPt, CONTENT_W - 40);
+            for (let i = 0; i < spLines.length; i++) {
+              ensureSpace(buf, 28);
+              buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
+              if (i === 0) {
+                buf.ctx.font = `800 18.5px ${FONT_STACK}`;
+                buf.ctx.fillText('•', MARGIN_X + 18, buf.y);
+              }
+              buf.ctx.font = `500 18px ${FONT_STACK}`;
+              buf.ctx.fillText(spLines[i], MARGIN_X + 36, buf.y);
+              buf.y += 27;
+            }
+            buf.y += 4;
+          }
+        }
+
+        if (sub.svgDiagram) {
+          await drawSvgBlockToPdfBuffer(buf, sub.svgDiagram);
+        }
+      }
+    }
+    buf.y += 14;
+  }
+}
+
+async function renderV3QuestionBankToBuffer(
+  buf: PageBuffer,
+  bank: QuestionBankSectionData
+): Promise<void> {
+  // PART 1: Render all Subjective Q1..Qn cleanly WITHOUT inline answers
+  ensureSpace(buf, 54);
+  buf.y += 12;
+  buf.ctx.font = `800 24px ${FONT_STACK}`;
+  buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+  buf.ctx.fillText('खंड A: दीर्घ एवं लघु उत्तरीय प्रश्न (Subjective Questions)', MARGIN_X, buf.y);
+  buf.y += 36;
+
+  (bank.subjective ?? []).forEach((item, idx) => {
+    const marksTag = item.marks ? ` [${item.marks} Marks]` : '';
+    const qText = `Q${idx + 1}. ${item.q}${marksTag}`;
+    buf.ctx.font = `700 19px ${FONT_STACK}`;
+    const qLines = wrapText(buf.ctx, qText, CONTENT_W);
+    ensureSpace(buf, qLines.length * 29 + 14);
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
+    for (const ql of qLines) {
+      buf.ctx.fillText(ql, MARGIN_X, buf.y);
+      buf.y += 29;
+    }
+    buf.y += 10;
+  });
+
+  // PART 2: Render all Objective MCQ 1..Nn with options A–D cleanly WITHOUT inline answers
+  if ((bank.objectiveQuiz ?? []).length > 0) {
+    ensureSpace(buf, 58);
+    buf.y += 18;
+    buf.ctx.font = `800 24px ${FONT_STACK}`;
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+    buf.ctx.fillText('खंड B: वस्तुनिष्ठ प्रश्न (Objective MCQs)', MARGIN_X, buf.y);
+    buf.y += 36;
+
+    bank.objectiveQuiz.forEach((mcq, idx) => {
+      const qText = `${idx + 1}. ${mcq.q}`;
+      buf.ctx.font = `700 19px ${FONT_STACK}`;
+      const qLines = wrapText(buf.ctx, qText, CONTENT_W);
+      ensureSpace(buf, qLines.length * 29 + 120);
+      buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
+      for (const ql of qLines) {
+        buf.ctx.fillText(ql, MARGIN_X, buf.y);
+        buf.y += 29;
+      }
+      for (const opt of mcq.options ?? []) {
+        buf.ctx.font = `500 18px ${FONT_STACK}`;
+        const optLines = wrapText(buf.ctx, `(${opt.id}) ${opt.text}`, CONTENT_W - 28);
+        for (const ol of optLines) {
+          ensureSpace(buf, 27);
+          buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
+          buf.ctx.fillText(ol, MARGIN_X + 24, buf.y);
+          buf.y += 26;
+        }
+      }
+      buf.y += 12;
+    });
+  }
+
+  // PART 3: Dedicated "उत्तर कुंजी (Answer Key)" section at the end
+  ensureSpace(buf, 90);
+  buf.y += 22;
+  drawRoundedRect(buf.ctx, MARGIN_X, buf.y, CONTENT_W, 56, 12);
+  buf.ctx.fillStyle = '#eff6ff';
+  buf.ctx.fill();
+  buf.ctx.strokeStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+  buf.ctx.lineWidth = 2;
+  buf.ctx.stroke();
+  buf.ctx.font = `800 24px ${FONT_STACK}`;
+  buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+  buf.ctx.fillText('उत्तर कुंजी (Answer Key)', MARGIN_X + 20, buf.y + 37);
+  buf.y += 76;
+
+  // Subjective Answers
+  (bank.subjective ?? []).forEach((item, idx) => {
+    ensureSpace(buf, 60);
+    buf.ctx.font = `700 19px ${FONT_STACK}`;
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.subHeading;
+    buf.ctx.fillText(`Q${idx + 1} उत्तर (Answer):`, MARGIN_X, buf.y);
+    buf.y += 28;
+
+    buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+    for (const para of item.answer.split('\n').filter((p) => p.trim())) {
+      const aLines = wrapText(buf.ctx, para.trim(), CONTENT_W - 16);
+      for (const al of aLines) {
+        ensureSpace(buf, 28);
+        buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainExplanation;
+        buf.ctx.font = `500 18.5px ${FONT_STACK}`;
+        buf.ctx.fillText(al, MARGIN_X + 12, buf.y);
+        buf.y += 27;
+      }
+      buf.y += 6;
+    }
+    buf.y += 8;
+  });
+
+  // Objective MCQ Answers + Explanations
+  if ((bank.objectiveQuiz ?? []).length > 0) {
+    ensureSpace(buf, 48);
+    buf.y += 10;
+    buf.ctx.font = `800 21px ${FONT_STACK}`;
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+    buf.ctx.fillText('वस्तुनिष्ठ उत्तर एवं व्याख्या (Objective Answer Key):', MARGIN_X, buf.y);
+    buf.y += 32;
+
+    bank.objectiveQuiz.forEach((mcq, idx) => {
+      const correctOpt = (mcq.options ?? []).find((o) => o.isCorrect) ?? mcq.options?.[0];
+      if (!correctOpt) return;
+      const ansLine = `MCQ ${idx + 1}: (${correctOpt.id}) ${correctOpt.text} — ${correctOpt.feedback}`;
+      buf.ctx.font = `600 18px ${FONT_STACK}`;
+      const mLines = wrapText(buf.ctx, ansLine, CONTENT_W - 12);
+      for (let i = 0; i < mLines.length; i++) {
+        ensureSpace(buf, 28);
+        buf.ctx.fillStyle =
+          i === 0 ? PDF_SUBJECT_PRINT_COLORS.bulletPoint : PDF_SUBJECT_PRINT_COLORS.subExplanation;
+        buf.ctx.fillText(mLines[i], MARGIN_X + 8, buf.y);
+        buf.y += 27;
+      }
+      buf.y += 6;
+    });
+  }
+}
+
+async function renderV3ShortNotesToBuffer(
+  buf: PageBuffer,
+  notes: ShortNotesItem[]
+): Promise<void> {
+  for (const note of notes) {
+    buf.ctx.font = `800 22px ${FONT_STACK}`;
+    const hLines = wrapText(buf.ctx, note.heading, CONTENT_W);
+    ensureSpace(buf, hLines.length * 32 + 24);
+    buf.y += 10;
+    buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.mainHeading;
+    for (const hl of hLines) {
+      buf.ctx.fillText(hl, MARGIN_X, buf.y);
+      buf.y += 32;
+    }
+
+    for (const mp of note.microPoints ?? []) {
+      const cleanMp = mp.replace(/^[•\-*]\s*/, '').trim();
+      if (!cleanMp) continue;
+      buf.ctx.font = `600 18.5px ${FONT_STACK}`;
+      const pLines = wrapText(buf.ctx, `• ${cleanMp}`, CONTENT_W - 16);
+      for (const pl of pLines) {
+        ensureSpace(buf, 28);
+        buf.ctx.fillStyle = PDF_SUBJECT_PRINT_COLORS.bulletPoint;
+        buf.ctx.fillText(pl, MARGIN_X + 12, buf.y);
+        buf.y += 27;
+      }
+    }
+
+    if (note.miniSvg) {
+      await drawSvgBlockToPdfBuffer(buf, note.miniSvg);
+    }
+    buf.y += 10;
+  }
+}
+
+async function renderSectionContentToBuffer(buf: PageBuffer, rawContent: string): Promise<void> {
+  const decoded = decodeV3SectionPayload(rawContent);
+  if (decoded) {
+    if (decoded.kind === 'topic_blocks') {
+      await renderV3TopicBlocksToBuffer(buf, decoded.blocks);
+      return;
+    }
+    if (decoded.kind === 'question_bank') {
+      await renderV3QuestionBankToBuffer(buf, decoded.bank);
+      return;
+    }
+    if (decoded.kind === 'short_notes') {
+      await renderV3ShortNotesToBuffer(buf, decoded.notes);
+      return;
+    }
+  }
+  await renderMarkdownBlocksToBuffer(buf, stripV3MetadataComment(rawContent));
 }
 
 async function encodeJpegPagesToPdfBlob(jpegPages: string[]): Promise<Blob> {
@@ -987,7 +1311,7 @@ export async function buildSingleSectionPdfBlob(
   };
 
   drawSectionBanner(buf, meta.order, meta.title, section);
-  await renderMarkdownBlocksToBuffer(buf, getSectionContentForExport(bundle, sectionType));
+  await renderSectionContentToBuffer(buf, getSectionContentForExport(bundle, sectionType));
   flushCanvas(buf);
 
   return encodeJpegPagesToPdfBlob(buf.encodedPages);
@@ -1038,7 +1362,7 @@ export async function buildCompleteChapterPdfBlob(bundle: ChapterLearningBundle)
       startPage: buf.pageNumber,
     });
     drawSectionBanner(buf, meta.order, meta.title, section);
-    await renderMarkdownBlocksToBuffer(buf, getSectionContentForExport(bundle, sectionType));
+    await renderSectionContentToBuffer(buf, getSectionContentForExport(bundle, sectionType));
   }
 
   flushCanvas(buf);

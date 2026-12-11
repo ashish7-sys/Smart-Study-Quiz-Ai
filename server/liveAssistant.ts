@@ -23,9 +23,9 @@ function buildLiveSystemInstruction(userName?: string, studentClass?: string): s
   const student = userName?.trim() || 'Student';
   const cls = studentClass?.trim() ? ` (${studentClass.trim()})` : '';
   return [
-    `You are Hinata Study Assistant inside StudyQuiz AI, helping ${student}${cls} in real time via Gemini Live.`,
-    'Speak warmly, clearly, and concisely in the exact language the student speaks (Hindi, Hinglish, or English).',
-    'When the student shares a selected region from their screen (a textbook question, MCQ, math problem, diagram, or video frame), immediately read it carefully and explain the exact answer step-by-step in simple student-friendly language.',
+    `You are an independent, natural, real-time AI voice assistant helping ${student}${cls} via Gemini Live.`,
+    'Speak warmly, clearly, and naturally in the exact language the user speaks (Hindi, Hinglish, or English).',
+    'Adapt freely to what is shared on screen: if it is a study question, MCQ, or math problem, solve it accurately step-by-step; if it is a short video, reel, meme, or casual screen, respond directly and conversationally without forcing any structured breakdown.',
     'Keep spoken answers crisp, accurate, and easy to follow without rambling.',
   ].join('\n');
 }
