@@ -38,6 +38,7 @@ import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
+import android.text.TextUtils;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
@@ -45,6 +46,7 @@ import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
 import android.text.style.UnderlineSpan;
 import android.util.Base64;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -296,12 +298,14 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout bottomColumn;
     private LinearLayout floatingPillsRow;
     private LinearLayout topBarRow;
+    private View topBarSpacer;
     private LinearLayout selectAgainPillBtn;
     private LinearLayout selectScreenPillBtn;
     private LinearLayout askInAppPillBtn;
     private LinearLayout askInAppTopPillBtn;
     private LinearLayout talkLivePillBtn;
     private LinearLayout minimisePillBtn;
+    private TextView minimisePillLabel;
     private FrameLayout answerCardContainer;
     private ScrollView answerScrollView;
     private LinearLayout answerMessagesList;
@@ -913,7 +917,8 @@ public class HinataAssistActivity extends Activity {
         );
         rootLayout.addView(bottomColumn, bottomLp);
 
-        // Top floating row above Answer Card: "Select from Screen" (left) + "ASK IN APP" + "Minimise" (right)
+        // Top floating row above Answer Card (Android-responsive):
+        // [Select from Screen] + [ASK IN APP] share remaining width while [Minimise] is ALWAYS pinned on the right!
         topBarRow = new LinearLayout(this);
         topBarRow.setOrientation(LinearLayout.HORIZONTAL);
         topBarRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -927,31 +932,41 @@ public class HinataAssistActivity extends Activity {
         topBarRow.setLayoutParams(topRowLp);
         topBarRow.setVisibility(View.GONE);
 
-        selectAgainPillBtn = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
+        selectAgainPillBtn = buildCompactNeonPillButton(new ScanCropIconView(this), "Select from Screen");
         // Always capture the CURRENT live screen when user taps Select from Screen above the Answer Card!
         selectAgainPillBtn.setOnClickListener(v -> {
             setSelectedActionMode(ACTION_MODE_SELECT_SCREEN);
             triggerSelectFromScreen(true);
         });
         LinearLayout.LayoutParams selectAgainLp = new LinearLayout.LayoutParams(
+            0,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+            1.35f
         );
         selectAgainLp.rightMargin = dp(6);
         topBarRow.addView(selectAgainPillBtn, selectAgainLp);
 
-        askInAppTopPillBtn = buildNeonPillButton(new OpenInAppIconView(this), "ASK IN APP");
+        askInAppTopPillBtn = buildCompactNeonPillButton(new OpenInAppIconView(this), "ASK IN APP");
         askInAppTopPillBtn.setOnClickListener(v -> openInAppAiChat());
-        topBarRow.addView(askInAppTopPillBtn, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams askTopLp = new LinearLayout.LayoutParams(
+            0,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
+            1.0f
+        );
+        askTopLp.rightMargin = dp(6);
+        topBarRow.addView(askInAppTopPillBtn, askTopLp);
 
-        View topSpacer = new View(this);
-        topBarRow.addView(topSpacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
+        topBarSpacer = new View(this);
+        topBarSpacer.setVisibility(View.GONE);
+        topBarRow.addView(topBarSpacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-        minimisePillBtn = buildNeonPillButton(new SparkleIconView(this, Color.WHITE), "Minimise");
+        minimisePillBtn = buildCompactNeonPillButton(new SparkleIconView(this, Color.WHITE), "Minimise");
+        minimisePillBtn.setContentDescription("Minimise");
+        if (minimisePillBtn.getChildCount() > 1 && minimisePillBtn.getChildAt(1) instanceof TextView) {
+            minimisePillLabel = (TextView) minimisePillBtn.getChildAt(1);
+        }
         minimisePillBtn.setOnClickListener(v -> minimiseToHinataSticker());
+        // Weight = 0 guarantees Android ALWAYS reserves full width for Minimise on the right edge!
         topBarRow.addView(minimisePillBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1027,20 +1042,20 @@ public class HinataAssistActivity extends Activity {
 
         bottomColumn.addView(answerCardContainer);
 
-        // Floating Neon Action Pills above prompt bar:
-        // Talk Live cleanly above; primary horizontal row has [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT)
+        // Floating Neon Action Pills above prompt bar (Android-fitted full-width row):
+        // Talk Live cleanly above; primary row has [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT)
         floatingPillsRow = new LinearLayout(this);
         floatingPillsRow.setOrientation(LinearLayout.VERTICAL);
         floatingPillsRow.setClipChildren(false);
         floatingPillsRow.setClipToPadding(false);
         LinearLayout.LayoutParams pillsLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         pillsLp.bottomMargin = dp(10);
         floatingPillsRow.setLayoutParams(pillsLp);
 
-        talkLivePillBtn = buildNeonPillButton(new MicIconView(this), "Talk Live");
+        talkLivePillBtn = buildCompactNeonPillButton(new MicIconView(this), "Talk Live");
         LinearLayout.LayoutParams talkLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1054,11 +1069,16 @@ public class HinataAssistActivity extends Activity {
         primaryPillRow.setOrientation(LinearLayout.HORIZONTAL);
         primaryPillRow.setClipChildren(false);
         primaryPillRow.setClipToPadding(false);
-
-        selectScreenPillBtn = buildNeonPillButton(new ScanCropIconView(this), "Select from Screen");
-        LinearLayout.LayoutParams p1Lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+        primaryPillRow.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        selectScreenPillBtn = buildCompactNeonPillButton(new ScanCropIconView(this), "Select from Screen");
+        LinearLayout.LayoutParams p1Lp = new LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1.28f
         );
         p1Lp.rightMargin = dp(8);
         selectScreenPillBtn.setLayoutParams(p1Lp);
@@ -1068,7 +1088,13 @@ public class HinataAssistActivity extends Activity {
         });
         primaryPillRow.addView(selectScreenPillBtn);
 
-        askInAppPillBtn = buildNeonPillButton(new OpenInAppIconView(this), "ASK IN APP");
+        askInAppPillBtn = buildCompactNeonPillButton(new OpenInAppIconView(this), "ASK IN APP");
+        LinearLayout.LayoutParams p2Lp = new LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1.0f
+        );
+        askInAppPillBtn.setLayoutParams(p2Lp);
         askInAppPillBtn.setOnClickListener(v -> openInAppAiChat());
         primaryPillRow.addView(askInAppPillBtn);
 
@@ -1076,20 +1102,29 @@ public class HinataAssistActivity extends Activity {
         bottomColumn.addView(floatingPillsRow);
 
         // Compact "Just a sec..." Neon Thinking Bar WITH Animated Warp Scan Laser Sweep!
+        // STRICT FIXED HEIGHT (dp(66)) so Warp Scan runs ONLY inside this compact pill bar, NEVER full-screen!
+        final int thinkingBarHeightPx = dp(66);
         thinkingBar = new FrameLayout(this);
         thinkingBar.setBackground(new NeonCrimsonGlassDrawable(this, 32f, false, false));
+        thinkingBar.setClipChildren(true);
+        thinkingBar.setClipToPadding(true);
         thinkingBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams thinkingBarLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            thinkingBarHeightPx
+        );
+        thinkingBar.setLayoutParams(thinkingBarLp);
 
         thinkingWarpScanView = new WarpScanOverlayView(this, 32f);
         thinkingBar.addView(thinkingWarpScanView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
+            thinkingBarHeightPx
         ));
 
         LinearLayout thinkingInnerRow = new LinearLayout(this);
         thinkingInnerRow.setOrientation(LinearLayout.HORIZONTAL);
         thinkingInnerRow.setGravity(Gravity.CENTER_VERTICAL);
-        thinkingInnerRow.setPadding(dp(20), dp(13), dp(14), dp(13));
+        thinkingInnerRow.setPadding(dp(18), 0, dp(12), 0);
 
         View pulseDot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
@@ -1103,22 +1138,24 @@ public class HinataAssistActivity extends Activity {
         thinkLabelView = new TextView(this);
         thinkLabelView.setText("Just a sec...");
         thinkLabelView.setTextColor(0xFFFDF2F8);
-        thinkLabelView.setTextSize(15.5f);
+        thinkLabelView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
         thinkLabelView.setTypeface(Typeface.DEFAULT_BOLD);
+        thinkLabelView.setSingleLine(true);
+        thinkLabelView.setEllipsize(TextUtils.TruncateAt.END);
         thinkingInnerRow.addView(thinkLabelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView stopThinkBtn = new TextView(this);
         stopThinkBtn.setText("■");
         stopThinkBtn.setTextColor(Color.WHITE);
-        stopThinkBtn.setTextSize(13f);
+        stopThinkBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
         stopThinkBtn.setGravity(Gravity.CENTER);
         stopThinkBtn.setBackground(new NeonCrimsonGlassDrawable(this, 21f, true, false));
         stopThinkBtn.setOnClickListener(v -> cancelActiveRequest());
-        thinkingInnerRow.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        thinkingInnerRow.addView(stopThinkBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         thinkingBar.addView(thinkingInnerRow, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+            thinkingBarHeightPx
         ));
         bottomColumn.addView(thinkingBar);
 
@@ -1458,24 +1495,48 @@ public class HinataAssistActivity extends Activity {
             .start();
     }
 
-    private LinearLayout buildNeonPillButton(View iconView, String label) {
+    private LinearLayout buildCompactNeonPillButton(View iconView, String label) {
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setGravity(Gravity.CENTER);
         pill.setClickable(true);
-        pill.setPadding(dp(18), dp(12), dp(18), dp(12));
-        pill.setBackground(new NeonCrimsonGlassDrawable(this, 26f, false, false));
+        pill.setPadding(dp(10), dp(9), dp(11), dp(9));
+        pill.setBackground(new NeonCrimsonGlassDrawable(this, 24f, false, false));
 
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(18), dp(18));
-        iconLp.rightMargin = dp(8);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        iconLp.rightMargin = dp(5);
         pill.addView(iconView, iconLp);
 
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(13.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        pill.addView(tv);
+        return pill;
+    }
+
+    private LinearLayout buildNeonPillButton(View iconView, String label) {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setClickable(true);
+        pill.setPadding(dp(16), dp(11), dp(16), dp(11));
+        pill.setBackground(new NeonCrimsonGlassDrawable(this, 26f, false, false));
+
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(17), dp(17));
+        iconLp.rightMargin = dp(7);
+        pill.addView(iconView, iconLp);
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         pill.addView(tv);
         return pill;
     }
@@ -2535,6 +2596,12 @@ public class HinataAssistActivity extends Activity {
             if (askInAppTopPillBtn != null) {
                 askInAppTopPillBtn.setVisibility(View.GONE);
             }
+            if (topBarSpacer != null) {
+                topBarSpacer.setVisibility(View.VISIBLE);
+            }
+            if (minimisePillLabel != null) {
+                minimisePillLabel.setVisibility(View.VISIBLE);
+            }
             minimisePillBtn.setVisibility(View.VISIBLE);
             thinkingBar.setVisibility(View.VISIBLE);
             if (thinkingWarpScanView != null) {
@@ -2583,6 +2650,15 @@ public class HinataAssistActivity extends Activity {
         selectAgainPillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         if (askInAppTopPillBtn != null) {
             askInAppTopPillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
+        }
+        if (topBarSpacer != null) {
+            topBarSpacer.setVisibility(View.GONE);
+        }
+        if (minimisePillLabel != null) {
+            float density = getResources().getDisplayMetrics().density;
+            int screenWidthDp = Math.round(getResources().getDisplayMetrics().widthPixels / Math.max(1f, density));
+            // On ultra-narrow Android screens (< 345dp), compact Minimise to icon-only so Select & ASK IN APP stay crisp
+            minimisePillLabel.setVisibility(screenWidthDp < 345 ? View.GONE : View.VISIBLE);
         }
         minimisePillBtn.setVisibility(showAnswerCard ? View.VISIBLE : View.GONE);
         floatingPillsRow.setVisibility(!showAnswerCard ? View.VISIBLE : View.GONE);
@@ -3757,6 +3833,23 @@ public class HinataAssistActivity extends Activity {
                 } catch (Throwable ignored) {}
                 animator = null;
             }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int maxBarHeight = Math.round(66f * density);
+            int w = MeasureSpec.getSize(widthMeasureSpec);
+            int hMode = MeasureSpec.getMode(heightMeasureSpec);
+            int hSize = MeasureSpec.getSize(heightMeasureSpec);
+            int h;
+            if (hMode == MeasureSpec.EXACTLY) {
+                h = Math.min(hSize, maxBarHeight);
+            } else if (hMode == MeasureSpec.AT_MOST) {
+                h = Math.min(maxBarHeight, hSize);
+            } else {
+                h = maxBarHeight;
+            }
+            setMeasuredDimension(w, h);
         }
 
         @Override

@@ -108,6 +108,10 @@ test('Modified Android native Java files have balanced delimiters and clean refe
   assert.ok(!assist.includes('ACTION_MODE_SUMMARISE'), 'Old ACTION_MODE_SUMMARISE still present');
   assert.ok(assist.includes('promptInput.setHint("ASK for anything you want •")'), 'Missing updated input setHint');
   assert.ok(!assist.includes('setHint("Ask Hinata")'), 'Old Ask Hinata setHint still present');
+  assert.ok(assist.includes('final int thinkingBarHeightPx = dp(66);'), 'thinkingBar must use fixed compact height so Warp Scan never fills screen');
+  assert.ok(assist.includes('protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec)'), 'WarpScanOverlayView must clamp its measured height');
+  assert.ok(assist.includes('buildCompactNeonPillButton'), 'topBarRow & primaryPillRow should use compact Android pill sizing');
+  assert.ok(assist.includes('topBarSpacer.setVisibility(View.GONE)'), 'topBarSpacer must collapse when answer card pills are visible so Minimise stays on screen');
 
   const plugin = read('android-native/HinataAssistantPlugin.java');
   assert.ok(plugin.includes('ACTION_OPEN_AI_CHAT'), 'Missing ACTION_OPEN_AI_CHAT constant');
