@@ -624,6 +624,7 @@ function StudyQuizMainApp() {
     id: string;
     prompt: string;
     images: CapturedImagePayload[];
+    openWhiteboard?: boolean;
   } | null>(null);
 
   // Sync backend URL on Android APK mount
@@ -672,14 +673,16 @@ function StudyQuizMainApp() {
   const openAiChatWithHandoffRef = useRef<
     (
       prompt: string,
-      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>
+      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>,
+      openWhiteboard?: boolean
     ) => void
   >(() => {});
 
   const handleOpenAiChatWithHandoff = useCallback(
     (
       prompt: string,
-      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>
+      images: Array<{ data: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' }>,
+      openWhiteboard = false
     ) => {
       const cleanPrompt = (prompt || '').trim();
       const mappedImages: CapturedImagePayload[] = (images || [])
@@ -708,6 +711,7 @@ function StudyQuizMainApp() {
         id: `handoff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         prompt: cleanPrompt,
         images: mappedImages,
+        openWhiteboard: Boolean(openWhiteboard),
       });
       setActiveTab('chat');
     },
@@ -725,7 +729,11 @@ function StudyQuizMainApp() {
       const chatHandoff = await nativeHinataAssistant.consumePendingAiChatHandoff();
       if (!active) return;
       if (chatHandoff.hasHandoff) {
-        openAiChatWithHandoffRef.current(chatHandoff.prompt, chatHandoff.images);
+        openAiChatWithHandoffRef.current(
+          chatHandoff.prompt,
+          chatHandoff.images,
+          Boolean(chatHandoff.openWhiteboard)
+        );
         return;
       }
 
@@ -754,7 +762,11 @@ function StudyQuizMainApp() {
     void (async () => {
       const h0 = await nativeHinataAssistant.onOpenAiChat((ev) => {
         if (!active) return;
-        openAiChatWithHandoffRef.current(ev?.prompt || '', Array.isArray(ev?.images) ? ev.images : []);
+        openAiChatWithHandoffRef.current(
+          ev?.prompt || '',
+          Array.isArray(ev?.images) ? ev.images : [],
+          Boolean(ev?.openWhiteboard)
+        );
       });
       if (h0) handles.push(h0);
 
@@ -1281,16 +1293,21 @@ function StudyQuizMainApp() {
   }, [firebaseUser, isCloudAuthenticated]);
 
   // Quietly replicate all generated global Subjects sections from backend + bundled seed into Firestore
-  // so every student on any APK, browser, or Gmail/guest session receives the complete curriculum library
+  // so every student on any APK, browser, or Gmail/guest session receives the complete curriculum library live.
   useEffect(() => {
     if (!authReady || !isCloudAuthenticated || !firebaseUser) return;
     let cancelled = false;
+    let inFlight = false;
+    let followupTimer: number | null = null;
+    const SYNC_CACHE_KEY = 'studyquiz_subj_cloud_synced_v2';
 
     const replicateSubjectsToFirestore = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         await localOfflineStore.ensureSeedHydrated();
         const snapshot = await api.getSubjectsLibrarySnapshot({
-          limit: 1500,
+          limit: 4000,
         });
         if (cancelled) return;
 
@@ -1304,63 +1321,77 @@ function StudyQuizMainApp() {
             byId.set(sec.id, sec);
           }
         }
-        const allSections = Array.from(byId.values());
+        // Sort newest-first so freshly generated chapters sync to all devices immediately
+        const allSections = Array.from(byId.values()).sort(
+          (a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0')
+        );
         if (allSections.length === 0) return;
 
-        let syncedMap: Record<string, number> = {};
+        let syncedMap: Record<string, string> = {};
         try {
           syncedMap = JSON.parse(
-            window.localStorage.getItem('studyquiz_subj_cloud_synced_v1') || '{}'
-          ) as Record<string, number>;
+            window.localStorage.getItem(SYNC_CACHE_KEY) || '{}'
+          ) as Record<string, string>;
         } catch {
           syncedMap = {};
         }
 
+        const sectionStamp = (sec: import('./types').ChapterSectionRecord) =>
+          `${sec.version || 1}:${sec.updatedAt || ''}:${sec.content.length}`;
+
         const pending = allSections.filter(
-          (sec) => sec.content.trim().length >= 40 && (syncedMap[sec.id] ?? 0) < (sec.version || 1)
+          (sec) => sec.content.trim().length >= 40 && syncedMap[sec.id] !== sectionStamp(sec)
         );
         if (pending.length === 0) return;
 
         let uploaded = 0;
-        const batchToUpload = pending.slice(0, 48);
+        const batchToUpload = pending.slice(0, 56);
         for (let i = 0; i < batchToUpload.length; i += 4) {
           if (cancelled) break;
           const chunk = batchToUpload.slice(i, i + 4);
           await Promise.all(
             chunk.map(async (sec) => {
-              await syncCloudChapterSection(firebaseUser, sec);
-              syncedMap[sec.id] = sec.version || 1;
-              uploaded += 1;
+              const ok = await syncCloudChapterSection(firebaseUser, sec);
+              if (ok) {
+                syncedMap[sec.id] = sectionStamp(sec);
+                uploaded += 1;
+              }
             })
           );
-          await new Promise((resolve) => setTimeout(resolve, 180));
+          await new Promise((resolve) => setTimeout(resolve, 140));
         }
         if (uploaded > 0) {
           try {
-            window.localStorage.setItem(
-              'studyquiz_subj_cloud_synced_v1',
-              JSON.stringify(syncedMap)
-            );
+            window.localStorage.setItem(SYNC_CACHE_KEY, JSON.stringify(syncedMap));
           } catch {
             // Ignore localStorage quota
           }
         }
+        // If more sections still need syncing, schedule an immediate next batch so full library syncs fast!
+        if (!cancelled && uploaded > 0 && pending.length > batchToUpload.length) {
+          followupTimer = window.setTimeout(() => {
+            void replicateSubjectsToFirestore();
+          }, 2200);
+        }
       } catch {
         // Non-blocking background global sync
+      } finally {
+        inFlight = false;
       }
     };
 
     const initialTimer = window.setTimeout(() => {
       void replicateSubjectsToFirestore();
-    }, 3500);
+    }, 2000);
     const periodicTimer = window.setInterval(() => {
       void replicateSubjectsToFirestore();
-    }, 22_000);
+    }, 10_000);
 
     return () => {
       cancelled = true;
       window.clearTimeout(initialTimer);
       window.clearInterval(periodicTimer);
+      if (followupTimer) window.clearTimeout(followupTimer);
     };
   }, [authReady, isCloudAuthenticated, firebaseUser]);
 

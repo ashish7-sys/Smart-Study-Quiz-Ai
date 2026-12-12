@@ -8,6 +8,7 @@ import {
   Mic,
   MicOff,
   Minus,
+  PenTool,
   Send,
   Settings2,
   Sparkles,
@@ -19,6 +20,12 @@ import {
 import chubbyHinataSticker from '../assets/images/chubby_hinata_sticker.png';
 import { api, getActiveApiBaseUrl } from '../services/api';
 import { RichAiText } from './RichAiText';
+import { WhiteboardTutorModal } from './WhiteboardTutorModal';
+import {
+  evaluateWhiteboardAutoTrigger,
+  type WhiteboardAutoTriggerReason,
+  type WhiteboardInitialImage,
+} from '../types/whiteboardTutor';
 import {
   isNativeHinataAssistantAvailable,
   nativeHinataAssistant,
@@ -122,6 +129,13 @@ export function HinataLiveAssistant({
   const [nativeStatus, setNativeStatus] = useState<HinataAssistantStatus | null>(null);
   const [isPreConnected, setIsPreConnected] = useState(false);
   const [preExtractingImages, setPreExtractingImages] = useState(false);
+  const [drawExplainMode, setDrawExplainMode] = useState(false);
+  const [whiteboardModalState, setWhiteboardModalState] = useState<{
+    open: boolean;
+    prompt: string;
+    images: WhiteboardInitialImage[];
+    reason: WhiteboardAutoTriggerReason;
+  }>({ open: false, prompt: '', images: [], reason: 'none' });
 
   // Interactive resizable screen region selector (draw -> adjust 4 corners/4 edges/move -> confirm)
   const [cropSourceUrl, setCropSourceUrl] = useState<string | null>(null);
@@ -178,11 +192,27 @@ export function HinataLiveAssistant({
     moved: boolean;
   } | null>(null);
 
-  const focusPromptInput = useCallback(() => {
-    setTimeout(() => {
-      promptInputRef.current?.focus();
-    }, 80);
-  }, []);
+  const restoreKeyboardFocus = useCallback(() => {
+    const attemptFocus = () => {
+      const el = promptInputRef.current;
+      if (!el) return;
+      try {
+        el.removeAttribute('readonly');
+        el.focus({ preventScroll: false });
+        const len = el.value.length;
+        el.setSelectionRange?.(len, len);
+      } catch {
+        // ignore selection errors
+      }
+      if (isNative) {
+        void nativeHinataAssistant.requestInputFocus();
+      }
+    };
+    setTimeout(attemptFocus, 60);
+    setTimeout(attemptFocus, 210);
+  }, [isNative]);
+
+  const focusPromptInput = restoreKeyboardFocus;
 
   const addStagedImages = useCallback(
     (incoming: Array<{ dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' }>) => {
@@ -563,6 +593,36 @@ export function HinataLiveAssistant({
       const cleanQuestion = promptText.trim();
       if (!cleanQuestion && targetImages.length === 0) return;
 
+      // Smart Whiteboard Auto-Trigger: launches 80%-height dark Whiteboard Tutor when toggle is ON,
+      // OR when user explicitly asks for a diagram/drawing, OR on repeated confusion (2nd+ retry).
+      const recentUserMessages = turns.filter((t) => t.role === 'user').map((t) => t.text);
+      const triggerCheck = evaluateWhiteboardAutoTrigger({
+        toggleOn: drawExplainMode,
+        userPrompt: cleanQuestion,
+        recentUserMessages,
+      });
+
+      if (triggerCheck.shouldOpen) {
+        stopLiveVoice();
+        setErrorMsg(null);
+        setWhiteboardModalState({
+          open: true,
+          prompt:
+            cleanQuestion ||
+            'Please carefully inspect the attached screen selection and draw a colorful step-by-step visual explanation on the whiteboard.',
+          images: targetImages.slice(0, 4).map((img) => ({
+            data: img.base64,
+            mimeType: img.mimeType,
+          })),
+          reason: triggerCheck.reason,
+        });
+        setInputText('');
+        if (imagesOverride === undefined) {
+          setStagedImages([]);
+        }
+        return;
+      }
+
       setErrorMsg(null);
       setAsking(true);
 
@@ -699,7 +759,7 @@ export function HinataLiveAssistant({
         focusPromptInput();
       }
     },
-    [focusPromptInput, stagedImages, studentClass, turns, userName]
+    [drawExplainMode, focusPromptInput, stagedImages, stopLiveVoice, studentClass, turns, userName]
   );
 
   // Consume incoming screenshot / cropped selection from Android Digital Assistant or Native Screen Selector
@@ -1303,6 +1363,40 @@ export function HinataLiveAssistant({
                 </div>
               )}
 
+            {/* Toggle Row ABOVE Select from Screen / ASK IN APP: "Explain Step by step with drawing" */}
+            <div className="flex items-center justify-between gap-2 border-b border-purple-500/20 bg-[#120b34]/75 px-4 py-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={drawExplainMode}
+                data-testid="assistant-whiteboard-toggle"
+                onClick={() => setDrawExplainMode((prev) => !prev)}
+                className={`inline-flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-extrabold transition active:scale-[0.99] ${
+                  drawExplainMode
+                    ? 'border-fuchsia-300/80 bg-gradient-to-r from-[#7c3aed]/65 via-[#c026d3]/55 to-[#06b6d4]/45 text-white shadow-[0_0_20px_rgba(217,70,239,0.45)]'
+                    : 'border-purple-400/35 bg-purple-950/60 text-indigo-100 hover:border-fuchsia-400/55 hover:bg-purple-900/55'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <PenTool
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      drawExplainMode ? 'text-cyan-200' : 'text-fuchsia-300'
+                    }`}
+                  />
+                  <span>Explain Step by step with drawing</span>
+                </span>
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[10px] font-black uppercase ${
+                    drawExplainMode
+                      ? 'bg-emerald-400 text-[#070518]'
+                      : 'bg-white/10 text-indigo-200/75'
+                  }`}
+                >
+                  {drawExplainMode ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
+
             {/* Quick Action Bar: [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT) + Live Voice + Photos */}
             <div className="flex flex-wrap items-center gap-2 border-b border-purple-500/20 px-4 py-2.5">
               <button
@@ -1545,6 +1639,16 @@ export function HinataLiveAssistant({
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.focus();
+                  if (isNative) void nativeHinataAssistant.requestInputFocus();
+                }}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.focus();
+                  if (isNative) void nativeHinataAssistant.requestInputFocus();
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   e.currentTarget.focus();
@@ -1580,6 +1684,47 @@ export function HinataLiveAssistant({
           </section>
         </div>
       )}
+
+      {/* 80%-Height Dark Purple/Navy Interactive Whiteboard Tutor Modal with Device Assistant Top Actions */}
+      <WhiteboardTutorModal
+        isOpen={whiteboardModalState.open}
+        onClose={() =>
+          setWhiteboardModalState((prev) => ({
+            ...prev,
+            open: false,
+          }))
+        }
+        initialPrompt={whiteboardModalState.prompt}
+        initialImages={whiteboardModalState.images}
+        triggerReason={whiteboardModalState.reason}
+        studentContext={{
+          studentName: userName || undefined,
+          classLabel: studentClass || undefined,
+        }}
+        onSelectFromScreen={() => {
+          setWhiteboardModalState((prev) => ({ ...prev, open: false }));
+          void handleSelectFromScreen();
+        }}
+        onAskInApp={(prompt) => {
+          const imagesToHandOff: StagedPopupImage[] = whiteboardModalState.images.map((img, i) => ({
+            id: `wb-img-${i}`,
+            base64: img.data,
+            mimeType: img.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
+            dataUrl: `data:${img.mimeType};base64,${img.data}`,
+          }));
+          setWhiteboardModalState((prev) => ({ ...prev, open: false }));
+          if (onAskInApp) {
+            onAskInApp({
+              prompt: prompt || whiteboardModalState.prompt,
+              images: imagesToHandOff.length > 0 ? imagesToHandOff : stagedImages,
+            });
+          }
+        }}
+        onMinimize={() => {
+          setWhiteboardModalState((prev) => ({ ...prev, open: false }));
+          void handleMinimizeClick();
+        }}
+      />
     </>
   );
 }

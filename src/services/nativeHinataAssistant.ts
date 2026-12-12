@@ -35,6 +35,7 @@ export interface HinataAiChatHandoffEvent {
     data: string;
     mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
   }>;
+  openWhiteboard?: boolean;
 }
 
 interface HinataAssistantPluginInterface {
@@ -53,6 +54,7 @@ interface HinataAssistantPluginInterface {
   startMinimizedSticker(): Promise<{ started: boolean }>;
   stopSticker(): Promise<{ stopped: boolean }>;
   startScreenSelection(): Promise<{ started: boolean; needsProjection?: boolean }>;
+  requestInputFocus(): Promise<{ focused: boolean }>;
   consumePendingAssistLaunch(): Promise<HinataAssistLaunchEvent>;
   consumePendingAiChatHandoff(): Promise<HinataAiChatHandoffEvent>;
   readClipboard(): Promise<{ text: string }>;
@@ -239,9 +241,18 @@ export const nativeHinataAssistant = {
     }
   },
 
+  async requestInputFocus(): Promise<void> {
+    if (!isNativeHinataAssistantAvailable()) return;
+    try {
+      await HinataAssistantNative.requestInputFocus();
+    } catch {
+      // ignore if native bridge does not implement yet
+    }
+  },
+
   async consumePendingAiChatHandoff(): Promise<HinataAiChatHandoffEvent> {
     if (!isNativeHinataAssistantAvailable()) {
-      return { hasHandoff: false, prompt: '', images: [] };
+      return { hasHandoff: false, prompt: '', images: [], openWhiteboard: false };
     }
     try {
       const res = await HinataAssistantNative.consumePendingAiChatHandoff();
@@ -249,9 +260,10 @@ export const nativeHinataAssistant = {
         hasHandoff: Boolean(res?.hasHandoff),
         prompt: typeof res?.prompt === 'string' ? res.prompt : '',
         images: Array.isArray(res?.images) ? res.images : [],
+        openWhiteboard: Boolean(res?.openWhiteboard),
       };
     } catch {
-      return { hasHandoff: false, prompt: '', images: [] };
+      return { hasHandoff: false, prompt: '', images: [], openWhiteboard: false };
     }
   },
 

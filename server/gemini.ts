@@ -2785,6 +2785,14 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     : '';
 
   const chapterContextDirective = buildChapterStudyContextDirective(input.chapterContext);
+  const hasVisualPayload = hasImages || hasExtractedImageContext;
+  const deepVisionDirective = hasVisualPayload
+    ? [
+        'DEEP VISION INSPECTION DIRECTIVE (MANDATORY FOR ATTACHED IMAGES):',
+        '- Read EVERY visible word, equation, sign, exponent, subscript, unit, diagram label, arrow, graph axis, and MCQ option carefully from the pixels before answering.',
+        '- Never give a shallow guess or skip intermediate steps. Independently solve and verify every question against NCERT/BSEB/JEE textbooks (never blindly trust a pre-marked tick or circle in the photo).',
+      ].join('\n')
+    : '';
 
   const systemInstruction = fastAssistantMode
     ? [
@@ -2792,6 +2800,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
         webGroundingDirective,
+        deepVisionDirective,
         RICH_FORMATTING_DIRECTIVE,
         DEVICE_ASSISTANT_ANSWER_FIRST_RULE,
         'ANSWER STYLE: Reply directly and naturally in the exact same language/style as the user (English, Hindi Devanagari, or Hinglish). Never force an academic breakdown or extra sections for short videos, reels, memes, or casual prompts — only give step-by-step breakdowns when it is actually a question/problem or the user asks for one.',
@@ -2804,6 +2813,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
         webGroundingDirective,
+        deepVisionDirective,
         RICH_FORMATTING_DIRECTIVE,
         'You behave like a full-featured AI assistant (similar to the Gemini mobile app): answer any study doubt, verify official board PYQs/sample papers/links via live web search when needed, predict high-yield board exam questions using PYQ trend analysis, solve math/physics/chemistry/biology problems from text or uploaded photos, write concise revision notes, or help with general questions.',
         'APP CAPABILITY FACTS (ANSWER TRUTHFULLY IF ASKED): You HAVE legal live internet grounding for verifying official PYQs, board sample papers, exam portals, and real-time study information. You CAN create quizzes of ANY size up to 200 questions (normal syllabus OR VVI Board Predictor / Official PYQ mode) and save them directly to My Quizzes.',
@@ -2838,7 +2848,9 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     }
     if (/^gemini-4-/i.test(spec.id)) {
       // Gemini 4 models strictly require thinkingLevel (LOW/MEDIUM/HIGH/XHIGH), never MINIMAL or thinkingBudget
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      config.thinkingConfig = {
+        thinkingLevel: hasVisualPayload ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      };
     } else if (/^gemini-3\.1-flash-lite/i.test(spec.id)) {
       config.thinkingConfig = {
         thinkingLevel: isComplexQuery ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
@@ -2846,7 +2858,9 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
     } else if (/^gemini-3/i.test(spec.id)) {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     } else if (/^gemini-2\.5-flash/i.test(spec.id)) {
-      config.thinkingConfig = { thinkingBudget: isComplexQuery && !useWebGrounding ? 384 : 0 };
+      config.thinkingConfig = {
+        thinkingBudget: hasVisualPayload ? 1536 : isComplexQuery && !useWebGrounding ? 384 : 0,
+      };
     } else if (spec.thinkingLevel) {
       config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
     }

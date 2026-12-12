@@ -3086,6 +3086,29 @@ export const api = {
       return false;
     }
   },
+
+  async prepareWhiteboardSolution(params: {
+    prompt: string;
+    images?: Array<{ data: string; mimeType: string }>;
+    studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
+  }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
+    if (!canReachExpressBackend()) return null;
+    try {
+      const res = await fetchJsonWithTimeout<{
+        solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
+      }>(
+        '/api/whiteboard/prepare-solution',
+        {
+          method: 'POST',
+          body: JSON.stringify(params),
+        },
+        28_000
+      );
+      return res.solution ?? null;
+    } catch {
+      return null;
+    }
+  },
 };
 
 

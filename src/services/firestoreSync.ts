@@ -1427,7 +1427,106 @@ export function buildInstantResultFromCloudVideoCache(
 // SUBJECTS CHAPTER LEARNING SECTIONS CLOUD SYNC (/subjectChapterSections)
 // ============================================================================
 
-function hydrateChapterSectionDoc(
+const SQ_V3_START = '<!-- SQ_SCHEMA_V3_JSON:';
+const SQ_V3_END = ':SQ_SCHEMA_V3_END -->';
+const FIRESTORE_SAFE_CONTENT_CHARS = 170_000;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function gzipStringToBase64(input: string): Promise<string | null> {
+  try {
+    if (typeof CompressionStream === 'undefined') return null;
+    const stream = new Blob([input]).stream().pipeThrough(new CompressionStream('gzip'));
+    const buf = await new Response(stream).arrayBuffer();
+    return bytesToBase64(new Uint8Array(buf));
+  } catch {
+    return null;
+  }
+}
+
+async function gunzipBase64ToString(b64: string): Promise<string | null> {
+  try {
+    if (typeof DecompressionStream === 'undefined') return null;
+    const bytes = base64ToBytes(b64);
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const stream = new Blob([ab]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return await new Response(stream).text();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prepares a V3 section's content cleanly for Firestore without EVER corrupting the V3 JSON:
+ * 1. Strips the redundant human-readable Markdown tail after `:SQ_SCHEMA_V3_END -->` (cuts ~50% immediately).
+ * 2. If still > 170k chars (large detailed History/Science chapters), transparently gzip-compresses the JSON
+ *    into a tiny valid V3 envelope (`kind: "gzip_b64"`) so 100% of chapters fit safely under Firestore limits!
+ */
+export async function prepareV3ContentForFirestore(content: string): Promise<string | null> {
+  if (!content || !content.includes(SQ_V3_START)) return null;
+  const startIdx = content.indexOf(SQ_V3_START);
+  const endIdx = content.indexOf(SQ_V3_END);
+  if (startIdx < 0 || endIdx <= startIdx) return null;
+
+  const compactV3 = content.slice(startIdx, endIdx + SQ_V3_END.length);
+  if (compactV3.length <= FIRESTORE_SAFE_CONTENT_CHARS) {
+    return compactV3;
+  }
+
+  const rawJson = content.slice(startIdx + SQ_V3_START.length, endIdx).trim();
+  const gz = await gzipStringToBase64(rawJson);
+  if (!gz) return null;
+  const wrapped = `${SQ_V3_START}${JSON.stringify({ schemaVersion: 3, kind: 'gzip_b64', gz })}${SQ_V3_END}`;
+  if (wrapped.length > 179_000) return null;
+  return wrapped;
+}
+
+/**
+ * Restores a Firestore-stored V3 content string (including transparently gunzipping `kind: "gzip_b64"`).
+ */
+export async function restoreV3ContentFromFirestore(content: string): Promise<string | null> {
+  if (!content || !content.includes(SQ_V3_START) || !content.includes(SQ_V3_END)) {
+    return null;
+  }
+  if (!content.includes('"kind":"gzip_b64"')) {
+    return content;
+  }
+  const startIdx = content.indexOf(SQ_V3_START);
+  const endIdx = content.indexOf(SQ_V3_END);
+  if (startIdx < 0 || endIdx <= startIdx) return null;
+  try {
+    const parsed = JSON.parse(content.slice(startIdx + SQ_V3_START.length, endIdx)) as {
+      kind?: string;
+      gz?: string;
+    };
+    if (parsed.kind === 'gzip_b64' && typeof parsed.gz === 'string') {
+      const inflated = await gunzipBase64ToString(parsed.gz);
+      if (!inflated) return null;
+      return `${SQ_V3_START}${inflated}${SQ_V3_END}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function hydrateChapterSectionDocAsync(
   sectionId: string,
   d: Record<string, unknown>,
   fallback?: {
@@ -1438,10 +1537,11 @@ function hydrateChapterSectionDoc(
     chapterId?: string;
     sectionType?: LearningSectionType;
   }
-): ChapterSectionRecord | null {
+): Promise<ChapterSectionRecord | null> {
   if (!sectionId.startsWith('v3__')) return null;
   if (typeof d.content !== 'string' || d.content.trim().length < 20) return null;
-  if (!d.content.includes('<!-- SQ_SCHEMA_V3_JSON:')) return null;
+  const restoredContent = await restoreV3ContentFromFirestore(d.content);
+  if (!restoredContent) return null;
   const sectionType = (d.sectionType as LearningSectionType) || fallback?.sectionType;
   if (!sectionType || !LEARNING_SECTIONS_ORDER.includes(sectionType)) return null;
 
@@ -1465,7 +1565,7 @@ function hydrateChapterSectionDoc(
     partId: typeof d.partId === 'string' && d.partId ? d.partId : fallback?.partId ?? null,
     chapterId: String(d.chapterId || fallback?.chapterId || ''),
     sectionType,
-    content: d.content,
+    content: restoredContent,
     sourceReferences: Array.isArray(d.sourceReferences)
       ? d.sourceReferences.map(String).slice(0, 10)
       : [],
@@ -1520,10 +1620,14 @@ export async function fetchCloudChapterSections(params: {
       try {
         const snap = await getDoc(doc(db, 'subjectChapterSections', sectionId));
         if (!snap.exists()) return;
-        const hydrated = hydrateChapterSectionDoc(sectionId, snap.data() as Record<string, unknown>, {
-          ...params,
-          sectionType,
-        });
+        const hydrated = await hydrateChapterSectionDocAsync(
+          sectionId,
+          snap.data() as Record<string, unknown>,
+          {
+            ...params,
+            sectionType,
+          }
+        );
         if (hydrated) {
           out[sectionType] = hydrated;
         }
@@ -1539,37 +1643,80 @@ export async function fetchCloudChapterSections(params: {
  * Fetches all saved/verified learning sections for a class & board from Firestore
  * (/subjectChapterSections). Works for ALL users (any Gmail account and even logged-out guests)
  * so every APK and browser displays real board-wide chapter progress even if the Express server
- * is offline or running an older Render deployment.
+ * is offline or running an older deployment.
  */
 export async function fetchCloudBoardSections(params: {
   classId: string;
   boardId: BoardId;
 }): Promise<ChapterSectionRecord[]> {
   try {
-    // Query strictly on `status in [...]` to satisfy Firestore `allow list` rule using the built-in single-field index
-    // (avoids both PERMISSION_DENIED and missing composite-index FAILED_PRECONDITION errors).
     const q = query(
       collection(db, 'subjectChapterSections'),
       where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-      limit(650)
+      limit(2500)
     );
     const snap = await getDocs(q);
-    const results: ChapterSectionRecord[] = [];
-    for (const d of snap.docs) {
+    const matchingDocs = snap.docs.filter((d) => {
       const data = d.data() as Record<string, unknown>;
-      if (data.classId !== params.classId || data.boardId !== params.boardId) continue;
-      const hydrated = hydrateChapterSectionDoc(d.id, data, {
-        classId: params.classId,
-        boardId: params.boardId,
-      });
-      if (hydrated) {
-        results.push(hydrated);
-      }
-    }
-    return results;
+      return data.classId === params.classId && data.boardId === params.boardId;
+    });
+    const hydrated = await Promise.all(
+      matchingDocs.map((d) =>
+        hydrateChapterSectionDocAsync(d.id, d.data() as Record<string, unknown>, {
+          classId: params.classId,
+          boardId: params.boardId,
+        })
+      )
+    );
+    return hydrated.filter((r): r is ChapterSectionRecord => Boolean(r));
   } catch {
     return [];
   }
+}
+
+/**
+ * Real-time global subscription for ALL saved/verified learning sections of a class & board.
+ * Whenever autonomous AI or any user generates a new chapter section and syncs it to Firestore,
+ * EVERY open browser and Android APK receives it LIVE without reopening or refreshing!
+ */
+export function subscribeCloudBoardSections(
+  params: {
+    classId: string;
+    boardId: BoardId;
+  },
+  onSections: (sections: ChapterSectionRecord[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'subjectChapterSections'),
+    where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
+    limit(2500)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const matchingDocs = snap.docs.filter((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return data.classId === params.classId && data.boardId === params.boardId;
+      });
+      if (matchingDocs.length === 0) return;
+      void Promise.all(
+        matchingDocs.map((d) =>
+          hydrateChapterSectionDocAsync(d.id, d.data() as Record<string, unknown>, {
+            classId: params.classId,
+            boardId: params.boardId,
+          })
+        )
+      ).then((hydrated) => {
+        const valid = hydrated.filter((r): r is ChapterSectionRecord => Boolean(r));
+        if (valid.length > 0) {
+          onSections(valid);
+        }
+      });
+    },
+    () => {
+      // Non-fatal: backend API & built-in seed cache remain active
+    }
+  );
 }
 
 /**
@@ -1603,13 +1750,14 @@ export function subscribeCloudChapterSections(
       ref,
       (snap) => {
         if (!snap.exists()) return;
-        const hydrated = hydrateChapterSectionDoc(sectionId, snap.data() as Record<string, unknown>, {
+        void hydrateChapterSectionDocAsync(sectionId, snap.data() as Record<string, unknown>, {
           ...params,
           sectionType,
+        }).then((hydrated) => {
+          if (hydrated) {
+            onSections({ [sectionType]: hydrated });
+          }
         });
-        if (hydrated) {
-          onSections({ [sectionType]: hydrated });
-        }
       },
       () => {
         // Non-fatal: backend API & built-in seed cache remain active
@@ -1634,10 +1782,15 @@ export async function syncCloudChapterSection(
   section: ChapterSectionRecord
 ): Promise<boolean> {
   if (!user || !user.emailVerified || !section?.content?.trim()) return false;
-  if (!section.id?.startsWith('v3__') || !section.content.includes('<!-- SQ_SCHEMA_V3_JSON:')) {
+  if (!section.id?.startsWith('v3__') || !section.content.includes(SQ_V3_START)) {
     return false;
   }
   if (section.status !== 'SAVED' && section.status !== 'VERIFIED' && section.status !== 'NEEDS_REVIEW') {
+    return false;
+  }
+
+  const safeContent = await prepareV3ContentForFirestore(section.content);
+  if (!safeContent) {
     return false;
   }
 
@@ -1660,7 +1813,7 @@ export async function syncCloudChapterSection(
       : 'pending';
 
   const sharedFields = {
-    content: section.content.slice(0, 179000),
+    content: safeContent,
     sourceReferences: (section.sourceReferences ?? [])
       .map((s) => String(s || '').trim().slice(0, 180))
       .filter(Boolean)
@@ -1710,22 +1863,23 @@ export async function syncCloudChapterSection(
     const existingVer = typeof existing.version === 'number' ? existing.version : 1;
     const isContributor = existing.contributorId === uid;
     const existingContent = typeof existing.content === 'string' ? existing.content : '';
+    const existingWasCorrupted = !existingContent.includes(SQ_V3_END);
     const existingHasAscii = Boolean(existingContent && containsAsciiDiagram(existingContent));
     const incomingIsSvgClean = !containsAsciiDiagram(section.content);
-    const isAsciiToSvgUpgrade = existingHasAscii && incomingIsSvgClean;
+    const isUpgrade = existingWasCorrupted || (existingHasAscii && incomingIsSvgClean);
 
     // Never downgrade a clean SVG cloud section back to legacy ASCII art
-    if (!existingHasAscii && !incomingIsSvgClean) {
-      return false;
+    if (!existingWasCorrupted && !existingHasAscii && !incomingIsSvgClean) {
+      return true;
     }
 
-    if (existing.status === 'VERIFIED' && !isContributor && !isAsciiToSvgUpgrade) {
-      return false;
+    if (existing.status === 'VERIFIED' && !isContributor && !isUpgrade) {
+      return true;
     }
 
     await updateDoc(ref, {
       ...sharedFields,
-      version: isAsciiToSvgUpgrade
+      version: isUpgrade
         ? Math.max(existingVer + 1, sharedFields.version)
         : Math.max(existingVer, sharedFields.version),
     });

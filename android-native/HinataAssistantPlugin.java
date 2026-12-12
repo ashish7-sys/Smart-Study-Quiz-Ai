@@ -17,6 +17,9 @@ import android.os.Build;
 import android.provider.Settings;
 import android.service.voice.VoiceInteractionService;
 import android.util.Base64;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebView;
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
@@ -73,6 +76,7 @@ public class HinataAssistantPlugin extends Plugin {
     // In-RAM handoff payload for "ASK IN APP" -> opens MainActivity AI Chat directly with prompt & images
     private static volatile boolean sHasPendingAiChatHandoff = false;
     private static volatile String sPendingAiChatPrompt = "";
+    private static volatile boolean sPendingAiChatOpenWhiteboard = false;
     private static final List<String> sPendingAiChatImagesBase64 = new ArrayList<>();
 
     @Override
@@ -203,9 +207,18 @@ public class HinataAssistantPlugin extends Plugin {
      * avoiding Android Binder 1MB Intent extra limits, and immediately notifies the WebView if live.
      */
     public static void stagePendingAiChatHandoff(@Nullable String prompt, @Nullable List<String> imagesBase64) {
+        stagePendingAiChatHandoff(prompt, imagesBase64, false);
+    }
+
+    public static void stagePendingAiChatHandoff(
+        @Nullable String prompt,
+        @Nullable List<String> imagesBase64,
+        boolean openWhiteboard
+    ) {
         synchronized (ASSIST_LOCK) {
             sHasPendingAiChatHandoff = true;
             sPendingAiChatPrompt = prompt != null ? prompt.trim() : "";
+            sPendingAiChatOpenWhiteboard = openWhiteboard;
             sPendingAiChatImagesBase64.clear();
             if (imagesBase64 != null) {
                 for (String b64 : imagesBase64) {
@@ -221,6 +234,7 @@ public class HinataAssistantPlugin extends Plugin {
         JSObject res = new JSObject();
         res.put("hasHandoff", sHasPendingAiChatHandoff);
         res.put("prompt", sPendingAiChatPrompt != null ? sPendingAiChatPrompt : "");
+        res.put("openWhiteboard", sPendingAiChatOpenWhiteboard);
         JSArray imgs = new JSArray();
         for (String b64 : sPendingAiChatImagesBase64) {
             if (b64 == null || b64.isEmpty()) continue;
@@ -233,6 +247,7 @@ public class HinataAssistantPlugin extends Plugin {
         if (clearAfterBuild) {
             sHasPendingAiChatHandoff = false;
             sPendingAiChatPrompt = "";
+            sPendingAiChatOpenWhiteboard = false;
             sPendingAiChatImagesBase64.clear();
         }
         return res;
@@ -708,6 +723,44 @@ public class HinataAssistantPlugin extends Plugin {
             res.put("mimeType", "image/jpeg");
         }
         call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestInputFocus(PluginCall call) {
+        Activity act = getActivity();
+        if (act == null) {
+            call.resolve(new JSObject().put("focused", false));
+            return;
+        }
+        act.runOnUiThread(() -> {
+            try {
+                if (act.getWindow() != null) {
+                    act.getWindow().clearFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                    );
+                    act.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                            | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    );
+                }
+                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                if (webView != null) {
+                    webView.setFocusable(true);
+                    webView.setFocusableInTouchMode(true);
+                    webView.requestFocus();
+                    webView.requestFocusFromTouch();
+                    InputMethodManager imm =
+                        (InputMethodManager) act.getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                }
+                call.resolve(new JSObject().put("focused", true));
+            } catch (Throwable ignored) {
+                call.resolve(new JSObject().put("focused", false));
+            }
+        });
     }
 
     @PluginMethod

@@ -12,8 +12,17 @@ export const FAST_STREAM_FALLBACK_MODELS = [
   'gemini-4-hydrogen',
 ] as const;
 
+export const DEEP_VISION_STREAM_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-3-flash-preview',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash-lite',
+] as const;
+
 export const FAST_STREAM_MODEL_LABELS: Record<string, string> = {
   'gemini-2.5-flash': 'Gemini 2.5 Flash',
+  'gemini-2.5-pro': 'Gemini 2.5 Pro',
   'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
   'gemini-3-flash-preview': 'Gemini 3 Flash',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
@@ -170,6 +179,13 @@ function buildDefaultStreamSystemInstruction(input: {
     .join('\n');
 }
 
+const DEEP_VISION_INSPECTION_DIRECTIVE = [
+  'DEEP VISION INSPECTION DIRECTIVE (MANDATORY WHEN IMAGES ARE ATTACHED):',
+  '- Carefully examine EVERY pixel of the attached image(s) before answering: read all printed/handwritten text, numbers, signs (+/-/±), exponents, subscripts, units, diagram arrows, circuit symbols, graph axes, and MCQ options.',
+  '- NEVER skim or guess from partial cues. Independently solve and double-check every calculation or conceptual claim against NCERT/BSEB/JEE textbooks (never blindly trust any pre-ticked or circled option in the image).',
+  '- Show clear, complete, step-by-step reasoning referencing the exact values/labels visible in the image.',
+].join('\n');
+
 export function buildGeminiStreamContents(
   messages: StreamChatMessage[],
   images: StreamChatImage[] = [],
@@ -189,18 +205,27 @@ export function buildGeminiStreamContents(
 
 function buildStreamModelConfig(
   model: string,
-  systemInstruction: string
+  systemInstruction: string,
+  hasVisualContext = false
 ): Record<string, unknown> {
   const config: Record<string, unknown> = {};
   if (systemInstruction.trim()) {
     config.systemInstruction = systemInstruction;
   }
-  if (/^gemini-2\.5-/i.test(model)) {
+  if (/^gemini-2\.5-flash(?!-lite)/i.test(model)) {
+    config.thinkingConfig = { thinkingBudget: hasVisualContext ? 1536 : 0 };
+  } else if (/^gemini-2\.5-pro/i.test(model)) {
+    config.thinkingConfig = { thinkingBudget: hasVisualContext ? 1536 : 512 };
+  } else if (/^gemini-2\.5-/i.test(model)) {
     config.thinkingConfig = { thinkingBudget: 0 };
   } else if (/^gemini-3\.1-flash-lite/i.test(model)) {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+    config.thinkingConfig = {
+      thinkingLevel: hasVisualContext ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+    };
   } else if (/^gemini-4-/i.test(model)) {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    config.thinkingConfig = {
+      thinkingLevel: hasVisualContext ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+    };
   }
   return config;
 }
@@ -217,16 +242,20 @@ function deriveQuickChatTitle(messages: StreamChatMessage[], fullText: string): 
 
 /**
  * Streams a Gemini response chunk-by-chunk using `gemini-2.5-flash` with `thinkingBudget: 0`
- * (lowest latency), automatic 429 exponential backoff, and graceful model fallback.
+ * for fast text queries and `thinkingBudget: 1536` + Deep Vision Inspection when images are present.
  */
 export async function streamFastStudyChat(input: StreamChatInput): Promise<StreamChatResult> {
   const ai = input.aiClient ?? getGeminiClient();
+  const hasVisualContext = Boolean(
+    (input.images && input.images.length > 0) ||
+      (input.extractedImageContext && input.extractedImageContext.trim().length > 0)
+  );
   const contents = buildGeminiStreamContents(
     input.messages,
     input.images ?? [],
     input.extractedImageContext
   );
-  const systemInstruction =
+  const baseSystemInstruction =
     typeof input.systemInstruction === 'string' && input.systemInstruction.trim()
       ? input.systemInstruction.trim()
       : buildDefaultStreamSystemInstruction({
@@ -235,11 +264,17 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
           pastChatsMemory: input.pastChatsMemory,
           chapterContext: input.chapterContext,
         });
+  const systemInstruction = hasVisualContext
+    ? `${baseSystemInstruction}\n\n${DEEP_VISION_INSPECTION_DIRECTIVE}`
+    : baseSystemInstruction;
 
   const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 800;
   let lastError: unknown = null;
+  const modelChain = hasVisualContext
+    ? DEEP_VISION_STREAM_FALLBACK_MODELS
+    : FAST_STREAM_FALLBACK_MODELS;
 
-  for (const model of FAST_STREAM_FALLBACK_MODELS) {
+  for (const model of modelChain) {
     const maxRetriesForModel = 2; // Up to 3 attempts total with exponential backoff (800ms -> 1600ms -> 3200ms)
 
     for (let attempt = 0; attempt <= maxRetriesForModel; attempt += 1) {
@@ -247,7 +282,7 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
         throw new FriendlyApiError('Request cancelled.', 499, false);
       }
 
-      const baseConfig = buildStreamModelConfig(model, systemInstruction);
+      const baseConfig = buildStreamModelConfig(model, systemInstruction, hasVisualContext);
       let emittedAnyChunk = false;
       let fullText = '';
 

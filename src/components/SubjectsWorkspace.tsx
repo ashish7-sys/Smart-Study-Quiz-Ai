@@ -53,6 +53,7 @@ import { api } from '../services/api';
 import {
   fetchCloudBoardSections,
   fetchCloudChapterSections,
+  subscribeCloudBoardSections,
   subscribeCloudChapterSections,
   syncCloudChapterSection,
 } from '../services/firestoreSync';
@@ -423,6 +424,13 @@ export function SubjectsWorkspace({
   const lastAutopilotCompletedRef = useRef<number>(-1);
 
   const pollTimerRef = useRef<number | null>(null);
+  const sectionReaderScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (step === 'section_detail' && sectionReaderScrollRef.current) {
+      sectionReaderScrollRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [step, activeSectionType]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -519,32 +527,99 @@ export function SubjectsWorkspace({
     }
   }, [needsClassSelection, classId, boardId, refreshSyllabus]);
 
+  // Real-time board-wide Firestore listener: as soon as ANY newly generated section hits Firestore,
+  // every open browser & installed APK updates chapter progress bars & content LIVE!
+  useEffect(() => {
+    if (needsClassSelection || !classId) return;
+    const unsub = subscribeCloudBoardSections({ classId, boardId }, (cloudSections) => {
+      if (cloudSections.length === 0) return;
+      localOfflineStore.saveCachedChapterSections(cloudSections);
+      const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
+        classId,
+        boardId,
+        classLabel,
+      });
+      setChapterProgressMap((prev) => {
+        let changed = false;
+        const merged = { ...prev };
+        for (const [chId, locProg] of Object.entries(enrichedLocal.chapterProgress)) {
+          const cur = merged[chId];
+          if (
+            !cur ||
+            locProg.savedSections > cur.savedSections ||
+            (locProg.savedSections === cur.savedSections &&
+              locProg.verifiedSections > cur.verifiedSections)
+          ) {
+            merged[chId] = locProg;
+            changed = true;
+          }
+        }
+        return changed ? merged : prev;
+      });
+    });
+    return () => unsub();
+  }, [needsClassSelection, classId, boardId, classLabel]);
+
   // Poll continuous autonomous generator & sync newly generated chapters live across all devices
   useEffect(() => {
     let cancelled = false;
+    const syncLatestSnapshot = async () => {
+      try {
+        const snap = await api.getSubjectsLibrarySnapshot({ boardId, classId, limit: 2500 });
+        if (cancelled || !snap?.sections?.length) return;
+        localOfflineStore.saveCachedChapterSections(snap.sections);
+        const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
+          classId,
+          boardId,
+          classLabel,
+        });
+        setChapterProgressMap((prev) => {
+          const merged = { ...prev };
+          for (const [chId, locProg] of Object.entries(enrichedLocal.chapterProgress)) {
+            const cur = merged[chId];
+            if (
+              !cur ||
+              locProg.savedSections > cur.savedSections ||
+              (locProg.savedSections === cur.savedSections &&
+                locProg.verifiedSections > cur.verifiedSections)
+            ) {
+              merged[chId] = locProg;
+            }
+          }
+          return merged;
+        });
+        if (firebaseUser) {
+          // Upload newest unsynced sections to Firestore so all other devices see them live immediately
+          const newest = [...snap.sections]
+            .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'))
+            .slice(0, 28);
+          for (let i = 0; i < newest.length; i += 4) {
+            if (cancelled) break;
+            await Promise.all(
+              newest.slice(i, i + 4).map((sec) =>
+                sec?.content?.trim() ? syncCloudChapterSection(firebaseUser, sec) : Promise.resolve(false)
+              )
+            );
+          }
+        }
+      } catch {
+        // Non-blocking
+      }
+    };
+
     const pollAutopilot = async () => {
       const status = await api.getSubjectsAutopilotStatus();
       if (cancelled || !status) return;
       setAutopilotStatus(status);
-      if (
+      const isInitialFetch = lastAutopilotCompletedRef.current < 0;
+      const grew =
         lastAutopilotCompletedRef.current >= 0 &&
-        status.completedSections > lastAutopilotCompletedRef.current
-      ) {
-        void refreshSyllabus();
-        void api
-          .getSubjectsLibrarySnapshot({ boardId, classId, limit: 800 })
-          .then((snap) => {
-            if (!snap?.sections?.length) return;
-            localOfflineStore.saveCachedChapterSections(snap.sections);
-            if (firebaseUser) {
-              for (const sec of snap.sections.slice(0, 14)) {
-                if (sec?.content?.trim()) {
-                  void syncCloudChapterSection(firebaseUser, sec);
-                }
-              }
-            }
-          })
-          .catch(() => null);
+        status.completedSections > lastAutopilotCompletedRef.current;
+      if (isInitialFetch || grew) {
+        if (grew) {
+          void refreshSyllabus();
+        }
+        void syncLatestSnapshot();
       }
       lastAutopilotCompletedRef.current = status.completedSections;
     };
@@ -556,7 +631,7 @@ export function SubjectsWorkspace({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [boardId, classId, firebaseUser, refreshSyllabus]);
+  }, [boardId, classId, classLabel, firebaseUser, refreshSyllabus]);
 
   const selectedSubject: SubjectDefinition | null = useMemo(
     () => subjects.find((s) => s.id === selectedSubjectId) ?? null,
@@ -1557,7 +1632,7 @@ export function SubjectsWorkspace({
         <div
           role="status"
           aria-live="polite"
-          className="fixed top-18 right-4 z-50 flex items-center gap-2 rounded-2xl border border-fuchsia-400/45 bg-[#1b0e38]/95 px-4 py-2.5 text-xs font-semibold text-white shadow-[0_12px_36px_rgba(168,85,247,0.45)] backdrop-blur-xl"
+          className="fixed top-18 right-4 z-[60] flex items-center gap-2 rounded-2xl border border-fuchsia-400/45 bg-[#1b0e38]/95 px-4 py-2.5 text-xs font-semibold text-white shadow-[0_12px_36px_rgba(168,85,247,0.45)] backdrop-blur-xl"
         >
           <Sparkles className="h-4 w-4 text-fuchsia-300" />
           <span>{toastMsg}</span>
@@ -2276,269 +2351,305 @@ export function SubjectsWorkspace({
         )}
 
         {/* ================================================================ */}
-        {/* SCREEN 5: SECTION DETAIL READER VIEW                             */}
+        {/* SCREEN 5: FULL-SCREEN SECTION DETAIL READER VIEW                 */}
         {/* ================================================================ */}
         {step === 'section_detail' && bundle && activeSectionType && activeSectionMeta && activeSectionRecord && (
-          <div className="space-y-4">
-            {/* Section quick switcher strip */}
-            <div className="flex gap-1.5 overflow-x-auto pb-1">
-              {LEARNING_SECTIONS_ORDER.map((sType) => {
-                const m = LEARNING_SECTION_META[sType];
-                const isActive = sType === activeSectionType;
-                const saved = Boolean(bundle.sections[sType]?.content?.trim());
-                return (
+          <div
+            data-testid="subjects-fullscreen-reader"
+            className="fixed inset-0 z-[45] flex flex-col bg-gradient-to-b from-[#080518] via-[#0e0722] to-[#080416] text-white"
+          >
+            {/* Compact Full-Width Sticky Reader Header + 1-7 Section Switcher */}
+            <div className="shrink-0 border-b border-purple-400/20 bg-[#0d0823]/95 px-3 pt-2.5 pb-2 backdrop-blur-xl sm:px-6">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <button
-                    key={sType}
                     type="button"
-                    onClick={() => handleOpenSectionDetail(sType)}
-                    className={`shrink-0 rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
-                      isActive
-                        ? 'border-fuchsia-300/75 bg-gradient-to-r from-[#d81b60] to-[#7c3aed] text-white shadow-[0_0_16px_rgba(217,70,239,0.35)]'
-                        : saved
-                          ? 'border-purple-400/30 bg-[#1a113c] text-indigo-100 hover:border-fuchsia-400/50'
-                          : 'border-purple-400/15 bg-[#120b2c]/80 text-indigo-200/60 hover:text-white'
+                    onClick={handleBackNavigation}
+                    aria-label="Go back"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-purple-400/30 bg-[#1a103a]/90 text-white transition hover:border-fuchsia-400/55 hover:bg-[#261652]"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <h1 className="truncate font-display text-sm font-extrabold tracking-tight text-white sm:text-base">
+                      {activeSectionMeta.order}. {activeSectionMeta.title}
+                    </h1>
+                    <p className="truncate text-[11px] font-medium text-indigo-200/75">
+                      Ch. {bundle.chapter.chapterNumber}: {bundle.chapter.name}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Compact action toolbar in top bar */}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {activeSectionRecord.content.trim().length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(exportBusyLabel)}
+                        onClick={() => void handleExportSinglePdf(activeSectionType)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-2 py-1.5 text-[11px] font-bold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+                      >
+                        <FileDown className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">PDF</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(verifyingSectionType) || Boolean(busySectionType)}
+                        onClick={() => void handleVerifySection(activeSectionType)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2 py-1.5 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        {verifyingSectionType === activeSectionType ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                        )}
+                        <span className="hidden sm:inline">Verify</span>
+                      </button>
+
+                      {activeSectionRecord.versionHistory &&
+                        activeSectionRecord.versionHistory.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowVersionHistory((v) => !v)}
+                            className="inline-flex items-center gap-1 rounded-xl border border-purple-400/30 bg-purple-500/15 px-2 py-1.5 text-[11px] font-bold text-purple-200 hover:bg-purple-500/25"
+                          >
+                            <History className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">
+                              History ({activeSectionRecord.versionHistory.length})
+                            </span>
+                          </button>
+                        )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={Boolean(busySectionType)}
+                    onClick={() =>
+                      void handleGenerateSingleSection(
+                        activeSectionType,
+                        activeSectionRecord.content.trim().length > 0
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-fuchsia-400/45 bg-fuchsia-600/25 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-fuchsia-600/40 disabled:opacity-50"
+                  >
+                    {busySectionType === activeSectionType ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {activeSectionRecord.content.trim().length > 0 ? 'Regenerate' : 'Generate'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Section quick switcher strip */}
+              <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5">
+                {LEARNING_SECTIONS_ORDER.map((sType) => {
+                  const m = LEARNING_SECTION_META[sType];
+                  const isActive = sType === activeSectionType;
+                  const saved = Boolean(bundle.sections[sType]?.content?.trim());
+                  return (
+                    <button
+                      key={sType}
+                      type="button"
+                      onClick={() => handleOpenSectionDetail(sType)}
+                      className={`shrink-0 rounded-xl border px-3 py-1 text-xs font-bold transition ${
+                        isActive
+                          ? 'border-fuchsia-300/75 bg-gradient-to-r from-[#d81b60] to-[#7c3aed] text-white shadow-[0_0_16px_rgba(217,70,239,0.35)]'
+                          : saved
+                            ? 'border-purple-400/30 bg-[#1a113c] text-indigo-100 hover:border-fuchsia-400/50'
+                            : 'border-purple-400/15 bg-[#120b2c]/80 text-indigo-200/60 hover:text-white'
+                      }`}
+                    >
+                      {m.order}. {m.shortTitle}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Full-Screen Scrollable Edge-to-Edge Reading Canvas */}
+            <div
+              ref={sectionReaderScrollRef}
+              className="flex-1 overflow-y-auto overscroll-y-contain scroll-smooth"
+            >
+              <div className="w-full px-3.5 pt-3.5 pb-28 sm:px-8 lg:px-14">
+                {/* Inline lightweight status line */}
+                <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                  {(() => {
+                    const st = getStatusMeta(
+                      busySectionType === activeSectionType
+                        ? 'GENERATING'
+                        : verifyingSectionType === activeSectionType
+                          ? 'VERIFYING'
+                          : activeSectionRecord.status
+                    );
+                    return (
+                      <span className="inline-flex items-center gap-1.5 font-bold">
+                        <span className={`h-2 w-2 rounded-full ${st.dotClass}`} />
+                        <span className={st.textClass}>{st.label}</span>
+                      </span>
+                    );
+                  })()}
+                  {activeSectionRecord.modelLabel && (
+                    <span className="text-[11px] text-indigo-200/70">
+                      · {activeSectionRecord.modelLabel}
+                    </span>
+                  )}
+                  {activeSectionRecord.version > 0 && (
+                    <span className="text-[11px] text-indigo-200/65">
+                      · v{activeSectionRecord.version}
+                    </span>
+                  )}
+                </div>
+
+                {/* Predicted Questions Mandatory Disclaimer */}
+                {activeSectionType === 'predicted_questions' && (
+                  <div className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-400/40 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                    <div>
+                      <p className="font-bold text-amber-200">
+                        AI-Generated Practice Predictions (Not Guaranteed Exam Questions)
+                      </p>
+                      <p className="mt-0.5 leading-relaxed text-amber-100/85">
+                        These questions are generated from official syllabus coverage, conceptual
+                        importance, and standard board formats for practice only — they are not
+                        guaranteed examination questions.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* Independent Verification Report Card */}
+                {activeSectionRecord.verificationReport && (
+                  <div
+                    className={`mb-4 rounded-2xl border p-3.5 text-xs ${
+                      activeSectionRecord.status === 'VERIFIED'
+                        ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-100'
+                        : 'border-amber-400/35 bg-amber-500/10 text-amber-100'
                     }`}
                   >
-                    {m.order}. {m.shortTitle}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Predicted Questions Mandatory Disclaimer */}
-            {activeSectionType === 'predicted_questions' && (
-              <div className="flex items-start gap-3 rounded-2xl border border-amber-400/40 bg-amber-500/10 p-3.5 text-xs text-amber-100">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
-                <div>
-                  <p className="font-bold text-amber-200">
-                    AI-Generated Practice Predictions (Not Guaranteed Exam Questions)
-                  </p>
-                  <p className="mt-0.5 leading-relaxed text-amber-100/85">
-                    These questions are generated from official syllabus coverage, conceptual
-                    importance, and standard board formats for practice only — they are not
-                    guaranteed examination questions.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* Status & Action Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-purple-400/25 bg-[#150e33]/95 p-3.5">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                {(() => {
-                  const st = getStatusMeta(
-                    busySectionType === activeSectionType
-                      ? 'GENERATING'
-                      : verifyingSectionType === activeSectionType
-                        ? 'VERIFYING'
-                        : activeSectionRecord.status
-                  );
-                  return (
-                    <span className="inline-flex items-center gap-1.5 font-bold">
-                      <span className={`h-2 w-2 rounded-full ${st.dotClass}`} />
-                      <span className={st.textClass}>{st.label}</span>
-                    </span>
-                  );
-                })()}
-                {activeSectionRecord.modelLabel && (
-                  <span className="text-[11px] text-indigo-200/70">
-                    · {activeSectionRecord.modelLabel}
-                  </span>
-                )}
-                {activeSectionRecord.version > 0 && (
-                  <span className="text-[11px] text-indigo-200/65">
-                    · v{activeSectionRecord.version}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {activeSectionRecord.content.trim().length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={Boolean(exportBusyLabel)}
-                      onClick={() => void handleExportSinglePdf(activeSectionType)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-bold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
-                    >
-                      <FileDown className="h-3.5 w-3.5" />
-                      <span>PDF</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={Boolean(verifyingSectionType) || Boolean(busySectionType)}
-                      onClick={() => void handleVerifySection(activeSectionType)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
-                    >
-                      {verifyingSectionType === activeSectionType ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <ShieldCheck className="h-3.5 w-3.5" />
-                      )}
-                      <span>Verify</span>
-                    </button>
-
-                    {activeSectionRecord.versionHistory &&
-                      activeSectionRecord.versionHistory.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowVersionHistory((v) => !v)}
-                          className="inline-flex items-center gap-1 rounded-xl border border-purple-400/30 bg-purple-500/15 px-2.5 py-1.5 text-[11px] font-bold text-purple-200 hover:bg-purple-500/25"
-                        >
-                          <History className="h-3.5 w-3.5" />
-                          <span>History ({activeSectionRecord.versionHistory.length})</span>
-                        </button>
-                      )}
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  disabled={Boolean(busySectionType)}
-                  onClick={() =>
-                    void handleGenerateSingleSection(
-                      activeSectionType,
-                      activeSectionRecord.content.trim().length > 0
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-xl border border-fuchsia-400/45 bg-fuchsia-600/25 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-fuchsia-600/40 disabled:opacity-50"
-                >
-                  {busySectionType === activeSectionType ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {activeSectionRecord.content.trim().length > 0 ? 'Regenerate' : 'Generate'}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            {/* Independent Verification Report Card */}
-            {activeSectionRecord.verificationReport && (
-              <div
-                className={`rounded-2xl border p-3.5 text-xs ${
-                  activeSectionRecord.status === 'VERIFIED'
-                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-100'
-                    : 'border-amber-400/35 bg-amber-500/10 text-amber-100'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-bold">
-                    <FileCheck2 className="h-4 w-4" />
-                    <span>
-                      Independent Quality Audit ·{' '}
-                      {activeSectionRecord.verificationReport.coverageScore}% Syllabus Coverage
-                    </span>
-                  </span>
-                  <span className="text-[11px] opacity-80">
-                    Verifier: {activeSectionRecord.verificationReport.verifierModelLabel}
-                  </span>
-                </div>
-                <p className="mt-1 opacity-90">{activeSectionRecord.verificationReport.summary}</p>
-                {activeSectionRecord.verificationReport.missingConcepts.length > 0 && (
-                  <p className="mt-1.5 text-[11px] opacity-85">
-                    Suggested additions:{' '}
-                    {activeSectionRecord.verificationReport.missingConcepts.join(', ')}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* Version History Drawer */}
-            {showVersionHistory &&
-              activeSectionRecord.versionHistory &&
-              activeSectionRecord.versionHistory.length > 0 && (
-                <div className="rounded-2xl border border-purple-400/25 bg-[#120b2b] p-3.5">
-                  <p className="text-xs font-bold text-purple-200">Previous Saved Versions</p>
-                  <div className="mt-2 space-y-2">
-                    {activeSectionRecord.versionHistory.map((vh) => (
-                      <div
-                        key={vh.version}
-                        className="flex items-center justify-between rounded-xl border border-purple-400/15 bg-white/5 px-3 py-2 text-[11px]"
-                      >
-                        <span className="font-semibold text-white">
-                          v{vh.version} · {vh.modelLabel}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-bold">
+                        <FileCheck2 className="h-4 w-4" />
+                        <span>
+                          Independent Quality Audit ·{' '}
+                          {activeSectionRecord.verificationReport.coverageScore}% Syllabus Coverage
                         </span>
-                        <span className="text-indigo-200/70">
-                          {new Date(vh.savedAt).toLocaleString()}
-                        </span>
+                      </span>
+                      <span className="text-[11px] opacity-80">
+                        Verifier: {activeSectionRecord.verificationReport.verifierModelLabel}
+                      </span>
+                    </div>
+                    <p className="mt-1 opacity-90">{activeSectionRecord.verificationReport.summary}</p>
+                    {activeSectionRecord.verificationReport.missingConcepts.length > 0 && (
+                      <p className="mt-1.5 text-[11px] opacity-85">
+                        Suggested additions:{' '}
+                        {activeSectionRecord.verificationReport.missingConcepts.join(', ')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Version History Drawer */}
+                {showVersionHistory &&
+                  activeSectionRecord.versionHistory &&
+                  activeSectionRecord.versionHistory.length > 0 && (
+                    <div className="mb-4 rounded-2xl border border-purple-400/25 bg-[#120b2b] p-3.5">
+                      <p className="text-xs font-bold text-purple-200">Previous Saved Versions</p>
+                      <div className="mt-2 space-y-2">
+                        {activeSectionRecord.versionHistory.map((vh) => (
+                          <div
+                            key={vh.version}
+                            className="flex items-center justify-between rounded-xl border border-purple-400/15 bg-white/5 px-3 py-2 text-[11px]"
+                          >
+                            <span className="font-semibold text-white">
+                              v{vh.version} · {vh.modelLabel}
+                            </span>
+                            <span className="text-indigo-200/70">
+                              {new Date(vh.savedAt).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                    </div>
+                  )}
 
-            {/* Main Content Body */}
-            <div className="rounded-3xl border border-purple-400/25 bg-[#120b2d]/95 p-5 sm:p-6">
-              {busySectionType === activeSectionType ||
-              activeSectionRecord.status === 'GENERATING' ||
-              activeSectionRecord.status === 'QUEUED' ? (
-                <div className="flex flex-col items-center justify-center py-14 text-center">
-                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-fuchsia-400/40 bg-fuchsia-500/20">
-                    <Loader2 className="h-7 w-7 animate-spin text-fuchsia-300" />
-                  </div>
-                  <p className="mt-4 font-display text-base font-bold text-white">
-                    Generating {activeSectionMeta.title}...
-                  </p>
-                  <p className="mt-1 max-w-md text-xs leading-relaxed text-indigo-200/75">
-                    Researching official {bundle.board.shortName} syllabus topics, generating
-                    detailed study content, saving persistently, and running independent quality
-                    verification.
-                  </p>
-                </div>
-              ) : activeSectionRecord.content.trim().length > 0 ? (
-                isV3SectionContent(activeSectionRecord.content) ? (
-                  <SubjectV3SectionRenderer
-                    content={activeSectionRecord.content}
-                    isPredictedSection={activeSectionType === 'predicted_questions'}
-                  />
-                ) : (
-                  <div className="subjects-prose text-sm leading-relaxed text-slate-100">
-                    <RichAiText content={activeSectionRecord.content} />
-                  </div>
-                )
-              ) : (
-                <div className="flex flex-col items-center justify-center py-12 text-center">
-                  <AlertCircle className="h-8 w-8 text-fuchsia-300/70" />
-                  <p className="mt-3 font-display text-base font-bold text-white">
-                    {activeSectionRecord.status === 'FAILED'
-                      ? 'Generation Interrupted'
-                      : 'Ready to Generate'}
-                  </p>
-                  <p className="mt-1 max-w-md text-xs text-indigo-200/75">
-                    {activeSectionRecord.errorMessage ||
-                      `Tap Generate to create ${activeSectionMeta.title} strictly grounded in ${bundle.chapter.textbookReference}.`}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void handleGenerateSingleSection(activeSectionType, false)}
-                    className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-[#ff2a5f] via-[#e11d48] to-[#8b5cf6] px-5 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_22px_rgba(236,72,153,0.42)]"
-                  >
-                    <Sparkles className="h-4 w-4" />
-                    <span>Generate {activeSectionMeta.title}</span>
-                  </button>
-                </div>
-              )}
+                {/* Full-Screen Edge-to-Edge Study Content Body */}
+                <div className="w-full">
+                  {busySectionType === activeSectionType ||
+                  activeSectionRecord.status === 'GENERATING' ||
+                  activeSectionRecord.status === 'QUEUED' ? (
+                    <div className="flex flex-col items-center justify-center py-16 text-center">
+                      <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-fuchsia-400/40 bg-fuchsia-500/20">
+                        <Loader2 className="h-7 w-7 animate-spin text-fuchsia-300" />
+                      </div>
+                      <p className="mt-4 font-display text-base font-bold text-white">
+                        Generating {activeSectionMeta.title}...
+                      </p>
+                      <p className="mt-1 max-w-md text-xs leading-relaxed text-indigo-200/75">
+                        Researching official {bundle.board.shortName} syllabus topics, generating
+                        detailed study content, saving persistently, and running independent quality
+                        verification.
+                      </p>
+                    </div>
+                  ) : activeSectionRecord.content.trim().length > 0 ? (
+                    isV3SectionContent(activeSectionRecord.content) ? (
+                      <SubjectV3SectionRenderer
+                        content={activeSectionRecord.content}
+                        isPredictedSection={activeSectionType === 'predicted_questions'}
+                      />
+                    ) : (
+                      <div className="subjects-prose text-[15px] leading-relaxed text-slate-100">
+                        <RichAiText content={activeSectionRecord.content} />
+                      </div>
+                    )
+                  ) : (
+                    <div className="flex flex-col items-center justify-center py-14 text-center">
+                      <AlertCircle className="h-8 w-8 text-fuchsia-300/70" />
+                      <p className="mt-3 font-display text-base font-bold text-white">
+                        {activeSectionRecord.status === 'FAILED'
+                          ? 'Generation Interrupted'
+                          : 'Ready to Generate'}
+                      </p>
+                      <p className="mt-1 max-w-md text-xs text-indigo-200/75">
+                        {activeSectionRecord.errorMessage ||
+                          `Tap Generate to create ${activeSectionMeta.title} strictly grounded in ${bundle.chapter.textbookReference}.`}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateSingleSection(activeSectionType, false)}
+                        className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-[#ff2a5f] via-[#e11d48] to-[#8b5cf6] px-5 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_22px_rgba(236,72,153,0.42)]"
+                      >
+                        <Sparkles className="h-4 w-4" />
+                        <span>Generate {activeSectionMeta.title}</span>
+                      </button>
+                    </div>
+                  )}
 
-              {/* Source references footer inside reader */}
-              {activeSectionRecord.sourceReferences.length > 0 && (
-                <div className="mt-6 border-t border-purple-400/20 pt-4 text-[11px] text-indigo-200/70">
-                  <p className="font-bold text-indigo-100/85">Verified Syllabus Sources:</p>
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                    {activeSectionRecord.sourceReferences.map((src, idx) => (
-                      <li key={idx}>{src}</li>
-                    ))}
-                  </ul>
-                  {activeSectionRecord.sourceLimitationNote && (
-                    <p className="mt-2 italic text-indigo-200/65">
-                      Note: {activeSectionRecord.sourceLimitationNote}
-                    </p>
+                  {/* Source references footer inside full-screen reader */}
+                  {activeSectionRecord.sourceReferences.length > 0 && (
+                    <div className="mt-8 border-t border-purple-400/20 pt-4 text-[11px] text-indigo-200/70">
+                      <p className="font-bold text-indigo-100/85">Verified Syllabus Sources:</p>
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                        {activeSectionRecord.sourceReferences.map((src, idx) => (
+                          <li key={idx}>{src}</li>
+                        ))}
+                      </ul>
+                      {activeSectionRecord.sourceLimitationNote && (
+                        <p className="mt-2 italic text-indigo-200/65">
+                          Note: {activeSectionRecord.sourceLimitationNote}
+                        </p>
+                      )}
+                    </div>
                   )}
                 </div>
-              )}
+              </div>
             </div>
           </div>
         )}
@@ -2549,10 +2660,22 @@ export function SubjectsWorkspace({
       {/* ================================================================== */}
       {(step === 'chapter_workspace' || step === 'section_detail') && bundle && (
         <div
-          className="pointer-events-none fixed right-0 left-0 z-[35] px-3 lg:left-[276px]"
-          style={{ bottom: 'calc(5rem + env(safe-area-inset-bottom, 0px))' }}
+          className={
+            step === 'section_detail'
+              ? 'pointer-events-none fixed right-0 bottom-0 left-0 z-[46] px-3 pb-[max(0.5rem,env(safe-area-inset-bottom,0px))]'
+              : 'pointer-events-none fixed right-0 left-0 z-[35] px-3 lg:left-[276px]'
+          }
+          style={
+            step === 'section_detail'
+              ? undefined
+              : { bottom: 'calc(5rem + env(safe-area-inset-bottom, 0px))' }
+          }
         >
-          <div className="pointer-events-auto mx-auto grid max-w-3xl grid-cols-3 gap-2.5 rounded-2xl border border-fuchsia-500/35 bg-[#0c0720]/95 p-2 shadow-[0_12px_36px_rgba(4,2,14,0.85)] backdrop-blur-xl">
+          <div
+            className={`pointer-events-auto mx-auto grid grid-cols-3 gap-2.5 rounded-2xl border border-fuchsia-500/35 bg-[#0c0720]/95 p-2 shadow-[0_12px_36px_rgba(4,2,14,0.85)] backdrop-blur-xl ${
+              step === 'section_detail' ? 'max-w-4xl' : 'max-w-3xl'
+            }`}
+          >
             {/* 1. ASK FROM AI */}
             <button
               type="button"

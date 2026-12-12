@@ -6,6 +6,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { attachLiveAssistantWebSocket } from './server/liveAssistant.ts';
 import {
+  attachWhiteboardLiveTutorWebSocket,
+  prepareWhiteboardSolution,
+} from './server/whiteboardLiveTutor.ts';
+import {
   extractImagesBatchWithLiveAPI,
   type ExtractImageInput,
 } from './server/liveVisionExtractor.ts';
@@ -3538,8 +3542,8 @@ async function startServer() {
     const sinceUpdatedAt =
       typeof req.query.sinceUpdatedAt === 'string' ? req.query.sinceUpdatedAt.trim() : undefined;
     const limitNum = Math.min(
-      1500,
-      Math.max(1, Number(req.query.limit) || 600)
+      4000,
+      Math.max(1, Number(req.query.limit) || 1200)
     );
     const sections = subjectsStore.listSavedSections({
       boardId: boardIdRaw ? normalizeBoardId(boardIdRaw) : undefined,
@@ -3548,11 +3552,44 @@ async function startServer() {
       limit: limitNum,
     });
     res.json({
+      totalReturned: sections.length,
       totalSavedSections: sections.length,
       storage: subjectsStore.getStorageStats(),
       autopilot: subjectsAutopilot.getStatus(),
       sections,
     });
+  });
+
+  // Pre-made Classroom Whiteboard Steps & Full Text Solution generator (runs alongside Live Voice+Drawing)
+  app.post('/api/whiteboard/prepare-solution', async (req, res) => {
+    try {
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const images = rawImages
+        .filter(
+          (i: unknown): i is { data: string; mimeType?: string } =>
+            Boolean(i && typeof i === 'object' && typeof (i as { data?: unknown }).data === 'string')
+        )
+        .slice(0, 4)
+        .map((i: { data: string; mimeType?: string }) => ({
+          data: i.data,
+          mimeType: i.mimeType || 'image/jpeg',
+        }));
+      const studentContext =
+        req.body?.studentContext && typeof req.body.studentContext === 'object'
+          ? req.body.studentContext
+          : undefined;
+      const solution = await prepareWhiteboardSolution({
+        prompt,
+        images,
+        studentContext,
+      });
+      res.json({ solution });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not prepare classroom solution.',
+      });
+    }
   });
 
   // Global 50+ Question Shared Community Quizzes (Cross-Device & Guest Fallback)
@@ -3744,9 +3781,12 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   attachLiveAssistantWebSocket(httpServer);
+  attachWhiteboardLiveTutorWebSocket(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live API WS ready at /ws/live-assistant)`);
+    console.log(
+      `StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live WS ready at /ws/live-assistant & /ws/whiteboard-tutor)`
+    );
     // Start continuous multi-model fallback curriculum generation after a brief 45s boot quiet window
     // so server restarts and build snapshots finish cleanly without concurrent background disk writes.
     setTimeout(() => {

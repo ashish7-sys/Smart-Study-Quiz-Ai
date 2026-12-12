@@ -6,8 +6,8 @@ export interface CapturedImagePayload {
   fingerprint?: number[];
 }
 
-const MAX_DIMENSION = 1024;
-const DEFAULT_JPEG_QUALITY = 0.75;
+const MAX_DIMENSION = 1600;
+const DEFAULT_JPEG_QUALITY = 0.85;
 
 function computeGrayscaleFingerprint(source: CanvasImageSource): number[] {
   try {

@@ -165,6 +165,8 @@ public class HinataAssistActivity extends Activity {
     private static volatile boolean sRequestCancelled = false;
     private static volatile boolean sResponseReadyUnread = false;
     private static volatile String sThinkingStatusText = "Just a sec...";
+    private static volatile String sSavedDraftPrompt = "";
+    private static volatile boolean sExplainWithDrawingEnabled = false;
     private static volatile Call sActiveHttpCall = null;
     private static volatile WeakReference<HinataAssistActivity> sActiveActivityRef = new WeakReference<>(null);
 
@@ -249,6 +251,7 @@ public class HinataAssistActivity extends Activity {
             } catch (Throwable ignored) {}
         }
         sResponseReadyUnread = false;
+        sSavedDraftPrompt = "";
     }
 
     public static void clearResponseReadyFlag() {
@@ -304,6 +307,8 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout askInAppPillBtn;
     private LinearLayout askInAppTopPillBtn;
     private LinearLayout talkLivePillBtn;
+    private LinearLayout drawExplainPillBtn;
+    private TextView drawExplainBadgeView;
     private LinearLayout minimisePillBtn;
     private TextView minimisePillLabel;
     private FrameLayout answerCardContainer;
@@ -607,6 +612,55 @@ public class HinataAssistActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    private void saveDraftPromptBeforeTransition() {
+        try {
+            if (promptInput != null && promptInput.getText() != null) {
+                sSavedDraftPrompt = promptInput.getText().toString();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreSavedDraftPromptIfAny() {
+        try {
+            if (promptInput == null) return;
+            String saved = sSavedDraftPrompt != null ? sSavedDraftPrompt : "";
+            String current = promptInput.getText() != null ? promptInput.getText().toString() : "";
+            if (!saved.isEmpty() && current.isEmpty()) {
+                promptInput.setText(saved);
+                promptInput.setSelection(saved.length());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void focusPromptInputForTyping() {
+        if (isFinishing() || isDestroyed() || isSelectingOnScreen || promptInput == null) return;
+        try {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            );
+            getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            );
+        } catch (Throwable ignored) {}
+        try {
+            promptInput.setEnabled(true);
+            promptInput.setFocusable(true);
+            promptInput.setFocusableInTouchMode(true);
+            promptInput.setCursorVisible(true);
+            promptInput.requestFocus();
+            promptInput.requestFocusFromTouch();
+            if (promptInput.getText() != null) {
+                promptInput.setSelection(promptInput.getText().length());
+            }
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void updateSheetHeightForCurrentViewport() {
         if (answerCardContainer == null || rootLayout == null) return;
         int screenH = getResources().getDisplayMetrics().heightPixels;
@@ -670,20 +724,10 @@ public class HinataAssistActivity extends Activity {
             }
             renderSessionTurns();
             refreshCroppedChipFromState();
+            restoreSavedDraftPromptIfAny();
             updateChromeVisibility();
-            // Restore normal focusability after returning from live screen crop overlay so tapping
-            // the text box immediately accepts keyboard input without needing a second tap or closing!
-            try {
-                getWindow().clearFlags(
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-                );
-            } catch (Throwable ignored) {}
-            if (promptInput != null) {
-                promptInput.setEnabled(true);
-                promptInput.setFocusable(true);
-                promptInput.setFocusableInTouchMode(true);
-            }
+            // Restore normal focusability + open keyboard after returning from 1st/2nd/Nth live screen crop!
+            mainHandler.postDelayed(this::focusPromptInputForTyping, 180L);
             return;
         }
 
@@ -698,6 +742,7 @@ public class HinataAssistActivity extends Activity {
             }
             renderSessionTurns();
             refreshCroppedChipFromState();
+            restoreSavedDraftPromptIfAny();
             hideSoftKeyboard();
             return;
         }
@@ -713,6 +758,7 @@ public class HinataAssistActivity extends Activity {
             sPreExtractedImageSignature = null;
             sPreExtractedImageContext = null;
         }
+        sSavedDraftPrompt = "";
         refreshCroppedChipFromState();
         renderSessionTurns();
         hideSoftKeyboard();
@@ -1064,6 +1110,66 @@ public class HinataAssistActivity extends Activity {
         talkLivePillBtn.setLayoutParams(talkLp);
         talkLivePillBtn.setOnClickListener(v -> toggleLiveVoice());
         floatingPillsRow.addView(talkLivePillBtn);
+
+        // "Explain Step by step with drawing" toggle pill directly ABOVE Select from Screen / ASK IN APP
+        drawExplainPillBtn = new LinearLayout(this);
+        drawExplainPillBtn.setOrientation(LinearLayout.HORIZONTAL);
+        drawExplainPillBtn.setGravity(Gravity.CENTER_VERTICAL);
+        drawExplainPillBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams drawLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        drawLp.bottomMargin = dp(8);
+        drawExplainPillBtn.setLayoutParams(drawLp);
+
+        TextView drawLabel = new TextView(this);
+        drawLabel.setText("✏ Explain Step by step with drawing");
+        drawLabel.setTextColor(Color.WHITE);
+        drawLabel.setTextSize(12.5f);
+        drawLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        drawLabel.setSingleLine(true);
+        drawLabel.setEllipsize(TextUtils.TruncateAt.END);
+        drawLabel.setLayoutParams(new LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1.0f
+        ));
+        drawExplainPillBtn.addView(drawLabel);
+
+        drawExplainBadgeView = new TextView(this);
+        drawExplainBadgeView.setTextSize(10.5f);
+        drawExplainBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
+        drawExplainBadgeView.setPadding(dp(8), dp(3), dp(8), dp(3));
+        drawExplainPillBtn.addView(drawExplainBadgeView);
+
+        Runnable refreshDrawToggleUi = () -> {
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setCornerRadius(dp(14));
+            GradientDrawable badgeBg = new GradientDrawable();
+            badgeBg.setCornerRadius(dp(8));
+            if (sExplainWithDrawingEnabled) {
+                pillBg.setColor(0xD95B21B6);
+                pillBg.setStroke(dp(1), 0xFFE879F9);
+                badgeBg.setColor(0xFF34D399);
+                drawExplainBadgeView.setText("ON");
+                drawExplainBadgeView.setTextColor(0xFF070518);
+            } else {
+                pillBg.setColor(0xCC1A103B);
+                pillBg.setStroke(dp(1), 0x88A855F7);
+                badgeBg.setColor(0x33FFFFFF);
+                drawExplainBadgeView.setText("OFF");
+                drawExplainBadgeView.setTextColor(0xFFE0E7FF);
+            }
+            drawExplainPillBtn.setBackground(pillBg);
+            drawExplainBadgeView.setBackground(badgeBg);
+        };
+        refreshDrawToggleUi.run();
+        drawExplainPillBtn.setOnClickListener(v -> {
+            sExplainWithDrawingEnabled = !sExplainWithDrawingEnabled;
+            refreshDrawToggleUi.run();
+        });
+        floatingPillsRow.addView(drawExplainPillBtn);
 
         LinearLayout primaryPillRow = new LinearLayout(this);
         primaryPillRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1680,8 +1786,10 @@ public class HinataAssistActivity extends Activity {
             }
         }
         // CRITICAL FIX: Immediately exit screen selection mode once the region is cropped & attached,
-        // so cropOverlayView never stays on top intercepting touches or blocking promptInput keyboard typing!
+        // and re-enable keyboard focus so the user can type immediately without losing text!
         exitScreenSelectionMode();
+        restoreSavedDraftPromptIfAny();
+        mainHandler.postDelayed(this::focusPromptInputForTyping, 160L);
     }
 
     private void attachCroppedBase64(String b64) {
@@ -1820,6 +1928,7 @@ public class HinataAssistActivity extends Activity {
             return;
         }
         if (HinataAssistantService.hasActiveProjection()) {
+            saveDraftPromptBeforeTransition();
             isMinimizing = true;
             // Brief 110ms beat so user clearly sees the button glow Neon Purple before live crop launches
             mainHandler.postDelayed(() -> {
@@ -1983,17 +2092,23 @@ public class HinataAssistActivity extends Activity {
      * (up to 10 images) without needing the user to manually launch StudyQuiz AI!
      */
     private void openInAppAiChat() {
+        String draftPrompt = (promptInput != null && promptInput.getText() != null)
+            ? promptInput.getText().toString().trim()
+            : "";
+        openInAppAiChatInternal(draftPrompt, getStagedImagesSnapshot(), false);
+    }
+
+    private void openInAppAiChatInternal(
+        String draftPrompt,
+        List<String> stagedImages,
+        boolean openWhiteboard
+    ) {
         hideSoftKeyboard();
         stopLiveVoice();
         cancelActiveRequest();
 
-        String draftPrompt = (promptInput != null && promptInput.getText() != null)
-            ? promptInput.getText().toString().trim()
-            : "";
-        List<String> stagedImages = getStagedImagesSnapshot();
-
         // Store payload safely in RAM inside HinataAssistantPlugin (avoids Android 1MB Binder Intent limits)
-        HinataAssistantPlugin.stagePendingAiChatHandoff(draftPrompt, stagedImages);
+        HinataAssistantPlugin.stagePendingAiChatHandoff(draftPrompt, stagedImages, openWhiteboard);
 
         // Hide floating Hinata sticker if visible so the app opens cleanly
         try {
@@ -2027,6 +2142,26 @@ public class HinataAssistActivity extends Activity {
         overridePendingTransition(0, 0);
     }
 
+    private boolean shouldAutoLaunchWhiteboard(String prompt, List<SessionTurn> priorTurns) {
+        if (sExplainWithDrawingEnabled) return true;
+        if (prompt == null || prompt.trim().isEmpty()) return false;
+        String lower = prompt.toLowerCase(Locale.ROOT);
+        if (lower.matches(".*(\\bdraw\\b|\\bdiagram\\b|\\bfigure\\b|\\bsketch\\b|\\bwhiteboard\\b|banakar|bana kar|chitra|aakriti|board par|चित्र|डायग्राम|बनाकर).*")) {
+            return true;
+        }
+        boolean currentConfused = lower.matches(".*(samajh nahi|nahi samjha|nhi samjha|not clear|still confused|didn't understand|don't understand|fir se|phir se|dobara|समझ नहीं|फिर से|दोबारा).*");
+        if (currentConfused && priorTurns != null && !priorTurns.isEmpty()) {
+            int priorUserCount = 0;
+            for (SessionTurn t : priorTurns) {
+                if ("user".equals(t.role)) priorUserCount++;
+            }
+            if (priorUserCount >= 2 || lower.contains("still confused") || lower.contains("abhi bhi")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void submitPrompt(String rawPrompt) {
         String prompt = rawPrompt != null ? rawPrompt.trim() : "";
         List<String> attachedImages = getStagedImagesSnapshot();
@@ -2045,6 +2180,17 @@ public class HinataAssistActivity extends Activity {
             if (!submittedSig.isEmpty() && submittedSig.equals(sPreExtractedImageSignature)) {
                 preExtractedCtx = sPreExtractedImageContext;
             }
+        }
+
+        // If "Explain Step by step with drawing" is ON or smart auto-trigger fires, launch live Whiteboard Tutor in-app!
+        if (shouldAutoLaunchWhiteboard(prompt, priorTurns)) {
+            sSavedDraftPrompt = "";
+            if (promptInput != null) promptInput.setText("");
+            openInAppAiChatInternal(prompt, attachedImages, true);
+            return;
+        }
+
+        synchronized (sSessionTurns) {
             sStagedImagesBase64.clear();
             sPreExtractedImageSignature = null;
             sPreExtractedImageContext = null;
@@ -2056,6 +2202,7 @@ public class HinataAssistActivity extends Activity {
                 : "Look at this selected image/screen and respond naturally based on what is shown — solve clearly if it's a study question, or reply directly and casually if it's a video, reel, meme, or general screen.")
             : prompt;
 
+        sSavedDraftPrompt = "";
         promptInput.setText("");
         hideSoftKeyboard();
         refreshCroppedChipFromState();
@@ -2686,6 +2833,7 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void launchMinimizedStickerAndFinish() {
+        saveDraftPromptBeforeTransition();
         isMinimizing = true;
         isInitialFreshScreenStillCurrent = false;
         recycleLocalBitmap();

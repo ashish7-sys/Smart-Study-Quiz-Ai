@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { evaluateWhiteboardAutoTrigger } from '../src/types/whiteboardTutor.ts';
+import { WHITEBOARD_LIVE_MODELS } from './whiteboardLiveTutor.ts';
+import { streamFastStudyChat } from './geminiStream.ts';
+import {
+  autoHighlightQuestionForBoard,
+  normalizeMathSymbols,
+} from '../src/components/WhiteboardMathText.tsx';
+
+test('WHITEBOARD_LIVE_MODELS maintains strict 4-model Gemini Live fallback order', () => {
+  assert.deepEqual(WHITEBOARD_LIVE_MODELS, [
+    'models/gemini-4-live',
+    'models/gemini-3.8-live',
+    'models/gemini-3.8-live-extended-thinking',
+    'models/gemini-3.1-flash-live-preview',
+  ]);
+});
+
+test('evaluateWhiteboardAutoTrigger opens whenever toggle is ON', () => {
+  const res = evaluateWhiteboardAutoTrigger({
+    toggleOn: true,
+    userPrompt: 'What is photosynthesis?',
+  });
+  assert.equal(res.shouldOpen, true);
+  assert.equal(res.reason, 'toggle_on');
+});
+
+test('evaluateWhiteboardAutoTrigger detects explicit visual/diagram requests even when toggle is OFF', () => {
+  for (const prompt of [
+    'Explain Pythagoras theorem with a diagram',
+    'diagram banakar samjhao ray optics',
+    'बोर्ड पर चित्र बनाकर समझाओ',
+    'draw a free body diagram for incline plane',
+  ]) {
+    const res = evaluateWhiteboardAutoTrigger({
+      toggleOn: false,
+      userPrompt: prompt,
+    });
+    assert.equal(res.shouldOpen, true, `Expected visual auto-trigger for: ${prompt}`);
+    assert.equal(res.reason, 'explicit_visual_request');
+  }
+});
+
+test('evaluateWhiteboardAutoTrigger escalates on repeated confusion / 2nd+ retry when toggle is OFF', () => {
+  // Normal first question -> stays in normal chat
+  const first = evaluateWhiteboardAutoTrigger({
+    toggleOn: false,
+    userPrompt: 'Explain Ohm law simply',
+    recentUserMessages: [],
+  });
+  assert.equal(first.shouldOpen, false);
+
+  // First light confusion with no prior confusion -> does not prematurely pop up
+  const lightFirstConfusion = evaluateWhiteboardAutoTrigger({
+    toggleOn: false,
+    userPrompt: 'samajh nahi aaya',
+    recentUserMessages: ['Explain Ohm law simply'],
+  });
+  assert.equal(lightFirstConfusion.shouldOpen, false);
+
+  // 2nd confusion / repeated follow-up retry -> auto-opens Whiteboard!
+  const secondConfusion = evaluateWhiteboardAutoTrigger({
+    toggleOn: false,
+    userPrompt: 'phir se samjhao samajh nahi aaya',
+    recentUserMessages: ['Explain Ohm law simply', 'samajh nahi aaya'],
+  });
+  assert.equal(secondConfusion.shouldOpen, true);
+  assert.equal(secondConfusion.reason, 'repeated_confusion');
+
+  // Strong repeated confusion phrase after prior turn -> auto-opens Whiteboard!
+  const strongConfusion = evaluateWhiteboardAutoTrigger({
+    toggleOn: false,
+    userPrompt: 'I am still confused about this',
+    recentUserMessages: ['Explain Ohm law simply'],
+  });
+  assert.equal(strongConfusion.shouldOpen, true);
+  assert.equal(strongConfusion.reason, 'repeated_confusion');
+});
+
+test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive when images are attached, and 0 for text-only', async () => {
+  const capturedConfigs: Array<Record<string, unknown>> = [];
+
+  const mockAi = {
+    models: {
+      generateContentStream: async (params: { model: string; config?: Record<string, unknown> }) => {
+        capturedConfigs.push(params.config ?? {});
+        async function* gen() {
+          yield { text: 'Verified deep vision answer' };
+        }
+        return gen();
+      },
+    },
+  };
+
+  // 1. Text-only call -> thinkingBudget: 0, no Deep Vision directive
+  await streamFastStudyChat({
+    messages: [{ role: 'user', text: 'Define acceleration' }],
+    onChunk: () => {},
+    aiClient: mockAi as never,
+    baseBackoffMs: 1,
+  });
+
+  // 2. Image call -> thinkingBudget: 1536, includes DEEP VISION INSPECTION DIRECTIVE
+  await streamFastStudyChat({
+    messages: [{ role: 'user', text: 'Solve this image question' }],
+    images: [{ mimeType: 'image/jpeg', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB' }],
+    onChunk: () => {},
+    aiClient: mockAi as never,
+    baseBackoffMs: 1,
+  });
+
+  assert.equal(capturedConfigs.length, 2);
+  assert.deepEqual(capturedConfigs[0].thinkingConfig, { thinkingBudget: 0 });
+  assert.equal(
+    String(capturedConfigs[0].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
+    false
+  );
+  assert.deepEqual(capturedConfigs[1].thinkingConfig, { thinkingBudget: 1536 });
+  assert.equal(
+    String(capturedConfigs[1].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
+    true
+  );
+});
+
+test('Android HinataAssistActivity and HinataAssistantPlugin preserve draft text, restore focus, and balance braces', () => {
+  const actSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-native/HinataAssistActivity.java'),
+    'utf8'
+  );
+  const pluginSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-native/HinataAssistantPlugin.java'),
+    'utf8'
+  );
+
+  assert.ok(actSrc.includes('sSavedDraftPrompt'), 'Missing sSavedDraftPrompt preservation');
+  assert.ok(actSrc.includes('saveDraftPromptBeforeTransition()'), 'Missing draft save before transition');
+  assert.ok(actSrc.includes('restoreSavedDraftPromptIfAny()'), 'Missing draft restore after crop');
+  assert.ok(actSrc.includes('focusPromptInputForTyping()'), 'Missing delayed keyboard focus restoration');
+  assert.ok(
+    actSrc.includes('Explain Step by step with drawing'),
+    'Missing Explain Step by step with drawing toggle in native overlay'
+  );
+  assert.ok(pluginSrc.includes('public void requestInputFocus('), 'Missing requestInputFocus plugin method');
+  assert.ok(pluginSrc.includes('openWhiteboard'), 'Missing openWhiteboard handoff payload');
+
+  for (const [name, src] of [
+    ['HinataAssistActivity.java', actSrc],
+    ['HinataAssistantPlugin.java', pluginSrc],
+  ]) {
+    let depth = 0;
+    let inStr = false;
+    let inChar = false;
+    let inLineComment = false;
+    let inBlockComment = false;
+    for (let i = 0; i < src.length; i += 1) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (inStr) {
+        if (ch === '\\') i += 1;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (inChar) {
+        if (ch === '\\') i += 1;
+        else if (ch === "'") inChar = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i += 1;
+      } else if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i += 1;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === "'") {
+        inChar = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        assert.ok(depth >= 0, `Unmatched closing brace in ${name}`);
+      }
+    }
+    assert.equal(depth, 0, `Unbalanced braces in ${name} (final depth: ${depth})`);
+  }
+});
+
+test('normalizeMathSymbols converts raw LaTeX/ASCII operators into clean classroom math notation', () => {
+  assert.equal(normalizeMathSymbols('$3 \\times 4 \\Rightarrow 12$'), '3 × 4 ⇒ 12');
+  assert.equal(normalizeMathSymbols('\\Delta = b^2 - 4 * a * c'), 'Δ = b^2 - 4 × a × c');
+  assert.equal(normalizeMathSymbols('\\therefore x \\leq 5 \\neq 0'), '∴ x ≤ 5 ≠ 0');
+  assert.equal(normalizeMathSymbols('30^\\circ + \\theta = \\pi'), '30° + θ = π');
+});
+
+test('autoHighlightQuestionForBoard applies focus color tags without altering already tagged text', () => {
+  const highlighted = autoHighlightQuestionForBoard('Solve 3/4 = x/12 and find x^2');
+  assert.ok(highlighted.includes('{{gold:Solve}}'), `Expected gold tag in: ${highlighted}`);
+  assert.ok(highlighted.includes('3/4'), `Expected fraction preserved in: ${highlighted}`);
+  assert.ok(highlighted.includes('x^2'), `Expected power preserved in: ${highlighted}`);
+
+  const alreadyTagged = '{{cyan:Prove}} that {{gold:3/4}} = 0.75';
+  assert.equal(autoHighlightQuestionForBoard(alreadyTagged), alreadyTagged);
+});
+
+test('V3 Firestore gzip envelope round-trips oversized >170k section content losslessly', async () => {
+  const { prepareV3ContentForFirestore, restoreV3ContentFromFirestore } = await import(
+    '../src/services/firestoreSync.ts'
+  );
+  // Build a realistic >200k V3 payload with redundant Markdown tail
+  const bigBlocks = Array.from({ length: 1200 }, (_, idx) => ({
+    heading: `Topic ${idx + 1}: Reflection and Refraction of Light`,
+    body: `Detailed BSEB Class 10 explanation paragraph #${idx + 1} with mirror formula 1/f = 1/v + 1/u and magnification m = -v/u.`,
+  }));
+  const rawJson = JSON.stringify({ schemaVersion: 3, sectionType: 'full_explanation', blocks: bigBlocks });
+  const original = `<!-- SQ_SCHEMA_V3_JSON:${rawJson}:SQ_SCHEMA_V3_END -->\n\n# Redundant Markdown Tail\n${'extra '.repeat(5000)}`;
+
+  assert.ok(rawJson.length > 180_000, 'Raw JSON must exceed 180k chars to exercise gzip envelope');
+  const prepared = await prepareV3ContentForFirestore(original);
+  assert.ok(prepared, 'prepareV3ContentForFirestore must return a valid compact string');
+  assert.ok(prepared.length < 179_000, `Expected <179k chars, got ${prepared.length}`);
+  assert.ok(prepared.includes('"kind":"gzip_b64"'), 'Expected gzip_b64 envelope for >170k JSON');
+
+  const restored = await restoreV3ContentFromFirestore(prepared);
+  assert.ok(restored, 'restoreV3ContentFromFirestore must inflate cleanly');
+  const extractedJson = restored
+    .replace('<!-- SQ_SCHEMA_V3_JSON:', '')
+    .replace(':SQ_SCHEMA_V3_END -->', '');
+  assert.equal(extractedJson, rawJson);
+});

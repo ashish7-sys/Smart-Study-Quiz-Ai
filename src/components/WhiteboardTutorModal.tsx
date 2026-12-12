@@ -1,0 +1,1363 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpRight,
+  BookOpenText,
+  Eraser,
+  ListOrdered,
+  Loader2,
+  Mic,
+  MicOff,
+  Minimize2,
+  Pause,
+  PenTool,
+  Play,
+  Radio,
+  RotateCcw,
+  Scan,
+  Send,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { api, getActiveApiBaseUrl } from '../services/api';
+import { saveWhiteboardSolution } from '../services/whiteboardSolutionsStore';
+import { WhiteboardTutorCanvas } from './WhiteboardTutorCanvas';
+import type {
+  SavedWhiteboardSolution,
+  WhiteboardAudioChunkRecord,
+  WhiteboardDrawCommand,
+  WhiteboardInitialImage,
+  WhiteboardPreparedSolution,
+  WhiteboardStudentContext,
+  WhiteboardTimelineEvent,
+  WhiteboardViewMode,
+} from '../types/whiteboardTutor';
+
+export interface WhiteboardTutorModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  initialPrompt?: string;
+  initialImages?: WhiteboardInitialImage[];
+  studentContext?: WhiteboardStudentContext;
+  triggerReason?: string;
+  /** When provided, opens a previously saved video-like whiteboard recording for replay + follow-up doubts */
+  savedSolution?: SavedWhiteboardSolution | null;
+  /** Optional callback fired whenever this whiteboard recording is saved/updated */
+  onSolutionSaved?: (solution: SavedWhiteboardSolution) => void;
+  /** Optional Device Assistant actions rendered cleanly above the 80% Whiteboard panel */
+  onSelectFromScreen?: () => void;
+  onAskInApp?: (prompt: string) => void;
+  onMinimize?: () => void;
+}
+
+function getWhiteboardWsUrl(): string {
+  const apiBase = getActiveApiBaseUrl();
+  if (apiBase && /^https?:\/\//i.test(apiBase)) {
+    const u = new URL(apiBase);
+    const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${u.host}/ws/whiteboard-tutor`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/whiteboard-tutor`;
+}
+
+function downsampleTo16kPcmBase64(input: Float32Array, inputSampleRate: number): string {
+  const targetRate = 16000;
+  const ratio = inputSampleRate / targetRate;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const pcm16 = new Int16Array(outLength);
+  for (let i = 0; i < outLength; i += 1) {
+    const idx = Math.min(input.length - 1, Math.floor(i * ratio));
+    const sample = Math.max(-1, Math.min(1, input[idx]));
+    pcm16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+  }
+  const bytes = new Uint8Array(pcm16.buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodePcm24kToFloat32(base64: string): Float32Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const view = new DataView(bytes.buffer);
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    out[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return out;
+}
+
+function formatClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
+  isOpen,
+  onClose,
+  initialPrompt = '',
+  initialImages = [],
+  studentContext,
+  triggerReason,
+  savedSolution = null,
+  onSolutionSaved,
+  onSelectFromScreen,
+  onAskInApp,
+  onMinimize,
+}) => {
+  const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'ready' | 'error'>(
+    'idle'
+  );
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<WhiteboardViewMode>('live');
+
+  // Recorded timeline state (drives BOTH live board & video-like scrubber playback)
+  const [events, setEvents] = useState<WhiteboardTimelineEvent[]>([]);
+  const [durationMs, setDurationMs] = useState(0);
+  const [playheadMs, setPlayheadMs] = useState(0);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isAtLiveEdge, setIsAtLiveEdge] = useState(true);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+
+  // Question & Pre-made Steps / Solution
+  const [activeQuestion, setActiveQuestion] = useState('');
+  const [questionImageUrl, setQuestionImageUrl] = useState<string | null>(null);
+  const [preparedSolution, setPreparedSolution] = useState<WhiteboardPreparedSolution | null>(null);
+  const [isPreparingSolution, setIsPreparingSolution] = useState(false);
+
+  const [replaySeed, setReplaySeed] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isDrawingTurn, setIsDrawingTurn] = useState(false);
+  const [followUpInput, setFollowUpInput] = useState('');
+  const [micActive, setMicActive] = useState(false);
+  const [speakerMuted, setSpeakerMuted] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  // Refs to prevent unstable props/callbacks from EVER tearing down the WebSocket!
+  const wsRef = useRef<WebSocket | null>(null);
+  const studentContextRef = useRef<WhiteboardStudentContext | undefined>(studentContext);
+  const initialPromptRef = useRef(initialPrompt);
+  const initialImagesRef = useRef(initialImages);
+  const savedSolutionRef = useRef(savedSolution);
+  const onSolutionSavedRef = useRef(onSolutionSaved);
+
+  const speakerMutedRef = useRef(false);
+  const isPausedRef = useRef(false);
+  const isAtLiveEdgeRef = useRef(true);
+  const viewModeRef = useRef<WhiteboardViewMode>('live');
+  const playheadMsRef = useRef<number>(0);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const nextPlayTimeRef = useRef(0);
+  const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+
+  const sessionIdRef = useRef<string>('');
+  const recordStartPerfRef = useRef<number>(0);
+  const recordedElapsedMsRef = useRef<number>(0);
+  const eventsRef = useRef<WhiteboardTimelineEvent[]>([]);
+  const audioChunksRef = useRef<WhiteboardAudioChunkRecord[]>([]);
+  const pendingLiveAudioRef = useRef<string[]>([]);
+  const replayAudioPlayedIdxRef = useRef<number>(0);
+  const preparedSolutionRef = useRef<WhiteboardPreparedSolution | null>(null);
+  const activeQuestionRef = useRef<string>('');
+  const questionImageUrlRef = useRef<string | null>(null);
+  const liveConnectedForSessionRef = useRef(false);
+  const captionsEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Keep latest prop refs synced without triggering WebSocket reconnects!
+  studentContextRef.current = studentContext;
+  initialPromptRef.current = initialPrompt;
+  initialImagesRef.current = initialImages;
+  savedSolutionRef.current = savedSolution;
+  onSolutionSavedRef.current = onSolutionSaved;
+  playheadMsRef.current = playheadMs;
+
+  useEffect(() => {
+    speakerMutedRef.current = speakerMuted;
+  }, [speakerMuted]);
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+
+  useEffect(() => {
+    isAtLiveEdgeRef.current = isAtLiveEdge;
+  }, [isAtLiveEdge]);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  useEffect(() => {
+    eventsRef.current = events;
+  }, [events]);
+
+  useEffect(() => {
+    preparedSolutionRef.current = preparedSolution;
+  }, [preparedSolution]);
+
+  useEffect(() => {
+    activeQuestionRef.current = activeQuestion;
+  }, [activeQuestion]);
+
+  useEffect(() => {
+    questionImageUrlRef.current = questionImageUrl;
+  }, [questionImageUrl]);
+
+  const getCurrentRecordTimestamp = useCallback((): number => {
+    if (recordStartPerfRef.current <= 0) {
+      recordStartPerfRef.current = performance.now();
+    }
+    const nowElapsed = Math.max(
+      recordedElapsedMsRef.current,
+      Math.round(performance.now() - recordStartPerfRef.current)
+    );
+    recordedElapsedMsRef.current = nowElapsed;
+    return nowElapsed;
+  }, []);
+
+  const stopAudioPlayback = useCallback(() => {
+    for (const src of activeSourcesRef.current) {
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+    }
+    activeSourcesRef.current = [];
+    if (playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
+      nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
+    }
+    setIsSpeaking(false);
+  }, []);
+
+  const ensurePlaybackCtx = useCallback((): AudioContext | null => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
+        playbackCtxRef.current = new AudioCtx({ sampleRate: 24000 });
+        nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
+      }
+      return playbackCtxRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const playPcm24kNow = useCallback(
+    (base64Pcm: string) => {
+      if (speakerMutedRef.current) return;
+      try {
+        const ctx = ensurePlaybackCtx();
+        if (!ctx) return;
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        const floats = decodePcm24kToFloat32(base64Pcm);
+        if (floats.length === 0) return;
+
+        const buffer = ctx.createBuffer(1, floats.length, 24000);
+        buffer.getChannelData(0).set(floats);
+
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(ctx.destination);
+
+        const startAt = Math.max(ctx.currentTime + 0.015, nextPlayTimeRef.current);
+        src.start(startAt);
+        nextPlayTimeRef.current = startAt + buffer.duration;
+        activeSourcesRef.current.push(src);
+        setIsSpeaking(true);
+
+        src.onended = () => {
+          activeSourcesRef.current = activeSourcesRef.current.filter((n) => n !== src);
+          if (activeSourcesRef.current.length === 0) {
+            setIsSpeaking(false);
+          }
+        };
+      } catch {
+        // Ignore restricted audio playback errors
+      }
+    },
+    [ensurePlaybackCtx]
+  );
+
+  const stopMicrophone = useCallback(() => {
+    if (micProcessorRef.current) {
+      try {
+        micProcessorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      micProcessorRef.current = null;
+    }
+    if (micCtxRef.current) {
+      try {
+        void micCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      micCtxRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      micStreamRef.current = null;
+    }
+    setMicActive(false);
+  }, []);
+
+  const persistCurrentSolution = useCallback((showBadge = false) => {
+    const q = activeQuestionRef.current.trim();
+    const evts = eventsRef.current;
+    const prep = preparedSolutionRef.current;
+    const hasDrawOrPrep =
+      evts.some((e) => e.kind === 'draw_command') ||
+      Boolean(prep && (prep.steps.length > 0 || prep.fullSolutionMarkdown));
+    if (!q && !hasDrawOrPrep) return;
+    if (!hasDrawOrPrep) return;
+
+    const maxEvtTime = evts.reduce((m, e) => Math.max(m, e.tMs), 0);
+    const totalDur = Math.max(recordedElapsedMsRef.current, maxEvtTime, 4000);
+    const nowIso = new Date().toISOString();
+    const id = sessionIdRef.current || `wbsol_${Date.now().toString(36)}`;
+    sessionIdRef.current = id;
+
+    const record: SavedWhiteboardSolution = {
+      id,
+      title: (prep?.boardTitle || q || 'Whiteboard Solution').slice(0, 76),
+      question: q || prep?.highlightedQuestion || 'Image Question',
+      highlightedQuestion: prep?.highlightedQuestion || q || 'Image Question',
+      imageDataUrl: questionImageUrlRef.current,
+      durationMs: totalDur,
+      events: evts.slice(-260),
+      preparedSolution: prep,
+      studentContext: studentContextRef.current,
+      createdAt: savedSolutionRef.current?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    saveWhiteboardSolution(record);
+    onSolutionSavedRef.current?.(record);
+    if (showBadge) {
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 2800);
+    }
+  }, []);
+
+  const closeSocketOnly = useCallback(() => {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    liveConnectedForSessionRef.current = false;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const sendPromptOverSocket = useCallback(
+    (ws: WebSocket, text: string, images?: WhiteboardInitialImage[]) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const trimmed = text.trim();
+      const safeImages = (images || []).filter((i) => i?.data).slice(0, 4);
+      if (!trimmed && safeImages.length === 0) return;
+
+      stopAudioPlayback();
+      pendingLiveAudioRef.current = [];
+      setIsDrawingTurn(true);
+      if (trimmed) {
+        const tMs = getCurrentRecordTimestamp();
+        const capEvt: WhiteboardTimelineEvent = {
+          id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          tMs,
+          kind: 'caption',
+          role: 'user',
+          text: trimmed,
+        };
+        setEvents((prev) => [...prev, capEvt]);
+        setDurationMs((d) => Math.max(d, tMs));
+        if (isAtLiveEdgeRef.current && !isPausedRef.current) {
+          setPlayheadMs(tMs);
+        }
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'prompt',
+          text: trimmed,
+          images: safeImages,
+          studentContext: studentContextRef.current,
+        })
+      );
+    },
+    [getCurrentRecordTimestamp, stopAudioPlayback]
+  );
+
+  const connectLiveSocket = useCallback(
+    (promptOnReady?: { text: string; images?: WhiteboardInitialImage[] }) => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        if (promptOnReady) {
+          sendPromptOverSocket(wsRef.current, promptOnReady.text, promptOnReady.images);
+        }
+        return;
+      }
+
+      closeSocketOnly();
+      setConnectionState('connecting');
+      setStatusError(null);
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(getWhiteboardWsUrl());
+        wsRef.current = ws;
+      } catch {
+        setConnectionState('error');
+        setStatusError('Could not connect to Interactive Whiteboard Tutor.');
+        return;
+      }
+
+      let sentInitial = false;
+
+      ws.onopen = () => {
+        if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            type: 'config',
+            studentContext: studentContextRef.current,
+            voiceName: 'Kore',
+          })
+        );
+      };
+
+      ws.onmessage = (evt) => {
+        if (wsRef.current !== ws) return;
+        try {
+          const msg = JSON.parse(String(evt.data || '{}')) as {
+            type?: string;
+            command?: WhiteboardDrawCommand;
+            data?: string;
+            role?: 'user' | 'assistant';
+            text?: string;
+            message?: string;
+          };
+
+          if (msg.type === 'ready') {
+            setConnectionState('ready');
+            setStatusError(null);
+            liveConnectedForSessionRef.current = true;
+            if (!sentInitial && promptOnReady) {
+              sentInitial = true;
+              sendPromptOverSocket(ws, promptOnReady.text, promptOnReady.images);
+            }
+          } else if (msg.type === 'draw_command' && msg.command) {
+            const cmd = msg.command;
+            // ANTI-GLITCH GUARD: NEVER wipe the board mid-solution when commands already exist!
+            if (cmd.type === 'clear_board') {
+              return;
+            }
+            const tMs = getCurrentRecordTimestamp();
+            const drawEvt: WhiteboardTimelineEvent = {
+              id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              tMs,
+              kind: 'draw_command',
+              command: cmd,
+            };
+            setEvents((prev) => [...prev, drawEvt]);
+            setDurationMs((d) => Math.max(d, tMs + 600));
+            if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+              setPlayheadMs(tMs);
+            }
+          } else if (msg.type === 'audio' && msg.data) {
+            const tMs = getCurrentRecordTimestamp();
+            // Estimate duration of 24kHz PCM16 mono chunk
+            const approxBytes = Math.floor((msg.data.length * 3) / 4);
+            const chunkDurMs = Math.max(20, Math.round((approxBytes / 2 / 24000) * 1000));
+            audioChunksRef.current.push({
+              tMs,
+              durationMs: chunkDurMs,
+              pcmBase64: msg.data,
+            });
+            setDurationMs((d) => Math.max(d, tMs + chunkDurMs));
+
+            if (isPausedRef.current || viewModeRef.current !== 'live' || !isAtLiveEdgeRef.current) {
+              // Buffer live audio while paused or viewing Steps/Solution so resuming plays cleanly
+              if (pendingLiveAudioRef.current.length < 240) {
+                pendingLiveAudioRef.current.push(msg.data);
+              }
+            } else {
+              setPlayheadMs(tMs);
+              playPcm24kNow(msg.data);
+            }
+          } else if (msg.type === 'interrupted') {
+            stopAudioPlayback();
+            setIsDrawingTurn(false);
+          } else if (msg.type === 'transcript' && msg.text) {
+            const role = msg.role === 'user' ? 'user' : 'assistant';
+            const chunk = msg.text;
+            const tMs = getCurrentRecordTimestamp();
+            setEvents((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.kind === 'caption' && last.role === role && tMs - last.tMs < 2400) {
+                return [
+                  ...prev.slice(0, -1),
+                  { ...last, text: `${last.text}${chunk}` },
+                ];
+              }
+              return [
+                ...prev,
+                {
+                  id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  tMs,
+                  kind: 'caption',
+                  role,
+                  text: chunk,
+                },
+              ];
+            });
+            setDurationMs((d) => Math.max(d, tMs + 400));
+            if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+              setPlayheadMs(tMs);
+            }
+          } else if (msg.type === 'turn_complete') {
+            setIsDrawingTurn(false);
+            const finalT = getCurrentRecordTimestamp();
+            setDurationMs((d) => Math.max(d, finalT));
+            if (isAtLiveEdgeRef.current && !isPausedRef.current) {
+              setPlayheadMs(finalT);
+            }
+            // Auto-save completed solution video into AI Chat History -> Solutions!
+            window.setTimeout(() => persistCurrentSolution(true), 250);
+          } else if (msg.type === 'error') {
+            setConnectionState('error');
+            setIsDrawingTurn(false);
+            setStatusError(msg.message || 'Live Whiteboard Tutor encountered an error.');
+          }
+        } catch {
+          // ignore malformed packets
+        }
+      };
+
+      ws.onerror = () => {
+        if (wsRef.current !== ws) return;
+        setConnectionState('error');
+        setIsDrawingTurn(false);
+        setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        setIsDrawingTurn(false);
+        liveConnectedForSessionRef.current = false;
+      };
+    },
+    [
+      closeSocketOnly,
+      getCurrentRecordTimestamp,
+      persistCurrentSolution,
+      playPcm24kNow,
+      sendPromptOverSocket,
+      stopAudioPlayback,
+    ]
+  );
+
+  // Stable session key: changes ONLY when modal opens for a genuinely new question or saved solution!
+  const sessionOpenKey = useMemo(() => {
+    if (!isOpen) return '';
+    if (savedSolution?.id) return `saved:${savedSolution.id}`;
+    const firstImgSig = initialImages[0]?.data ? initialImages[0].data.slice(0, 32) : '';
+    return `live:${initialPrompt.trim()}|${firstImgSig}`;
+  }, [isOpen, savedSolution?.id, initialPrompt, initialImages]);
+
+  // Master Session Lifecycle — strictly keyed ONLY on [isOpen, sessionOpenKey] so parent re-renders NEVER glitch!
+  useEffect(() => {
+    if (!isOpen || !sessionOpenKey) return;
+
+    let cancelled = false;
+    const saved = savedSolutionRef.current;
+    const prompt = initialPromptRef.current.trim();
+    const imgs = (initialImagesRef.current || []).filter((i) => i?.data).slice(0, 4);
+
+    // Reset clean session state
+    setStatusError(null);
+    setViewMode('live');
+    setIsPaused(false);
+    setIsScrubbing(false);
+    setSavedNotice(false);
+    audioChunksRef.current = [];
+    pendingLiveAudioRef.current = [];
+    replayAudioPlayedIdxRef.current = 0;
+
+    if (saved) {
+      // SAVED VIDEO REPLAY MODE: load recording & play smoothly from 00:00 like a classroom video!
+      sessionIdRef.current = saved.id;
+      const totalDur = Math.max(saved.durationMs || 4000, 1000);
+      recordStartPerfRef.current = performance.now() - totalDur;
+      recordedElapsedMsRef.current = totalDur;
+      setActiveQuestion(saved.question);
+      setQuestionImageUrl(saved.imageDataUrl || null);
+      setPreparedSolution(saved.preparedSolution);
+      setIsPreparingSolution(false);
+      setEvents(saved.events || []);
+      setDurationMs(totalDur);
+      setPlayheadMs(0);
+      setIsAtLiveEdge(false);
+      setConnectionState('idle');
+      setIsDrawingTurn(false);
+      setReplaySeed((s) => s + 1);
+    } else {
+      // FRESH LIVE CLASSROOM SESSION
+      sessionIdRef.current = `wbsol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      recordStartPerfRef.current = performance.now();
+      recordedElapsedMsRef.current = 0;
+      const imgUrl = imgs[0] ? `data:${imgs[0].mimeType || 'image/jpeg'};base64,${imgs[0].data}` : null;
+      setActiveQuestion(prompt || (imgs.length > 0 ? 'Solve the question shown in the image' : ''));
+      setQuestionImageUrl(imgUrl);
+      setPreparedSolution(null);
+      setEvents([]);
+      setDurationMs(0);
+      setPlayheadMs(0);
+      setIsAtLiveEdge(true);
+      setIsDrawingTurn(Boolean(prompt || imgs.length > 0));
+
+      // 1. In parallel, prepare pre-made Steps & Full Solution immediately so Steps & Solution buttons are instant!
+      if (prompt || imgs.length > 0) {
+        setIsPreparingSolution(true);
+        void api
+          .prepareWhiteboardSolution({
+            prompt,
+            images: imgs,
+            studentContext: studentContextRef.current,
+          })
+          .then((sol) => {
+            if (cancelled) return;
+            if (sol) {
+              setPreparedSolution(sol);
+              if (!prompt && sol.highlightedQuestion) {
+                setActiveQuestion(sol.highlightedQuestion);
+              }
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setIsPreparingSolution(false);
+          });
+      }
+
+      // 2. Connect Live Voice + Drawing WebSocket ONCE for this session!
+      connectLiveSocket(
+        prompt || imgs.length > 0 ? { text: prompt, images: imgs } : undefined
+      );
+    }
+
+    return () => {
+      cancelled = true;
+      // Save whatever was taught before closing!
+      persistCurrentSolution(false);
+      stopMicrophone();
+      stopAudioPlayback();
+      closeSocketOnly();
+      if (playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
+        try {
+          void playbackCtxRef.current.close();
+        } catch {
+          // ignore
+        }
+        playbackCtxRef.current = null;
+      }
+    };
+  }, [
+    isOpen,
+    sessionOpenKey,
+    closeSocketOnly,
+    connectLiveSocket,
+    persistCurrentSolution,
+    stopAudioPlayback,
+    stopMicrophone,
+  ]);
+
+  // Smooth Video-Like Timeline Playback Clock (advances playhead when watching scrubbed replay or saved video!)
+  useEffect(() => {
+    if (!isOpen || viewMode !== 'live' || isPaused || isScrubbing) return;
+
+    // When live-recording at the live edge, gently tick duration/playhead while drawing or speaking
+    if (isAtLiveEdge) {
+      if (!isDrawingTurn && !isSpeaking) return;
+      const timer = window.setInterval(() => {
+        const nowT = getCurrentRecordTimestamp();
+        setDurationMs((d) => Math.max(d, nowT));
+        setPlayheadMs(nowT);
+      }, 250);
+      return () => window.clearInterval(timer);
+    }
+
+    // Video replay mode (scrubbed back OR playing a saved recording): advance smoothly at 1x speed (~8Hz UI tick)
+    let lastTick = performance.now();
+
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min(350, Math.max(0, now - lastTick));
+      lastTick = now;
+
+      const prev = playheadMsRef.current;
+      const next = prev + dt;
+
+      // Play synchronized recorded PCM audio chunks whose timestamp falls within [prev, next]
+      const chunks = audioChunksRef.current;
+      while (
+        replayAudioPlayedIdxRef.current < chunks.length &&
+        chunks[replayAudioPlayedIdxRef.current].tMs <= next
+      ) {
+        const ch = chunks[replayAudioPlayedIdxRef.current];
+        replayAudioPlayedIdxRef.current += 1;
+        if (ch.tMs >= prev - 180) {
+          playPcm24kNow(ch.pcmBase64);
+        }
+      }
+
+      if (next >= durationMs) {
+        playheadMsRef.current = durationMs;
+        setPlayheadMs(durationMs);
+        if (liveConnectedForSessionRef.current) {
+          setIsAtLiveEdge(true);
+        } else {
+          setIsPaused(true);
+        }
+        window.clearInterval(timer);
+        return;
+      }
+
+      playheadMsRef.current = next;
+      setPlayheadMs(next);
+    }, 120);
+
+    return () => window.clearInterval(timer);
+  }, [
+    isOpen,
+    viewMode,
+    isPaused,
+    isScrubbing,
+    isAtLiveEdge,
+    isDrawingTurn,
+    isSpeaking,
+    durationMs,
+    getCurrentRecordTimestamp,
+    playPcm24kNow,
+  ]);
+
+  // Reconstruct exact visible commands & captions at current timeline `playheadMs`!
+  const { visibleCommands, visibleCaptions, stepMarkers } = useMemo(() => {
+    const cutoff = isAtLiveEdge && !isScrubbing ? Number.MAX_SAFE_INTEGER : playheadMs;
+    const cmds: WhiteboardDrawCommand[] = [];
+    const caps: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+    const markers: number[] = [];
+
+    for (const evt of events) {
+      if (evt.kind === 'draw_command') {
+        markers.push(evt.tMs);
+        if (evt.tMs <= cutoff) {
+          cmds.push(evt.command);
+        }
+      } else if (evt.kind === 'caption' && evt.tMs <= cutoff) {
+        caps.push({ role: evt.role, text: evt.text });
+      }
+    }
+    return { visibleCommands: cmds, visibleCaptions: caps, stepMarkers: markers };
+  }, [events, playheadMs, isAtLiveEdge, isScrubbing]);
+
+  useEffect(() => {
+    captionsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [visibleCaptions.length]);
+
+  // ========================================================================
+  // PAUSE / RESUME & TOP MODE TOGGLE HANDLERS (Steps / Solution / Live)
+  // ========================================================================
+  const pausePlaybackAndLive = useCallback(() => {
+    setIsPaused(true);
+    if (playbackCtxRef.current && playbackCtxRef.current.state === 'running') {
+      void playbackCtxRef.current.suspend();
+    }
+  }, []);
+
+  const resumePlaybackAndLive = useCallback(() => {
+    setIsPaused(false);
+    if (playbackCtxRef.current && playbackCtxRef.current.state === 'suspended') {
+      void playbackCtxRef.current.resume();
+    }
+    if (isAtLiveEdgeRef.current && pendingLiveAudioRef.current.length > 0) {
+      const queued = pendingLiveAudioRef.current.splice(0, 60);
+      for (const chunk of queued) {
+        playPcm24kNow(chunk);
+      }
+    }
+  }, [playPcm24kNow]);
+
+  const handleSwitchMode = (target: WhiteboardViewMode) => {
+    if (target === 'steps' || target === 'solution') {
+      pausePlaybackAndLive();
+      setViewMode(target);
+      return;
+    }
+    // Switching back to Live Solution -> resume paused live session!
+    setViewMode('live');
+    resumePlaybackAndLive();
+  };
+
+  const handleTogglePlayPause = () => {
+    if (viewMode !== 'live') {
+      handleSwitchMode('live');
+      return;
+    }
+    if (isPaused) {
+      if (!isAtLiveEdge && playheadMs >= durationMs - 80 && durationMs > 0) {
+        // Restart from 00:00 if video reached the end
+        seekTimelineTo(0, false);
+      }
+      resumePlaybackAndLive();
+    } else {
+      pausePlaybackAndLive();
+    }
+  };
+
+  const seekTimelineTo = useCallback(
+    (targetMs: number, keepPaused?: boolean) => {
+      const clamped = Math.max(0, Math.min(durationMs, Math.round(targetMs)));
+      stopAudioPlayback();
+      setPlayheadMs(clamped);
+      const nearEnd = durationMs > 0 && durationMs - clamped <= 350 && liveConnectedForSessionRef.current;
+      setIsAtLiveEdge(nearEnd);
+      // Reposition replay audio pointer to first chunk >= clamped
+      const idx = audioChunksRef.current.findIndex((c) => c.tMs >= clamped);
+      replayAudioPlayedIdxRef.current = idx >= 0 ? idx : audioChunksRef.current.length;
+      if (typeof keepPaused === 'boolean') {
+        setIsPaused(keepPaused);
+      }
+    },
+    [durationMs, stopAudioPlayback]
+  );
+
+  const toggleMic = async () => {
+    if (micActive) {
+      stopMicrophone();
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'end_turn' }));
+      }
+      return;
+    }
+
+    try {
+      // If viewing saved replay, connect live socket first so student can ask voice doubts on the saved board!
+      if (!liveConnectedForSessionRef.current) {
+        connectLiveSocket();
+      }
+      setViewMode('live');
+      setIsAtLiveEdge(true);
+      setIsPaused(false);
+      stopAudioPlayback();
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      micStreamRef.current = stream;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      micCtxRef.current = ctx;
+
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      micProcessorRef.current = processor;
+
+      processor.onaudioprocess = (ev) => {
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+        const channel = ev.inputBuffer.getChannelData(0);
+        const pcmB64 = downsampleTo16kPcmBase64(channel, ctx.sampleRate);
+        wsRef.current.send(JSON.stringify({ type: 'audio', audio: pcmB64 }));
+      };
+
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      setMicActive(true);
+    } catch {
+      setStatusError('Microphone permission is required for live voice tutoring.');
+    }
+  };
+
+  const handleFollowUpSubmit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const text = followUpInput.trim();
+    if (!text) return;
+    setFollowUpInput('');
+    setViewMode('live');
+    setIsPaused(false);
+    setIsAtLiveEdge(true);
+
+    const contextualFollowUp = savedSolutionRef.current
+      ? `Regarding this previously solved question ("${activeQuestionRef.current}"), the student asks a follow-up doubt: ${text}`
+      : text;
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      sendPromptOverSocket(wsRef.current, contextualFollowUp);
+    } else {
+      connectLiveSocket({ text: contextualFollowUp });
+    }
+  };
+
+  const handleCloseClean = () => {
+    persistCurrentSolution(false);
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  const hasAssistantTopBar = Boolean(onSelectFromScreen || onAskInApp || onMinimize);
+  const safeSliderMax = Math.max(durationMs, 1000);
+  const safeSliderVal = Math.min(safeSliderMax, playheadMs);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Interactive AI Whiteboard Tutor"
+      data-testid="whiteboard-tutor-modal"
+      className="fixed inset-0 z-[75] flex flex-col justify-end bg-[#040210]/80 p-1.5 backdrop-blur-md sm:items-center sm:justify-center sm:p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleCloseClean();
+      }}
+    >
+      <div className="flex w-full max-w-5xl flex-col gap-2">
+        {/* Optional Floating Device Assistant Action Bar directly ABOVE the 80% Whiteboard */}
+        {hasAssistantTopBar && (
+          <div
+            data-testid="whiteboard-assistant-topbar"
+            className="flex w-full items-center gap-2 rounded-2xl border border-purple-400/35 bg-[#120b2e]/95 px-2.5 py-2 shadow-[0_8px_28px_rgba(4,2,14,0.75)] backdrop-blur-xl"
+          >
+            {onSelectFromScreen && (
+              <button
+                type="button"
+                onClick={onSelectFromScreen}
+                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-2.5 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
+              >
+                <Scan className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                <span className="truncate">Select from Screen</span>
+              </button>
+            )}
+            {onAskInApp && (
+              <button
+                type="button"
+                onClick={() => onAskInApp(followUpInput.trim() || activeQuestion || initialPrompt)}
+                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/50 bg-gradient-to-r from-[#7c3aed]/80 to-[#db2777]/80 px-2.5 py-2 text-xs font-extrabold text-white transition hover:brightness-110"
+              >
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Ask in App</span>
+              </button>
+            )}
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                aria-label="Minimise"
+                className="flex shrink-0 items-center justify-center gap-1 rounded-xl border border-purple-400/35 bg-purple-950/70 px-3 py-2 text-xs font-bold text-indigo-100 transition hover:bg-purple-900/80"
+              >
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Minimise</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 80%-Height Dark Purple/Navy Classroom Smartboard Container */}
+        <div
+          data-testid="whiteboard-tutor-panel"
+          className="flex h-[82dvh] w-full flex-col overflow-hidden rounded-3xl border border-fuchsia-400/35 bg-gradient-to-b from-[#130d38] via-[#0c0826] to-[#070518] text-white shadow-[0_20px_64px_rgba(6,3,22,0.92)] sm:h-[80dvh]"
+        >
+          {/* Header Bar */}
+          <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-purple-400/20 bg-[#120b30]/95 px-2.5 py-2 sm:gap-2 sm:px-5">
+            <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/45 bg-gradient-to-br from-[#7c3aed] to-[#db2777] shadow-[0_0_16px_rgba(217,70,239,0.45)] sm:h-8 sm:w-8">
+                <PenTool className="h-3.5 w-3.5 text-white sm:h-4 sm:w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <h2 className="whitespace-nowrap font-display text-[13px] font-extrabold text-white sm:text-base">
+                    AI Smartboard
+                  </h2>
+                  {connectionState === 'connecting' && (
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-cyan-400/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      Connecting
+                    </span>
+                  )}
+                  {connectionState === 'ready' && (
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full bg-emerald-400 ${
+                          !isPaused && (isSpeaking || isDrawingTurn) ? 'animate-ping' : ''
+                        }`}
+                      />
+                      {isPaused ? 'Paused' : isSpeaking ? 'Teaching' : isDrawingTurn ? 'Writing' : 'Live'}
+                    </span>
+                  )}
+                  {savedSolution && connectionState === 'idle' && (
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                      Saved<span className="hidden sm:inline">&nbsp;Replay</span>
+                    </span>
+                  )}
+                  {savedNotice && (
+                    <span className="hidden shrink-0 whitespace-nowrap rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 sm:inline">
+                      Saved in Solutions
+                    </span>
+                  )}
+                </div>
+                {triggerReason === 'repeated_confusion' && (
+                  <p className="truncate text-[10px] font-semibold text-amber-300">
+                    Switched to visual classroom board for extra clarity
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Utility Controls */}
+            <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('live');
+                  setReplaySeed((s) => s + 1);
+                  seekTimelineTo(0, false);
+                }}
+                title="Replay from start"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-2 text-[11px] font-bold text-cyan-200 transition hover:bg-cyan-500/25"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Replay</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopAudioPlayback();
+                  setEvents([]);
+                  setDurationMs(0);
+                  setPlayheadMs(0);
+                }}
+                title="Clear Whiteboard"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-xl border border-purple-400/30 bg-purple-500/15 px-2 text-[11px] font-bold text-purple-200 transition hover:bg-purple-500/25"
+              >
+                <Eraser className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Clear</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!speakerMuted) stopAudioPlayback();
+                  setSpeakerMuted((m) => !m);
+                }}
+                aria-label={speakerMuted ? 'Unmute Tutor Voice' : 'Mute Tutor Voice'}
+                className="flex h-8 w-8 items-center justify-center rounded-xl border border-purple-400/30 bg-white/5 text-indigo-200 transition hover:bg-white/10"
+              >
+                {speakerMuted ? (
+                  <VolumeX className="h-4 w-4 text-rose-300" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-emerald-300" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleCloseClean}
+                aria-label="Close Whiteboard Tutor"
+                className="flex h-8 w-8 items-center justify-center rounded-xl border border-rose-400/35 bg-rose-500/15 text-rose-200 transition hover:bg-rose-500/30"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* ================================================================ */}
+          {/* TOP BOARD 2-BUTTON MODE BAR (Steps / Solution <-> Live Solution) */}
+          {/* ================================================================ */}
+          <div
+            data-testid="whiteboard-mode-bar"
+            className="flex shrink-0 items-center gap-2 border-b border-purple-400/20 bg-[#0e0829]/95 px-3 py-2 sm:px-5"
+          >
+            {viewMode === 'live' && (
+              <>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-steps"
+                  onClick={() => handleSwitchMode('steps')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
+                >
+                  <ListOrdered className="h-3.5 w-3.5 text-cyan-300" />
+                  <span>Steps</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-solution"
+                  onClick={() => handleSwitchMode('solution')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-extrabold text-emerald-100 transition hover:bg-emerald-500/25"
+                >
+                  <BookOpenText className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Solution</span>
+                </button>
+              </>
+            )}
+
+            {viewMode === 'steps' && (
+              <>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-live"
+                  onClick={() => handleSwitchMode('live')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/60 bg-gradient-to-r from-[#7c3aed]/80 to-[#ec4899]/80 px-3 py-2 text-xs font-extrabold text-white shadow-[0_0_16px_rgba(217,70,239,0.35)] transition hover:brightness-110"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  <span>Live Solution</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-solution"
+                  onClick={() => handleSwitchMode('solution')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-extrabold text-emerald-100 transition hover:bg-emerald-500/25"
+                >
+                  <BookOpenText className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Solution</span>
+                </button>
+              </>
+            )}
+
+            {viewMode === 'solution' && (
+              <>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-steps"
+                  onClick={() => handleSwitchMode('steps')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
+                >
+                  <ListOrdered className="h-3.5 w-3.5 text-cyan-300" />
+                  <span>Steps</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="whiteboard-btn-live"
+                  onClick={() => handleSwitchMode('live')}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/60 bg-gradient-to-r from-[#7c3aed]/80 to-[#ec4899]/80 px-3 py-2 text-xs font-extrabold text-white shadow-[0_0_16px_rgba(217,70,239,0.35)] transition hover:brightness-110"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  <span>Live Solution</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Error Banner if any */}
+          {statusError && (
+            <div className="shrink-0 border-b border-rose-400/30 bg-rose-500/15 px-4 py-1.5 text-xs font-semibold text-rose-200">
+              {statusError}
+            </div>
+          )}
+
+          {/* Main Classroom Board Area */}
+          <div className="min-h-0 flex-1 p-2 sm:p-3">
+            <WhiteboardTutorCanvas
+              commands={visibleCommands}
+              viewMode={viewMode}
+              questionText={activeQuestion}
+              highlightedQuestion={preparedSolution?.highlightedQuestion}
+              questionImageUrl={questionImageUrl}
+              preparedSolution={preparedSolution}
+              isPreparingSolution={isPreparingSolution}
+              isLiveDrawing={connectionState === 'connecting' || isDrawingTurn}
+              isScrubbing={isScrubbing || !isAtLiveEdge}
+              replaySeed={replaySeed}
+            />
+          </div>
+
+          {/* Synchronized Video-Style Captions Strip */}
+          {viewMode === 'live' && visibleCaptions.length > 0 && (
+            <div className="max-h-14 shrink-0 overflow-y-auto border-t border-purple-400/20 bg-[#0b0722]/92 px-3.5 py-1.5 text-xs sm:px-5">
+              {visibleCaptions.slice(-2).map((cap, idx) => (
+                <p
+                  key={idx}
+                  className={
+                    cap.role === 'user'
+                      ? 'font-semibold text-cyan-300'
+                      : 'mt-0.5 leading-snug text-indigo-100'
+                  }
+                >
+                  <span className="mr-1.5 text-[10px] font-black uppercase opacity-75">
+                    {cap.role === 'user' ? 'You:' : 'Teacher:'}
+                  </span>
+                  {cap.text}
+                </p>
+              ))}
+              <div ref={captionsEndRef} />
+            </div>
+          )}
+
+          {/* ================================================================ */}
+          {/* VIDEO-LIKE RECORDING TIMELINE BAR (PAUSE / RESUME / SCRUB)       */}
+          {/* ================================================================ */}
+          <div
+            data-testid="whiteboard-timeline-bar"
+            className="flex shrink-0 items-center gap-2 border-t border-purple-400/25 bg-[#0f092c]/95 px-3 py-2 sm:px-4"
+          >
+            <button
+              type="button"
+              data-testid="whiteboard-play-pause"
+              onClick={handleTogglePlayPause}
+              aria-label={isPaused || viewMode !== 'live' ? 'Resume playback' : 'Pause playback'}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/50 bg-gradient-to-br from-[#7c3aed] to-[#ec4899] text-white shadow-[0_0_12px_rgba(217,70,239,0.4)] transition hover:brightness-110"
+            >
+              {isPaused || viewMode !== 'live' ? (
+                <Play className="h-3.5 w-3.5 translate-x-[1px]" />
+              ) : (
+                <Pause className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('live');
+                seekTimelineTo(playheadMs - 5000);
+              }}
+              title="Back 5 seconds"
+              aria-label="Rewind 5 seconds"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-purple-400/25 bg-white/5 text-indigo-200 hover:bg-white/10"
+            >
+              <SkipBack className="h-3.5 w-3.5" />
+            </button>
+
+            {/* Scrubber Track with Event Markers */}
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <div className="pointer-events-none absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-purple-950/90">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-fuchsia-400 to-amber-300"
+                  style={{ width: `${Math.min(100, (safeSliderVal / safeSliderMax) * 100)}%` }}
+                />
+              </div>
+              {stepMarkers.slice(0, 24).map((mTs, i) => (
+                <span
+                  key={i}
+                  className="pointer-events-none absolute top-1/2 h-2 w-1 -translate-y-1/2 rounded-full bg-amber-300/80"
+                  style={{ left: `${Math.min(99, (mTs / safeSliderMax) * 100)}%` }}
+                />
+              ))}
+              <input
+                type="range"
+                data-testid="whiteboard-timeline-slider"
+                min={0}
+                max={safeSliderMax}
+                step={100}
+                value={safeSliderVal}
+                aria-label="Lesson timeline scrubber"
+                onPointerDown={() => setIsScrubbing(true)}
+                onPointerUp={() => setIsScrubbing(false)}
+                onChange={(e) => {
+                  setViewMode('live');
+                  seekTimelineTo(Number(e.target.value));
+                }}
+                className="relative z-10 h-5 w-full cursor-pointer appearance-none bg-transparent accent-fuchsia-400"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('live');
+                seekTimelineTo(playheadMs + 5000);
+              }}
+              title="Forward 5 seconds"
+              aria-label="Forward 5 seconds"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-purple-400/25 bg-white/5 text-indigo-200 hover:bg-white/10"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+            </button>
+
+            <span className="shrink-0 font-mono text-[10px] font-bold tabular-nums text-indigo-200 sm:text-[11px]">
+              {formatClock(playheadMs)} / {formatClock(durationMs)}
+            </span>
+
+            {liveConnectedForSessionRef.current && !isAtLiveEdge && (
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('live');
+                  setIsAtLiveEdge(true);
+                  setPlayheadMs(durationMs);
+                  resumePlaybackAndLive();
+                }}
+                className="shrink-0 rounded-md border border-rose-400/55 bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-black text-rose-200 hover:bg-rose-500/35"
+              >
+                LIVE
+              </button>
+            )}
+          </div>
+
+          {/* Voice + Text Interactive Doubt Bar */}
+          <form
+            onSubmit={handleFollowUpSubmit}
+            className="flex shrink-0 items-center gap-2 border-t border-purple-400/20 bg-[#120b30]/95 px-3 py-2 sm:px-4"
+          >
+            <button
+              type="button"
+              onClick={() => void toggleMic()}
+              aria-label={micActive ? 'Stop speaking' : 'Speak doubt live'}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition ${
+                micActive
+                  ? 'animate-pulse border-rose-300 bg-rose-600 text-white shadow-[0_0_18px_rgba(244,63,94,0.65)]'
+                  : 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+              }`}
+            >
+              {micActive ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </button>
+
+            <input
+              type="text"
+              value={followUpInput}
+              onChange={(e) => setFollowUpInput(e.target.value)}
+              placeholder="Ask a doubt on this board or tap mic to speak..."
+              className="min-w-0 flex-1 rounded-xl border border-purple-400/30 bg-[#0a061d] px-3 py-2 text-xs text-white placeholder-indigo-300/55 focus:border-fuchsia-400 focus:outline-none sm:text-sm"
+            />
+
+            <button
+              type="submit"
+              disabled={!followUpInput.trim()}
+              aria-label="Send whiteboard doubt"
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7c3aed] via-[#a855f7] to-[#ec4899] px-3.5 text-xs font-extrabold text-white shadow-[0_4px_16px_rgba(168,85,247,0.45)] transition hover:brightness-110 disabled:opacity-45"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Ask</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};

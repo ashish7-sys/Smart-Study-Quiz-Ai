@@ -6,6 +6,7 @@ import {
   BookOpen,
   Camera,
   Check,
+  Clock,
   Copy,
   ExternalLink,
   FileQuestion,
@@ -15,10 +16,13 @@ import {
   Loader2,
   Menu,
   MessageSquare,
+  PenTool,
+  Play,
   Plus,
   Search,
   Sparkles,
   Trash2,
+  Video,
   Volume2,
   X,
 } from 'lucide-react';
@@ -37,6 +41,18 @@ import {
 } from '../services/liveVisionClient';
 import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
+import { WhiteboardTutorModal } from './WhiteboardTutorModal';
+import {
+  evaluateWhiteboardAutoTrigger,
+  type SavedWhiteboardSolution,
+  type WhiteboardAutoTriggerReason,
+  type WhiteboardInitialImage,
+} from '../types/whiteboardTutor';
+import {
+  deleteSavedWhiteboardSolution,
+  listSavedWhiteboardSolutions,
+  subscribeSavedWhiteboardSolutions,
+} from '../services/whiteboardSolutionsStore';
 
 interface AiStudyChatViewProps {
   userName: string | null;
@@ -57,6 +73,7 @@ interface AiStudyChatViewProps {
     id: string;
     prompt: string;
     images: CapturedImagePayload[];
+    openWhiteboard?: boolean;
   } | null;
   onConsumePendingHandoff?: () => void;
 }
@@ -99,6 +116,13 @@ function formatChatSessionDate(iso: string): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
+function formatSolutionDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function AiStudyChatView({
   userName,
   messages,
@@ -129,7 +153,19 @@ export function AiStudyChatView({
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyTab, setHistoryTab] = useState<'chats' | 'solutions'>('chats');
   const [historySearch, setHistorySearch] = useState('');
+  const [savedSolutions, setSavedSolutions] = useState<SavedWhiteboardSolution[]>(() =>
+    listSavedWhiteboardSolutions()
+  );
+  const [drawExplainMode, setDrawExplainMode] = useState(false);
+  const [whiteboardState, setWhiteboardState] = useState<{
+    open: boolean;
+    prompt: string;
+    images: WhiteboardInitialImage[];
+    reason: WhiteboardAutoTriggerReason;
+    savedSolution: SavedWhiteboardSolution | null;
+  }>({ open: false, prompt: '', images: [], reason: 'none', savedSolution: null });
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -154,6 +190,13 @@ export function AiStudyChatView({
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending, imageProgressText]);
 
+  useEffect(() => {
+    setSavedSolutions(listSavedWhiteboardSolutions());
+    return subscribeSavedWhiteboardSolutions((next) => {
+      setSavedSolutions(next);
+    });
+  }, []);
+
   // Apply incoming "ASK IN APP" handoff (typed prompt + selected/attached images) directly into composer!
   useEffect(() => {
     if (!pendingHandoff) return;
@@ -162,6 +205,22 @@ export function AiStudyChatView({
 
     setLocalError(null);
     setImageWarning(null);
+    if (pendingHandoff.openWhiteboard) {
+      setWhiteboardState({
+        open: true,
+        prompt:
+          pendingHandoff.prompt ||
+          'Please carefully inspect the attached screen image and explain step-by-step with colorful drawings on the whiteboard.',
+        images: pendingHandoff.images.slice(0, 4).map((img) => ({
+          data: img.data,
+          mimeType: img.mimeType,
+        })),
+        reason: 'toggle_on',
+        savedSolution: null,
+      });
+      onConsumePendingHandoff?.();
+      return;
+    }
     if (pendingHandoff.prompt) {
       setInputText(pendingHandoff.prompt);
     }
@@ -198,12 +257,12 @@ export function AiStudyChatView({
         );
       }
       const selected = allSelected.slice(0, remainingSlots);
-      // Compress in gentle groups of 4 (1024px, JPEG 0.75) to stay memory-safe on mobile
+      // Compress in gentle groups of 4 (1600px, JPEG 0.85) for sharp deep-vision legibility on formulas & diagrams
       const compressed: CapturedImagePayload[] = [];
       for (let i = 0; i < selected.length; i += 4) {
         const chunk = selected.slice(i, i + 4);
         const batchResults = await Promise.all(
-          chunk.map((f) => compressChatImageFile(f, 1024, 0.75))
+          chunk.map((f) => compressChatImageFile(f, 1600, 0.85))
         );
         compressed.push(...batchResults);
       }
@@ -292,6 +351,43 @@ export function AiStudyChatView({
         : translateImageMode && imgCount > 0
           ? `Translate and explain ${imgCount > 1 ? `these ${imgCount} photos` : 'this photo'} clearly`
           : `Analyze ${imgCount > 1 ? `these ${imgCount} photos` : 'this photo'} and explain clearly`);
+
+    // Smart Whiteboard Auto-Trigger for Main App AI Chat (unless user is creating a quiz)
+    const isQuizIntent =
+      shouldForceQuiz ||
+      /\b(create|make|generate|build|prepare|ban[ao]|banao|banwa|taiyar)\b[\s\S]{0,45}\b(quiz|mcq|mcqs|test|mock test|practice test)\b/i.test(
+        displayUserText
+      ) ||
+      /(क्विज़|क्विज|टेस्ट|एमसीक्यू)[\s\S]{0,25}(बनाओ|बनाइए|बनाना|बना\s*दो|तैयार\s*करो)/i.test(
+        displayUserText
+      );
+
+    if (!isQuizIntent) {
+      const recentUserMessages = messages.filter((m) => m.role === 'user').map((m) => m.text);
+      const triggerCheck = evaluateWhiteboardAutoTrigger({
+        toggleOn: drawExplainMode,
+        userPrompt: displayUserText,
+        recentUserMessages,
+      });
+      if (triggerCheck.shouldOpen) {
+        setWhiteboardState({
+          open: true,
+          prompt: displayUserText,
+          images: imagesToSend.slice(0, 4).map((img) => ({
+            data: img.data,
+            mimeType: img.mimeType,
+          })),
+          reason: triggerCheck.reason,
+          savedSolution: null,
+        });
+        setInputText('');
+        setStagedImages([]);
+        if (textareaRef.current) {
+          textareaRef.current.style.height = 'auto';
+        }
+        return;
+      }
+    }
 
     const userMsg: AiChatMessage = {
       id: `chat-u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -392,11 +488,21 @@ export function AiStudyChatView({
         };
         onSetMessages((prev) => [...prev, placeholderMsg]);
 
+        // Always attach up to 4 high-res images directly so the multimodal vision model inspects actual pixels (diagrams, equations, graphs) alongside extracted OCR text!
+        const directVisionImages =
+          fallbackDirectImages.length > 0
+            ? fallbackDirectImages
+            : imagesToSend.slice(0, 4).map((img) => ({
+                mimeType: img.mimeType,
+                data: img.data,
+                label: img.label,
+              }));
+
         try {
           const streamRes = await api.streamAiChat(
             {
               messages: apiMessages,
-              images: fallbackDirectImages,
+              images: directVisionImages,
               extractedImageContext,
               chapterContext: chapterContext ?? undefined,
             },
@@ -529,6 +635,31 @@ export function AiStudyChatView({
     setHistoryOpen(false);
   };
 
+  const handleOpenSavedSolution = (solution: SavedWhiteboardSolution) => {
+    audioRef.current?.pause();
+    setSpeakingId(null);
+    setHistoryOpen(false);
+    const replayImages: WhiteboardInitialImage[] = [];
+    if (solution.imageDataUrl) {
+      const m = solution.imageDataUrl.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) {
+        replayImages.push({ mimeType: m[1], data: m[2] });
+      }
+    }
+    setWhiteboardState({
+      open: true,
+      prompt: solution.question,
+      images: replayImages,
+      reason: 'toggle_on',
+      savedSolution: solution,
+    });
+  };
+
+  const handleDeleteSavedSolution = (solutionId: string) => {
+    deleteSavedWhiteboardSolution(solutionId);
+    setSavedSolutions(listSavedWhiteboardSolutions());
+  };
+
   const filteredSessions = historySearch.trim()
     ? chatSessions.filter((s) => {
         const q = historySearch.trim().toLowerCase();
@@ -538,6 +669,17 @@ export function AiStudyChatView({
         );
       })
     : chatSessions;
+
+  const filteredSolutions = historySearch.trim()
+    ? savedSolutions.filter((sol) => {
+        const q = historySearch.trim().toLowerCase();
+        return (
+          sol.title.toLowerCase().includes(q) ||
+          sol.question.toLowerCase().includes(q) ||
+          (sol.preparedSolution?.finalAnswer || '').toLowerCase().includes(q)
+        );
+      })
+    : savedSolutions;
 
   const displayName = userName?.trim() || 'Student';
 
@@ -596,7 +738,7 @@ export function AiStudyChatView({
         </div>
       </div>
 
-      {/* OLD CHATS HISTORY DRAWER (Gemini / ChatGPT Style) */}
+      {/* OLD CHATS & SAVED SOLUTIONS HISTORY DRAWER (Gemini / ChatGPT Style) */}
       {historyOpen && (
         <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-xs">
           <button
@@ -608,9 +750,15 @@ export function AiStudyChatView({
           <aside className="flex h-full w-full max-w-xs flex-col border-l border-purple-500/30 bg-white shadow-2xl sm:max-w-sm dark:bg-[#0e0a2b]">
             <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3.5 dark:border-purple-500/20">
               <div className="flex items-center gap-2">
-                <MessageSquare className="h-4 w-4 text-purple-600 dark:text-cyan-300" />
+                {historyTab === 'solutions' ? (
+                  <Video className="h-4 w-4 text-fuchsia-600 dark:text-fuchsia-300" />
+                ) : (
+                  <MessageSquare className="h-4 w-4 text-purple-600 dark:text-cyan-300" />
+                )}
                 <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                  Old Chats ({chatSessions.length})
+                  {historyTab === 'solutions'
+                    ? `Solutions (${savedSolutions.length})`
+                    : `Old Chats (${chatSessions.length})`}
                 </h2>
               </div>
               <div className="flex items-center gap-1.5">
@@ -633,7 +781,44 @@ export function AiStudyChatView({
               </div>
             </div>
 
-            {chatSessions.length > 3 && (
+            {/* Chats / Solutions Switcher */}
+            <div className="grid grid-cols-2 gap-1.5 border-b border-slate-200/70 px-3.5 py-2.5 dark:border-purple-500/20">
+              <button
+                type="button"
+                data-testid="aichat-history-chats-btn"
+                onClick={() => setHistoryTab('chats')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-bold transition ${
+                  historyTab === 'chats'
+                    ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-[0_0_12px_rgba(139,92,246,0.4)]'
+                    : 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-purple-400/50 dark:border-purple-500/25 dark:bg-[#171140] dark:text-indigo-200'
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>Chats</span>
+                <span className="rounded-md bg-black/15 px-1.5 py-0.5 text-[10px]">
+                  {chatSessions.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="aichat-history-solutions-btn"
+                onClick={() => setHistoryTab('solutions')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-bold transition ${
+                  historyTab === 'solutions'
+                    ? 'bg-gradient-to-r from-fuchsia-600 via-purple-600 to-cyan-600 text-white shadow-[0_0_14px_rgba(217,70,239,0.45)]'
+                    : 'border border-slate-200 bg-slate-50 text-slate-700 hover:border-fuchsia-400/50 dark:border-purple-500/25 dark:bg-[#171140] dark:text-indigo-200'
+                }`}
+              >
+                <Video className="h-3.5 w-3.5" />
+                <span>Solutions</span>
+                <span className="rounded-md bg-black/15 px-1.5 py-0.5 text-[10px]">
+                  {savedSolutions.length}
+                </span>
+              </button>
+            </div>
+
+            {((historyTab === 'chats' && chatSessions.length > 3) ||
+              (historyTab === 'solutions' && savedSolutions.length > 2)) && (
               <div className="border-b border-slate-200/70 px-3.5 py-2.5 dark:border-purple-500/15">
                 <div className="relative">
                   <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 dark:text-indigo-300/60" />
@@ -641,7 +826,11 @@ export function AiStudyChatView({
                     type="text"
                     value={historySearch}
                     onChange={(e) => setHistorySearch(e.target.value)}
-                    placeholder="Search old chats..."
+                    placeholder={
+                      historyTab === 'solutions'
+                        ? 'Search saved board solutions...'
+                        : 'Search old chats...'
+                    }
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-purple-500 focus:outline-none dark:border-purple-500/30 dark:bg-[#1a1345] dark:text-white dark:placeholder:text-indigo-300/55 dark:focus:border-cyan-400 dark:focus:bg-[#221957] dark:focus:text-white"
                   />
                 </div>
@@ -649,7 +838,83 @@ export function AiStudyChatView({
             )}
 
             <div className="flex-1 overflow-y-auto px-3 py-3">
-              {filteredSessions.length === 0 ? (
+              {historyTab === 'solutions' ? (
+                filteredSolutions.length === 0 ? (
+                  <div
+                    data-testid="aichat-solutions-empty"
+                    className="flex flex-col items-center justify-center py-12 text-center"
+                  >
+                    <Video className="h-8 w-8 text-fuchsia-400/50 dark:text-fuchsia-300/45" />
+                    <p className="mt-2 text-xs font-semibold text-slate-600 dark:text-indigo-200/80">
+                      {savedSolutions.length === 0
+                        ? 'No saved solutions yet'
+                        : 'No matching solutions found'}
+                    </p>
+                    <p className="mt-1 max-w-[230px] text-[11px] text-slate-500 dark:text-indigo-300/60">
+                      Completed Live Whiteboard lessons automatically save here so you can replay them like a video and ask follow-up doubts anytime.
+                    </p>
+                  </div>
+                ) : (
+                  <div data-testid="aichat-solutions-list" className="space-y-2">
+                    {filteredSolutions.map((sol) => {
+                      const stepCount =
+                        sol.preparedSolution?.steps?.length ||
+                        sol.events.filter((ev) => ev.kind === 'draw_command').length;
+                      return (
+                        <div
+                          key={sol.id}
+                          className="group flex items-center gap-2 rounded-2xl border border-purple-500/20 bg-slate-50/90 p-2.5 transition hover:border-fuchsia-400/55 hover:bg-purple-50/70 dark:bg-[#15103d]/90 dark:hover:bg-[#1f1759]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSavedSolution(sol)}
+                            aria-label={`Replay solution ${sol.title}`}
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                          >
+                            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_12px_rgba(168,85,247,0.45)]">
+                              <Play className="ml-0.5 h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                                {sol.title || sol.question}
+                              </p>
+                              <p className="mt-0.5 line-clamp-1 text-[11px] text-slate-600 dark:text-indigo-200/70">
+                                {sol.question}
+                              </p>
+                              <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-slate-500 dark:text-indigo-300/65">
+                                <span className="inline-flex items-center gap-0.5 font-mono font-semibold text-cyan-700 dark:text-cyan-300">
+                                  <Clock className="h-2.5 w-2.5" />
+                                  {formatSolutionDuration(sol.durationMs)}
+                                </span>
+                                {stepCount > 0 && (
+                                  <>
+                                    <span>·</span>
+                                    <span>{stepCount} steps</span>
+                                  </>
+                                )}
+                                <span>·</span>
+                                <span>{formatChatSessionDate(sol.updatedAt || sol.createdAt)}</span>
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSavedSolution(sol.id);
+                            }}
+                            aria-label={`Delete solution ${sol.title}`}
+                            title="Delete solution"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 opacity-80 hover:bg-rose-500/15 hover:text-rose-500 hover:opacity-100 dark:text-indigo-300/60 dark:hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : filteredSessions.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
                   <MessageSquare className="h-8 w-8 text-slate-300 dark:text-purple-400/40" />
                   <p className="mt-2 text-xs font-semibold text-slate-600 dark:text-indigo-200/80">
@@ -1078,9 +1343,29 @@ export function AiStudyChatView({
             </div>
           )}
 
-          {/* Quick Quiz Mode & Optional Translate Image Text Toggle Bar */}
+          {/* Quick Mode Bar ABOVE Main App AI Chat Input: Explain Step by step with drawing + Create Quiz + Translate Image */}
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={drawExplainMode}
+                data-testid="aichat-whiteboard-toggle"
+                onClick={() => setDrawExplainMode((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                  drawExplainMode
+                    ? 'bg-gradient-to-r from-[#7c3aed] via-[#c026d3] to-[#06b6d4] text-white shadow-[0_0_16px_rgba(217,70,239,0.45)]'
+                    : 'border border-purple-400/35 bg-purple-950/10 text-purple-700 hover:border-fuchsia-400 dark:border-purple-400/35 dark:bg-[#171142] dark:text-indigo-100'
+                }`}
+              >
+                <PenTool className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {drawExplainMode
+                    ? 'Explain Step by step with drawing: ON'
+                    : 'Explain Step by step with drawing'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setQuizMode((v) => !v)}
@@ -1130,7 +1415,7 @@ export function AiStudyChatView({
             </div>
 
             {isPreparingImages && (
-              <span className="text-[11px] text-cyan-500">Compressing photos...</span>
+              <span className="text-[11px] text-cyan-500">Preparing high-res photos...</span>
             )}
           </div>
 
@@ -1210,6 +1495,28 @@ export function AiStudyChatView({
           </div>
         </div>
       </div>
+
+      {/* Classroom Smartboard Interactive Whiteboard Tutor Modal */}
+      <WhiteboardTutorModal
+        isOpen={whiteboardState.open}
+        onClose={() =>
+          setWhiteboardState((prev) => ({ ...prev, open: false, savedSolution: null }))
+        }
+        initialPrompt={whiteboardState.prompt}
+        initialImages={whiteboardState.images}
+        triggerReason={whiteboardState.reason}
+        savedSolution={whiteboardState.savedSolution}
+        onSolutionSaved={() => {
+          setSavedSolutions(listSavedWhiteboardSolutions());
+        }}
+        studentContext={{
+          studentName: userName || undefined,
+          classLabel: chapterContext?.classLabel || undefined,
+          boardLabel: chapterContext?.boardName || undefined,
+          subject: chapterContext?.subjectName || undefined,
+          chapter: chapterContext?.chapterName || undefined,
+        }}
+      />
     </div>
   );
 }
