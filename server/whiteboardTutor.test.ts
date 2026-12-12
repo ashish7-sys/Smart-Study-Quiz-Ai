@@ -125,20 +125,33 @@ test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive whe
   );
 });
 
-test('Android HinataAssistActivity and HinataAssistantPlugin preserve draft text, restore focus, and balance braces', () => {
-  const actSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'android-native/HinataAssistActivity.java'),
-    'utf8'
-  );
-  const pluginSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'android-native/HinataAssistantPlugin.java'),
-    'utf8'
-  );
+test('Android HinataAssistActivity and android-native Java sources have no duplicate methods, preserve focus safely, and balance braces', () => {
+  const nativeDir = path.resolve(process.cwd(), 'android-native');
+  const actSrc = fs.readFileSync(path.join(nativeDir, 'HinataAssistActivity.java'), 'utf8');
+  const pluginSrc = fs.readFileSync(path.join(nativeDir, 'HinataAssistantPlugin.java'), 'utf8');
 
   assert.ok(actSrc.includes('sSavedDraftPrompt'), 'Missing sSavedDraftPrompt preservation');
   assert.ok(actSrc.includes('saveDraftPromptBeforeTransition()'), 'Missing draft save before transition');
   assert.ok(actSrc.includes('restoreSavedDraftPromptIfAny()'), 'Missing draft restore after crop');
-  assert.ok(actSrc.includes('focusPromptInputForTyping()'), 'Missing delayed keyboard focus restoration');
+  assert.ok(actSrc.includes('focusPromptInputForTyping()'), 'Missing keyboard focus restoration');
+  assert.ok(actSrc.includes('public void onWindowFocusChanged(boolean hasFocus)'), 'Missing onWindowFocusChanged IME binding');
+  assert.ok(actSrc.includes('pendingInputFocusOnWindowGain'), 'Missing deferred focus restoration on window focus gain');
+  assert.ok(actSrc.includes('imm.restartInput(promptInput)'), 'Missing InputMethodManager.restartInput(promptInput)');
+  assert.ok(
+    actSrc.includes('scrollAnswerToBottomWithoutStealingFocus()'),
+    'Missing focus-safe scrollAnswerToBottomWithoutStealingFocus()'
+  );
+  assert.equal(
+    actSrc.includes('answerScrollView.fullScroll(View.FOCUS_DOWN)'),
+    false,
+    'answerScrollView.fullScroll(View.FOCUS_DOWN) steals focus from promptInput onto selectable TextViews'
+  );
+  const focusMethodDecls = actSrc.match(/private\s+void\s+focusPromptInputForTyping\s*\(\s*\)/g) || [];
+  assert.equal(
+    focusMethodDecls.length,
+    1,
+    `Expected exactly 1 declaration of focusPromptInputForTyping(), found ${focusMethodDecls.length}`
+  );
   assert.ok(
     actSrc.includes('Explain Step by step with drawing'),
     'Missing Explain Step by step with drawing toggle in native overlay'
@@ -146,26 +159,37 @@ test('Android HinataAssistActivity and HinataAssistantPlugin preserve draft text
   assert.ok(pluginSrc.includes('public void requestInputFocus('), 'Missing requestInputFocus plugin method');
   assert.ok(pluginSrc.includes('openWhiteboard'), 'Missing openWhiteboard handoff payload');
 
-  for (const [name, src] of [
-    ['HinataAssistActivity.java', actSrc],
-    ['HinataAssistantPlugin.java', pluginSrc],
-  ]) {
+  const javaFiles = fs
+    .readdirSync(nativeDir)
+    .filter((f) => f.endsWith('.java'))
+    .sort();
+  assert.ok(javaFiles.length > 0, 'Expected Java files in android-native/');
+
+  for (const name of javaFiles) {
+    const src = fs.readFileSync(path.join(nativeDir, name), 'utf8');
     let depth = 0;
     let inStr = false;
     let inChar = false;
     let inLineComment = false;
     let inBlockComment = false;
+    // Strip comments/strings while checking brace balance and tracking top-level class method declarations (depth === 1)
+    let stripped = '';
     for (let i = 0; i < src.length; i += 1) {
       const ch = src[i];
       const next = src[i + 1];
       if (inLineComment) {
-        if (ch === '\n') inLineComment = false;
+        if (ch === '\n') {
+          inLineComment = false;
+          stripped += '\n';
+        }
         continue;
       }
       if (inBlockComment) {
         if (ch === '*' && next === '/') {
           inBlockComment = false;
           i += 1;
+        } else if (ch === '\n') {
+          stripped += '\n';
         }
         continue;
       }
@@ -189,14 +213,57 @@ test('Android HinataAssistActivity and HinataAssistantPlugin preserve draft text
         inStr = true;
       } else if (ch === "'") {
         inChar = true;
-      } else if (ch === '{') {
-        depth += 1;
-      } else if (ch === '}') {
-        depth -= 1;
-        assert.ok(depth >= 0, `Unmatched closing brace in ${name}`);
+      } else {
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          assert.ok(depth >= 0, `Unmatched closing brace in ${name}`);
+        }
+        stripped += ch;
       }
     }
     assert.equal(depth, 0, `Unbalanced braces in ${name} (final depth: ${depth})`);
+
+    // Scan top-level class scope (brace depth === 1) for duplicate method signatures
+    const seenTopLevelMethods = new Map<string, number>();
+    let lineDepth = 0;
+    const lines = stripped.split('\n');
+    const methodRe =
+      /^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|native)\s+)+(?:<[^>]+>\s+)?[\w.$<>\[\]]+\s+([a-zA-Z_$][\w$]*)\s*\(([^)]*)\)\s*(?:throws\s+[\w.,\s]+)?\{/;
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      if (lineDepth === 1) {
+        const m = line.match(methodRe);
+        if (m) {
+          const methodName = m[1];
+          const paramsNorm = m[2]
+            .split(',')
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => {
+              // Strip annotations & final & parameter name, keep erased type
+              const cleaned = p
+                .replace(/@\w+(?:\([^)]*\))?\s*/g, '')
+                .replace(/\bfinal\s+/g, '')
+                .trim();
+              const parts = cleaned.split(/\s+/);
+              return parts.length > 1 ? parts.slice(0, -1).join(' ') : cleaned;
+            })
+            .join(',');
+          const sig = `${methodName}(${paramsNorm})`;
+          assert.equal(
+            seenTopLevelMethods.has(sig),
+            false,
+            `Duplicate method ${sig} in ${name} at line ${idx + 1} (first declared at line ${seenTopLevelMethods.get(sig)})`
+          );
+          seenTopLevelMethods.set(sig, idx + 1);
+        }
+      }
+      for (const c of line) {
+        if (c === '{') lineDepth += 1;
+        else if (c === '}') lineDepth -= 1;
+      }
+    }
   }
 });
 

@@ -283,7 +283,9 @@ public class HinataAssistActivity extends Activity {
     private boolean isPickingGalleryImage = false;
     private boolean wasAnswerCardVisible = false;
     private int currentImeBottomInset = 0;
+    private int rawWindowImeBottomInset = 0;
     private int currentSystemBottomInset = 0;
+    private boolean pendingInputFocusOnWindowGain = false;
 
     // Action pill selected state (turns selected pill vibrant Neon Purple!)
     private static final int ACTION_MODE_NONE = 0;
@@ -578,6 +580,22 @@ public class HinataAssistActivity extends Activity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus || isFinishing() || isDestroyed()) return;
+        try {
+            getWindow().clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            );
+        } catch (Throwable ignored) {}
+        if (pendingInputFocusOnWindowGain && !isSelectingOnScreen && !sRequestInFlight) {
+            pendingInputFocusOnWindowGain = false;
+            mainHandler.post(this::focusPromptInputForTyping);
+        }
+    }
+
+    @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (isSelectingOnScreen) {
@@ -594,6 +612,7 @@ public class HinataAssistActivity extends Activity {
     }
 
     private void hideSoftKeyboard() {
+        pendingInputFocusOnWindowGain = false;
         try {
             if (promptInput != null) {
                 promptInput.clearFocus();
@@ -632,8 +651,15 @@ public class HinataAssistActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * Ensures tapping the text box or returning from "Select from Screen" / Gallery ALWAYS
+     * focuses promptInput and binds an active IME InputConnection cleanly without focus loss.
+     */
     private void focusPromptInputForTyping() {
-        if (isFinishing() || isDestroyed() || isSelectingOnScreen || promptInput == null) return;
+        if (isFinishing() || isDestroyed() || promptInput == null) return;
+        if (isSelectingOnScreen) {
+            exitScreenSelectionMode();
+        }
         try {
             getWindow().clearFlags(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -645,6 +671,10 @@ public class HinataAssistActivity extends Activity {
             );
         } catch (Throwable ignored) {}
         try {
+            View currentFocused = getCurrentFocus();
+            if (currentFocused != null && currentFocused != promptInput) {
+                currentFocused.clearFocus();
+            }
             promptInput.setEnabled(true);
             promptInput.setFocusable(true);
             promptInput.setFocusableInTouchMode(true);
@@ -654,11 +684,56 @@ public class HinataAssistActivity extends Activity {
             if (promptInput.getText() != null) {
                 promptInput.setSelection(promptInput.getText().length());
             }
+            if (!hasWindowFocus()) {
+                pendingInputFocusOnWindowGain = true;
+            }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
+                imm.restartInput(promptInput);
                 imm.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT);
             }
         } catch (Throwable ignored) {}
+
+        promptInput.postDelayed(() -> {
+            try {
+                if (promptInput != null && !isFinishing() && !isDestroyed()
+                    && !isSelectingOnScreen && !sRequestInFlight) {
+                    if (!promptInput.hasFocus()) {
+                        View focusedNow = getCurrentFocus();
+                        if (focusedNow != null && focusedNow != promptInput) {
+                            focusedNow.clearFocus();
+                        }
+                        promptInput.requestFocus();
+                        promptInput.requestFocusFromTouch();
+                        if (promptInput.getText() != null) {
+                            promptInput.setSelection(promptInput.getText().length());
+                        }
+                    }
+                    if (!hasWindowFocus()) {
+                        pendingInputFocusOnWindowGain = true;
+                        return;
+                    }
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(promptInput, 0);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, 85L);
+    }
+
+    /**
+     * Scrolls the answer sheet to the bottom WITHOUT calling ScrollView.fullScroll(FOCUS_DOWN),
+     * because fullScroll() steals keyboard focus onto selectable message TextViews inside the list.
+     */
+    private void scrollAnswerToBottomWithoutStealingFocus() {
+        if (answerScrollView == null || answerMessagesList == null) return;
+        answerScrollView.post(() -> {
+            if (answerScrollView == null || answerMessagesList == null) return;
+            int contentBottom = answerMessagesList.getBottom() + answerScrollView.getPaddingBottom();
+            int maxScrollY = Math.max(0, contentBottom - answerScrollView.getHeight());
+            answerScrollView.scrollTo(0, maxScrollY);
+        });
     }
 
     private void updateSheetHeightForCurrentViewport() {
@@ -722,6 +797,11 @@ public class HinataAssistActivity extends Activity {
             if (croppedB64 != null && !croppedB64.isEmpty()) {
                 attachCroppedBase64(croppedB64);
             }
+            // Prevent updateChromeVisibility() from calling hideSoftKeyboard() when returning to an existing chat
+            synchronized (sSessionTurns) {
+                wasAnswerCardVisible = !sSessionTurns.isEmpty();
+            }
+            pendingInputFocusOnWindowGain = true;
             renderSessionTurns();
             refreshCroppedChipFromState();
             restoreSavedDraftPromptIfAny();
@@ -771,51 +851,6 @@ public class HinataAssistActivity extends Activity {
             exitScreenSelectionMode();
         }
         playPopupEntranceAnimation();
-    }
-
-    /**
-     * Ensures tapping the text box ALWAYS focuses promptInput and opens the soft keyboard cleanly,
-     * especially right after using "Select from Screen" or attaching images.
-     */
-    private void focusPromptInputForTyping() {
-        if (isSelectingOnScreen) {
-            exitScreenSelectionMode();
-        }
-        try {
-            getWindow().clearFlags(
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-            );
-            getWindow().setSoftInputMode(
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
-                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-            );
-        } catch (Throwable ignored) {}
-
-        if (promptInput == null) return;
-        promptInput.setEnabled(true);
-        promptInput.setFocusable(true);
-        promptInput.setFocusableInTouchMode(true);
-        promptInput.requestFocus();
-
-        try {
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT);
-            }
-        } catch (Throwable ignored) {}
-
-        promptInput.postDelayed(() -> {
-            try {
-                if (promptInput != null && !isFinishing() && !isDestroyed()) {
-                    promptInput.requestFocus();
-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (imm != null) {
-                        imm.showSoftInput(promptInput, 0);
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }, 75L);
     }
 
     private void buildOverlayUi() {
@@ -1054,6 +1089,9 @@ public class HinataAssistActivity extends Activity {
 
         answerScrollView = new ScrollView(this);
         answerScrollView.setVerticalScrollBarEnabled(false);
+        answerScrollView.setFocusable(false);
+        answerScrollView.setFocusableInTouchMode(false);
+        answerScrollView.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         answerMessagesList = new LinearLayout(this);
         answerMessagesList.setOrientation(LinearLayout.VERTICAL);
         answerMessagesList.setPadding(0, 0, 0, dp(42));
@@ -1375,11 +1413,20 @@ public class HinataAssistActivity extends Activity {
         promptInput.setPadding(dp(6), dp(6), dp(6), dp(6));
         promptInput.setOnClickListener(v -> focusPromptInputForTyping());
         promptInput.setOnTouchListener((v, event) -> {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && isSelectingOnScreen) {
-                exitScreenSelectionMode();
-            }
-            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                focusPromptInputForTyping();
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                if (isSelectingOnScreen) {
+                    exitScreenSelectionMode();
+                }
+                try {
+                    getWindow().clearFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                    );
+                    View currentFocused = getCurrentFocus();
+                    if (currentFocused != null && currentFocused != promptInput) {
+                        currentFocused.clearFocus();
+                    }
+                } catch (Throwable ignored) {}
             }
             return false;
         });
@@ -1435,7 +1482,7 @@ public class HinataAssistActivity extends Activity {
             Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
             Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
             currentSystemBottomInset = sysBars.bottom;
-            currentImeBottomInset = ime.bottom;
+            rawWindowImeBottomInset = ime.bottom;
             applyKeyboardAndSystemInsets();
             return windowInsets;
         });
@@ -1476,7 +1523,8 @@ public class HinataAssistActivity extends Activity {
             }
         } catch (Throwable ignored) {}
 
-        int detectedImePx = Math.max(currentImeBottomInset, visibleFrameGap);
+        int detectedImePx = Math.max(rawWindowImeBottomInset, visibleFrameGap);
+        currentImeBottomInset = detectedImePx;
         // Check if OS already shrunk rootLayout to fit above keyboard (avoid double padding!)
         int osShrinkPx = (rootH > 0 && screenH > rootH) ? (screenH - rootH) : 0;
         int effectiveKeyboardPad;
@@ -1496,15 +1544,14 @@ public class HinataAssistActivity extends Activity {
             bottomColumn.setPadding(dp(10), dp(8), dp(10), finalBottomPad);
         }
 
-        // Keep effective IME height synced for sheet height calculation
+        // Keep effective IME height synced for sheet height calculation without stealing EditText focus
         if (detectedImePx != lastKnownKeyboardInsetPx) {
             boolean justOpened = detectedImePx > dp(80) && lastKnownKeyboardInsetPx <= dp(80);
             lastKnownKeyboardInsetPx = detectedImePx;
-            currentImeBottomInset = Math.max(currentImeBottomInset, detectedImePx);
             updateSheetHeightForCurrentViewport();
             if (justOpened && answerScrollView != null && answerCardContainer != null
                 && answerCardContainer.getVisibility() == View.VISIBLE) {
-                answerScrollView.post(() -> answerScrollView.fullScroll(View.FOCUS_DOWN));
+                scrollAnswerToBottomWithoutStealingFocus();
             }
         } else {
             updateSheetHeightForCurrentViewport();
@@ -1946,6 +1993,7 @@ public class HinataAssistActivity extends Activity {
             return;
         }
         try {
+            saveDraftPromptBeforeTransition();
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
         } catch (Throwable ignored) {}
     }
@@ -1961,6 +2009,7 @@ public class HinataAssistActivity extends Activity {
             return;
         }
         try {
+            saveDraftPromptBeforeTransition();
             isPickingGalleryImage = true;
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
@@ -2043,7 +2092,10 @@ public class HinataAssistActivity extends Activity {
                 if (addedCount > 0) {
                     exitScreenSelectionMode();
                     refreshCroppedChipFromState();
+                    restoreSavedDraftPromptIfAny();
                     startBackgroundPreExtractionForStagedImages();
+                    pendingInputFocusOnWindowGain = true;
+                    mainHandler.postDelayed(this::focusPromptInputForTyping, 160L);
                     int totalNow = getStagedImagesSnapshot().size();
                     Toast.makeText(
                         this,
@@ -2051,8 +2103,13 @@ public class HinataAssistActivity extends Activity {
                         Toast.LENGTH_SHORT
                     ).show();
                 } else if (!pickedUris.isEmpty()) {
+                    restoreSavedDraftPromptIfAny();
                     Toast.makeText(this, "Maximum 10 images limit reached or could not read image.", Toast.LENGTH_SHORT).show();
+                } else {
+                    restoreSavedDraftPromptIfAny();
                 }
+            } else {
+                restoreSavedDraftPromptIfAny();
             }
             return;
         }
@@ -2706,7 +2763,7 @@ public class HinataAssistActivity extends Activity {
             answerMessagesList.addView(row);
         }
 
-        answerScrollView.post(() -> answerScrollView.fullScroll(View.FOCUS_DOWN));
+        scrollAnswerToBottomWithoutStealingFocus();
         updateChromeVisibility();
     }
 
@@ -3086,7 +3143,7 @@ public class HinataAssistActivity extends Activity {
             answerMessagesList.addView(activeLiveTranscriptView);
         }
         activeLiveTranscriptView.setText(formatRichAiSpannable(liveTranscriptBuilder.toString()));
-        answerScrollView.post(() -> answerScrollView.fullScroll(View.FOCUS_DOWN));
+        scrollAnswerToBottomWithoutStealingFocus();
     }
 
     private void finalizeLiveTranscriptTurn() {
