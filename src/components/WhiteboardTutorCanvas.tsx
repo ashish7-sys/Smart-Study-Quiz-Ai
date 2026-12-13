@@ -1,9 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Image as ImageIcon, Loader2, Sparkles, X } from 'lucide-react';
+import { ArrowDown, Contrast, Image as ImageIcon, Loader2, Sparkles, X, ZoomIn } from 'lucide-react';
 import { autoHighlightQuestionForBoard, WhiteboardMathText } from './WhiteboardMathText';
+import {
+  buildLiveNotebookLines,
+  computeVoiceSyncedHighlights,
+  parseSolutionToRichBlocks,
+  type LiveNotebookLine,
+  type SolutionBlock,
+} from '../utils/whiteboardSync';
+import {
+  cropAndEnhanceDiagramFromImage,
+  type EnhancedDiagramResult,
+} from '../utils/diagramImageProcessor';
 import type {
   DrawShapeCommand,
   DrawTriangleCommand,
+  HighlightAnnotationStyle,
   HighlightElementCommand,
   WhiteboardDrawCommand,
   WhiteboardPreparedSolution,
@@ -257,17 +269,83 @@ function buildRightAngleSquarePath(cmd: DrawTriangleCommand): string | null {
   return `M ${v.x + ux} ${v.y + uy} L ${v.x + ux + vx} ${v.y + uy + vy} L ${v.x + vx} ${v.y + vy}`;
 }
 
+/**
+ * Generates animated hand-drawn SVG focus annotation paths for `underline` and oval `circle` (ghera).
+ */
+export function buildFocusAnnotationPath(
+  style: HighlightAnnotationStyle,
+  bounds: { x: number; y: number; w: number; h: number }
+): string {
+  const { x, y, w, h } = bounds;
+  if (style === 'underline') {
+    const yLine = y + h + 5;
+    const midX = x + w / 2;
+    return `M ${x - 4} ${yLine} Q ${midX} ${yLine + 5} ${x + w + 4} ${yLine - 1}`;
+  }
+  if (style === 'circle') {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const rx = Math.max(24, w / 2 + 14);
+    const ry = Math.max(16, h / 2 + 10);
+    return `M ${cx - rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx + rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx - rx} ${cy}`;
+  }
+  return `M ${x - 6} ${y - 6} L ${x + w + 6} ${y - 6} L ${x + w + 6} ${y + h + 6} L ${x - 6} ${y + h + 6} Z`;
+}
+
+const GENERIC_IMAGE_PLACEHOLDER_RE =
+  /^(analyze this photo|solve the question shown|please carefully inspect the attached|analyze selected image|analyze \d+ attached images)/i;
+
+const SOLUTION_ACCENT_STYLES: Record<
+  NonNullable<SolutionBlock['accent']>,
+  { heading: string; dot: string; border: string; bg: string }
+> = {
+  cyan: {
+    heading: 'text-cyan-300',
+    dot: 'bg-cyan-400',
+    border: 'border-cyan-400/25',
+    bg: 'bg-cyan-500/10',
+  },
+  amber: {
+    heading: 'text-amber-300',
+    dot: 'bg-amber-400',
+    border: 'border-amber-400/25',
+    bg: 'bg-amber-500/10',
+  },
+  pink: {
+    heading: 'text-pink-300',
+    dot: 'bg-pink-400',
+    border: 'border-pink-400/25',
+    bg: 'bg-pink-500/10',
+  },
+  violet: {
+    heading: 'text-violet-300',
+    dot: 'bg-violet-400',
+    border: 'border-violet-400/25',
+    bg: 'bg-violet-500/10',
+  },
+  emerald: {
+    heading: 'text-emerald-300',
+    dot: 'bg-emerald-400',
+    border: 'border-emerald-400/35',
+    bg: 'bg-emerald-500/12',
+  },
+};
+
 export interface WhiteboardTutorCanvasProps {
   commands: WhiteboardDrawCommand[];
   viewMode: WhiteboardViewMode;
   questionText: string;
   highlightedQuestion?: string;
+  subjectTag?: string;
   questionImageUrl?: string | null;
   preparedSolution?: WhiteboardPreparedSolution | null;
   isPreparingSolution?: boolean;
   isLiveDrawing?: boolean;
   isScrubbing?: boolean;
   replaySeed?: number;
+  isSpeaking?: boolean;
+  assistantSpeechText?: string;
+  recentSpeechChunk?: string;
 }
 
 export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
@@ -275,32 +353,62 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
   viewMode,
   questionText,
   highlightedQuestion,
+  subjectTag,
   questionImageUrl,
   preparedSolution,
   isPreparingSolution = false,
   isLiveDrawing = false,
   isScrubbing = false,
   replaySeed = 0,
+  isSpeaking = false,
+  assistantSpeechText = '',
+  recentSpeechChunk = '',
 }) => {
   const [zoomedImg, setZoomedImg] = useState(false);
+  const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [diagramContrastMode, setDiagramContrastMode] = useState<'chalk' | 'original'>('chalk');
+  const [enhancedDiagram, setEnhancedDiagram] = useState<EnhancedDiagramResult | null>(null);
+  const [isCroppingDiagram, setIsCroppingDiagram] = useState(false);
   const boardScrollRef = useRef<HTMLDivElement | null>(null);
 
-  const { diagramCommands, boardNotes, formulaSteps, highlightBadges } = useMemo(() => {
-    const diagrams: Array<DrawTriangleCommand | DrawShapeCommand | WriteTextCommand | HighlightElementCommand> = [];
-    const notes: WriteTextCommand[] = [];
-    const steps: WriteFormulaStepCommand[] = [];
-    const badges: HighlightElementCommand[] = [];
+  const hasVoiceActivity = Boolean(
+    isSpeaking || assistantSpeechText.trim() || recentSpeechChunk.trim()
+  );
 
-    let hasGeometricDiagram = false;
+  const {
+    diagramCommands,
+    formulaSteps,
+    highlightCommands,
+    hasGeometricDiagram,
+    commandExtractedQuestion,
+    commandSubjectTag,
+    commandDiagramBox,
+  } = useMemo(() => {
+    const diagrams: Array<
+      DrawTriangleCommand | DrawShapeCommand | WriteTextCommand | HighlightElementCommand
+    > = [];
+    const steps: WriteFormulaStepCommand[] = [];
+    const highlights: HighlightElementCommand[] = [];
+    let cmdQ = '';
+    let cmdSubj = '';
+    let cmdBox: [number, number, number, number] | null = null;
+
+    let hasGeom = false;
     for (const cmd of commands) {
       if (cmd.type === 'draw_triangle' || cmd.type === 'draw_shape') {
-        hasGeometricDiagram = true;
+        hasGeom = true;
         break;
       }
     }
 
     for (const cmd of commands) {
       if (cmd.type === 'clear_board') continue;
+      if (cmd.type === 'set_question_text') {
+        if (cmd.questionText?.trim()) cmdQ = cmd.questionText.trim();
+        if (cmd.subjectTag?.trim()) cmdSubj = cmd.subjectTag.trim();
+        if (cmd.diagramBox && cmd.diagramBox.length === 4) cmdBox = cmd.diagramBox;
+        continue;
+      }
       if (cmd.type === 'write_formula_step') {
         const existingIdx = steps.findIndex((s) => s.stepNumber === cmd.stepNumber);
         if (existingIdx >= 0) {
@@ -311,48 +419,186 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
       } else if (cmd.type === 'draw_triangle' || cmd.type === 'draw_shape') {
         diagrams.push(cmd);
       } else if (cmd.type === 'write_text') {
-        if (hasGeometricDiagram) {
+        if (hasGeom) {
           diagrams.push(cmd);
-        } else {
-          // Pure text/equation call when no geometric diagram exists -> render cleanly with real stacked fractions!
-          notes.push(cmd);
         }
       } else if (cmd.type === 'highlight_element') {
-        if (hasGeometricDiagram) {
+        highlights.push(cmd);
+        const tid = (cmd.targetId || '').trim().toLowerCase();
+        if (
+          hasGeom &&
+          (cmd.x !== undefined ||
+            cmd.y !== undefined ||
+            (!tid.startsWith('step') && !tid.startsWith('line')))
+        ) {
           diagrams.push(cmd);
-        }
-        if (cmd.label) {
-          badges.push(cmd);
         }
       }
     }
     steps.sort((a, b) => a.stepNumber - b.stepNumber);
     return {
-      diagramCommands: hasGeometricDiagram ? diagrams : [],
-      boardNotes: notes,
+      diagramCommands: hasGeom ? diagrams : [],
       formulaSteps: steps,
-      highlightBadges: badges,
+      highlightCommands: highlights,
+      hasGeometricDiagram: hasGeom,
+      commandExtractedQuestion: cmdQ,
+      commandSubjectTag: cmdSubj,
+      commandDiagramBox: cmdBox,
     };
   }, [commands]);
 
-  // Gently scroll the classroom board downward only when a new live step is added (never during scrubbing)
+  const effectiveDiagramBox = commandDiagramBox || preparedSolution?.diagramBox || null;
+  const diagramBoxKey = effectiveDiagramBox ? effectiveDiagramBox.join(',') : '';
+  const shouldDisplayPhotoDiagram = Boolean(
+    questionImageUrl && (effectiveDiagramBox || preparedSolution?.needsDiagram)
+  );
+
+  // Crop & high-contrast chalk-enhance the actual diagram figure from the attached photo so its edges NEVER blend into the dark board!
   useEffect(() => {
-    if (viewMode === 'live' && !isScrubbing && formulaSteps.length > 0 && boardScrollRef.current) {
+    if (!questionImageUrl || !shouldDisplayPhotoDiagram) {
+      setEnhancedDiagram(null);
+      setIsCroppingDiagram(false);
+      return;
+    }
+    let cancelled = false;
+    setIsCroppingDiagram(true);
+    void cropAndEnhanceDiagramFromImage(questionImageUrl, effectiveDiagramBox)
+      .then((res) => {
+        if (cancelled) return;
+        setEnhancedDiagram(res);
+      })
+      .finally(() => {
+        if (!cancelled) setIsCroppingDiagram(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [questionImageUrl, shouldDisplayPhotoDiagram, diagramBoxKey]);
+
+  // Fallback diagram from preparedSolution (ONLY when no photo diagram is shown — never render ugly 2-line SVGs over real photos!)
+  const effectiveDiagramCommands = useMemo(() => {
+    if (shouldDisplayPhotoDiagram || (questionImageUrl && isPreparingSolution)) return [];
+    if (diagramCommands.length > 0) return diagramCommands;
+    const preparedDiagrams = preparedSolution?.diagramCommands;
+    if (!preparedDiagrams || preparedDiagrams.length === 0) return [];
+    const filtered: Array<
+      DrawTriangleCommand | DrawShapeCommand | WriteTextCommand | HighlightElementCommand
+    > = [];
+    for (const cmd of preparedDiagrams) {
+      if (
+        cmd.type === 'draw_triangle' ||
+        cmd.type === 'draw_shape' ||
+        cmd.type === 'write_text'
+      ) {
+        filtered.push(cmd);
+      }
+    }
+    return filtered;
+  }, [
+    shouldDisplayPhotoDiagram,
+    questionImageUrl,
+    isPreparingSolution,
+    diagramCommands,
+    preparedSolution?.diagramCommands,
+  ]);
+
+  // Natural notebook lines for Live Solution (never boxed rectangle cards!)
+  const liveNotebookLines = useMemo<LiveNotebookLine[]>(() => {
+    const fromLive = buildLiveNotebookLines(commands, hasGeometricDiagram);
+    if (fromLive.length > 0) return fromLive;
+    if (!isLiveDrawing && preparedSolution?.liveBoardLines && preparedSolution.liveBoardLines.length > 0) {
+      return preparedSolution.liveBoardLines
+        .filter((l) => Boolean(l.text?.trim()))
+        .map((l, idx) => {
+          const id = (l.id || `line-${idx + 1}`).trim().toLowerCase();
+          return {
+            id,
+            aliasIds: [id, `line-${idx + 1}`, `step-${idx + 1}`, String(idx + 1)],
+            kind: l.kind || 'text',
+            text: l.text.trim(),
+            color: l.color,
+            speakKeywords: l.speakKeywords,
+          };
+        });
+    }
+    return [];
+  }, [commands, hasGeometricDiagram, isLiveDrawing, preparedSolution?.liveBoardLines]);
+
+  // Strict voice-synchronized highlights: guaranteed empty before teacher speaks!
+  const voiceHighlights = useMemo(
+    () =>
+      computeVoiceSyncedHighlights({
+        lines: liveNotebookLines,
+        highlightCommands,
+        assistantSpeechText,
+        recentSpeechChunk,
+        isSpeaking,
+        isReplayMode: isScrubbing,
+      }),
+    [
+      liveNotebookLines,
+      highlightCommands,
+      assistantSpeechText,
+      recentSpeechChunk,
+      isSpeaking,
+      isScrubbing,
+    ]
+  );
+
+  const handleBoardScroll = () => {
+    const el = boardScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setUserScrolledUp(distFromBottom > 90);
+  };
+
+  // Reset scroll to top when switching into Steps or Solution so the user sees the top of the tab immediately
+  useEffect(() => {
+    if (viewMode === 'steps' || viewMode === 'solution') {
+      setUserScrolledUp(false);
+      boardScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [viewMode]);
+
+  // Smooth notebook auto-scroll downward following the live pen unless user manually scrolled up
+  useEffect(() => {
+    if (viewMode === 'live' && !isScrubbing && !userScrolledUp && boardScrollRef.current) {
       const el = boardScrollRef.current;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     }
-  }, [formulaSteps.length, boardNotes.length, viewMode, isScrubbing]);
+  }, [liveNotebookLines.length, effectiveDiagramCommands.length, viewMode, isScrubbing, userScrolledUp]);
+
+  const effectiveSubjectTag =
+    commandSubjectTag || subjectTag || preparedSolution?.subjectTag || '';
 
   const effectiveHighlightedQuestion = useMemo(() => {
-    const raw = (highlightedQuestion || preparedSolution?.highlightedQuestion || questionText || '').trim();
-    if (!raw) return '';
-    return autoHighlightQuestionForBoard(raw);
-  }, [highlightedQuestion, preparedSolution?.highlightedQuestion, questionText]);
+    const candidates = [
+      commandExtractedQuestion,
+      highlightedQuestion,
+      preparedSolution?.highlightedQuestion,
+      preparedSolution?.extractedQuestion,
+      questionText,
+    ];
+    for (const c of candidates) {
+      const cleaned = (c || '').trim();
+      if (cleaned && !GENERIC_IMAGE_PLACEHOLDER_RE.test(cleaned)) {
+        return autoHighlightQuestionForBoard(cleaned);
+      }
+    }
+    return '';
+  }, [
+    commandExtractedQuestion,
+    highlightedQuestion,
+    preparedSolution?.highlightedQuestion,
+    preparedSolution?.extractedQuestion,
+    questionText,
+  ]);
 
-  // Decide smart image alignment (left if question is short/image-only, right side when text is longer)
-  const imageOnRight = effectiveHighlightedQuestion.length >= 24;
+  const isExtractingImageQuestion = Boolean(
+    questionImageUrl && !effectiveHighlightedQuestion && (isPreparingSolution || isLiveDrawing)
+  );
 
-  // Steps list used in `steps` and `solution` modes (pre-made first, seamlessly supplemented by live steps)
+  // Structured Steps list for the dedicated `Steps` tab ONLY
   const effectiveSteps = useMemo(() => {
     if (preparedSolution?.steps && preparedSolution.steps.length > 0) {
       return preparedSolution.steps;
@@ -366,12 +612,26 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     }));
   }, [preparedSolution, formulaSteps]);
 
+  // Direct, color-coded AI-chat answer blocks for the dedicated `Solution` tab ONLY
+  const solutionBlocks = useMemo(
+    () => parseSolutionToRichBlocks(preparedSolution?.fullSolutionMarkdown || '', preparedSolution),
+    [preparedSolution]
+  );
+
+  const hasConclusionInSolution = useMemo(
+    () => solutionBlocks.some((b) => b.kind === 'conclusion'),
+    [solutionBlocks]
+  );
+
   const hasLiveBoardContent =
-    diagramCommands.length > 0 || boardNotes.length > 0 || formulaSteps.length > 0 || highlightBadges.length > 0;
+    shouldDisplayPhotoDiagram ||
+    effectiveDiagramCommands.length > 0 ||
+    liveNotebookLines.length > 0;
 
   return (
     <div
       ref={boardScrollRef}
+      onScroll={handleBoardScroll}
       data-testid="whiteboard-classroom-surface"
       className="relative flex h-full w-full flex-col overflow-y-auto overscroll-y-contain rounded-2xl border border-purple-400/25 bg-[radial-gradient(circle_at_15%_10%,rgba(124,58,237,0.18),transparent_42%),radial-gradient(circle_at_85%_90%,rgba(56,189,248,0.12),transparent_42%),linear-gradient(160deg,#120b34_0%,#0b0722_52%,#060414_100%)] p-3 shadow-[inset_0_0_48px_rgba(124,58,237,0.16)] sm:p-4"
       style={{
@@ -381,70 +641,143 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
       }}
     >
       {/* ================================================================== */}
-      {/* TOP CLASSROOM ZONE: PINNED QUESTION + SMART LEFT/RIGHT IMAGE       */}
+      {/* TOP CLASSROOM ZONE: CLEAN EXTRACTED QUESTION HEADER                */}
       {/* ================================================================== */}
-      {(effectiveHighlightedQuestion || questionImageUrl) && (
+      {(effectiveHighlightedQuestion || isExtractingImageQuestion || questionImageUrl) && (
         <div
           data-testid="whiteboard-question-header"
-          className="mb-3 shrink-0 rounded-2xl border border-fuchsia-400/30 bg-[#170f42]/88 px-3.5 py-2.5 shadow-[0_6px_22px_rgba(5,2,18,0.55)]"
+          className="mb-3 shrink-0 rounded-2xl border border-fuchsia-400/25 bg-[#170f42]/90 px-3.5 py-2.5 shadow-[0_6px_22px_rgba(5,2,18,0.5)]"
         >
-          <div
-            className={`flex flex-col gap-2.5 sm:flex-row sm:items-start ${
-              imageOnRight ? 'sm:flex-row' : 'sm:flex-row-reverse'
-            }`}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="mb-1 flex items-center gap-2">
-                <span className="rounded-md border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-black tracking-wider text-amber-300 uppercase">
-                  Question
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-md border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-black tracking-wider text-amber-300 uppercase">
+                Question
+              </span>
+              {effectiveSubjectTag && (
+                <span className="rounded-md border border-cyan-400/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-cyan-200">
+                  {effectiveSubjectTag}
                 </span>
-                {viewMode === 'steps' && (
-                  <span className="rounded-md border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-cyan-200">
-                    Pre-made Steps (Live Paused)
-                  </span>
-                )}
-                {viewMode === 'solution' && (
-                  <span className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-200">
-                    Complete Solution (Live Paused)
-                  </span>
-                )}
-              </div>
-              {effectiveHighlightedQuestion && (
-                <div className="text-sm font-bold text-white sm:text-[15px]">
-                  <WhiteboardMathText text={effectiveHighlightedQuestion} />
-                </div>
               )}
             </div>
 
             {questionImageUrl && (
               <button
                 type="button"
+                data-testid="whiteboard-view-photo-btn"
                 onClick={() => setZoomedImg(true)}
-                title="Tap to zoom question image"
-                className="group relative shrink-0 overflow-hidden rounded-xl border border-cyan-400/45 bg-[#09051a] transition hover:border-fuchsia-400"
+                title="View attached photo"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-extrabold text-cyan-200 transition hover:bg-cyan-500/25"
               >
-                <img
-                  src={questionImageUrl}
-                  alt="Question reference"
-                  className="h-20 w-28 object-cover sm:h-24 sm:w-36"
-                />
-                <span className="absolute right-1 bottom-1 inline-flex items-center gap-0.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold text-cyan-200">
-                  <ImageIcon className="h-2.5 w-2.5" />
-                  Zoom
-                </span>
+                <ImageIcon className="h-3 w-3" />
+                Photo
               </button>
             )}
           </div>
+
+          {effectiveHighlightedQuestion ? (
+            <div className="whitespace-pre-wrap text-sm font-bold leading-relaxed text-white sm:text-[15px]">
+              <WhiteboardMathText text={effectiveHighlightedQuestion} />
+            </div>
+          ) : isExtractingImageQuestion ? (
+            <div className="flex items-center gap-2 py-1 text-xs font-semibold text-indigo-200/85">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+              <span>Reading question &amp; diagram from image...</span>
+            </div>
+          ) : (
+            <div className="text-xs font-semibold text-indigo-200/80">
+              Question attached as photo (tap Photo above to preview).
+            </div>
+          )}
         </div>
       )}
 
       {/* ================================================================== */}
-      {/* VIEW MODE 1: LIVE CLASSROOM SMARTBOARD (DIAGRAM + CONTINUOUS FLOW) */}
+      {/* VIEW MODE 1: LIVE SOLUTION (NATURAL NOTEBOOK FLOW + VOICE MARKS)   */}
       {/* ================================================================== */}
       {viewMode === 'live' && (
         <div className="flex flex-1 flex-col gap-3">
-          {/* Persistent Diagram Area — NEVER cleared when moving Step 1 -> Step 2 -> Step 3 */}
-          {diagramCommands.length > 0 && (
+          {/* Cropped High-Contrast Photo Diagram Area (real textbook/question figure — edges enhanced so NEVER dark-on-dark!) */}
+          {shouldDisplayPhotoDiagram && (
+            <div
+              data-testid="whiteboard-photo-diagram"
+              className="relative w-full shrink-0 overflow-hidden rounded-2xl border border-cyan-400/35 bg-[#0a0620]/95 p-2.5 shadow-[inset_0_0_28px_rgba(56,189,248,0.12)] sm:p-3"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-md border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-black tracking-wider text-cyan-200 uppercase">
+                    Diagram
+                  </span>
+                  <span className="text-[10px] font-semibold text-indigo-200/70">
+                    {diagramContrastMode === 'chalk' ? 'High-Contrast Chalk' : 'Original Light'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="whiteboard-diagram-contrast-toggle"
+                    onClick={() =>
+                      setDiagramContrastMode((m) => (m === 'chalk' ? 'original' : 'chalk'))
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-purple-400/35 bg-purple-500/15 px-2 py-0.5 text-[10px] font-extrabold text-purple-100 transition hover:bg-purple-500/25"
+                    title="Switch between Chalk dark-board mode and Original light mode"
+                  >
+                    <Contrast className="h-3 w-3 text-cyan-300" />
+                    {diagramContrastMode === 'chalk' ? 'Original' : 'Chalk'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="whiteboard-diagram-zoom-btn"
+                    onClick={() => setZoomedImg(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/35 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
+                    title="Zoom full question photo"
+                  >
+                    <ZoomIn className="h-3 w-3" />
+                    Zoom
+                  </button>
+                </div>
+              </div>
+
+              {isCroppingDiagram && !enhancedDiagram ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs font-semibold text-cyan-200/80">
+                  <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
+                  <span>Enhancing diagram edges for smartboard...</span>
+                </div>
+              ) : (
+                <div
+                  className={
+                    diagramContrastMode === 'chalk'
+                      ? 'flex items-center justify-center rounded-xl border border-white/10 bg-[#0d0828] p-2.5'
+                      : 'flex items-center justify-center rounded-xl border border-cyan-300/40 bg-white p-2.5 shadow-inner'
+                  }
+                >
+                  <img
+                    data-testid="whiteboard-photo-diagram-img"
+                    src={
+                      diagramContrastMode === 'chalk'
+                        ? enhancedDiagram?.chalkDataUrl || questionImageUrl || ''
+                        : enhancedDiagram?.originalCropDataUrl || questionImageUrl || ''
+                    }
+                    alt="Question diagram"
+                    className="mx-auto max-h-[240px] w-auto max-w-full select-none object-contain sm:max-h-[280px]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Compact Extracting Diagram placeholder while analyzing attached photo */}
+          {!shouldDisplayPhotoDiagram &&
+            questionImageUrl &&
+            isPreparingSolution &&
+            effectiveDiagramCommands.length === 0 && (
+              <div className="flex shrink-0 items-center justify-center gap-2 rounded-2xl border border-cyan-400/20 bg-[#0a0620]/80 py-6 text-xs font-semibold text-cyan-200/80">
+                <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
+                <span>Extracting diagram &amp; preparing complete solution...</span>
+              </div>
+            )}
+
+          {/* Persistent SVG Diagram Area (only for text-based geometry/physics questions without a photo diagram) */}
+          {!shouldDisplayPhotoDiagram && effectiveDiagramCommands.length > 0 && (
             <div
               data-testid="whiteboard-diagram-box"
               className="relative w-full shrink-0 overflow-hidden rounded-2xl border border-cyan-400/25 bg-[#0a0620]/90 shadow-[inset_0_0_28px_rgba(56,189,248,0.1)]"
@@ -466,7 +799,7 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                   </filter>
                 </defs>
 
-                {diagramCommands.map((cmd, idx) => {
+                {effectiveDiagramCommands.map((cmd, idx) => {
                   const key = `${cmd.type}-${cmd.id || idx}-${replaySeed}`;
 
                   if (cmd.type === 'draw_triangle') {
@@ -594,27 +927,27 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                     );
                   }
 
-                  if (cmd.type === 'highlight_element') {
+                  if (cmd.type === 'highlight_element' && hasVoiceActivity) {
                     const glow = ensureVibrantDarkBoardColor(cmd.color || '#fbbf24', idx);
                     const x = cmd.x ?? 80;
-                    const y = cmd.y ?? 340;
+                    const y = cmd.y ?? 320;
                     const w = cmd.width ?? 220;
                     const h = cmd.height ?? 56;
+                    const hlStyle = cmd.style || 'underline';
+                    const pathD = buildFocusAnnotationPath(hlStyle, { x, y, w, h });
                     return (
                       <g key={key} filter="url(#neon-soft-glow)">
-                        <rect
-                          x={x}
-                          y={y}
-                          width={w}
-                          height={h}
-                          rx="14"
-                          fill={`${glow}1c`}
+                        <AnimatedPenPath
+                          d={pathD}
                           stroke={glow}
-                          strokeWidth="2.4"
-                          strokeDasharray="6 4"
+                          strokeWidth={hlStyle === 'underline' ? 4 : 3}
+                          fill={hlStyle === 'box' || hlStyle === 'pulse' ? `${glow}1a` : 'none'}
+                          durationMs={620}
+                          replaySeed={replaySeed}
+                          instant={isScrubbing}
                         />
                         {cmd.label && (
-                          <text x={x + 12} y={y - 8} fill={glow} fontSize="13.5" fontWeight="800">
+                          <text x={x + 8} y={Math.max(22, y - 10)} fill={glow} fontSize="13.5" fontWeight="800">
                             ★ {cmd.label}
                           </text>
                         )}
@@ -628,83 +961,156 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
             </div>
           )}
 
-          {/* Continuous Classroom Board Solution Flow (written right below diagram — NEVER wipes!) */}
-          {(boardNotes.length > 0 || formulaSteps.length > 0 || highlightBadges.length > 0) && (
-            <div className="flex flex-col gap-3 pb-2">
-              {boardNotes.map((note, idx) => {
-                const color = ensureVibrantDarkBoardColor(note.color || '#e0e7ff', idx);
-                return (
-                  <div
-                    key={`note-${note.id || idx}`}
-                    className="rounded-xl border border-purple-400/20 bg-[#140d38]/75 px-3.5 py-2 text-sm font-semibold"
-                    style={{ color }}
-                  >
-                    <WhiteboardMathText text={note.text} />
-                  </div>
-                );
-              })}
+          {/* Natural Open-Notebook Board Flow — NO rigid rectangle step cards! */}
+          {liveNotebookLines.length > 0 && (
+            <div
+              data-testid="whiteboard-live-notebook"
+              className="flex flex-col gap-2.5 rounded-2xl border border-purple-400/20 bg-[#100a2c]/72 px-4 py-4 pb-10 sm:px-5"
+            >
+              <div className="mb-0.5 flex items-center gap-2 border-b border-purple-400/15 pb-2">
+                <span className="text-xs font-black tracking-wider text-emerald-300 uppercase">
+                  Answer :
+                </span>
+                {isLiveDrawing && (
+                  <span className="text-[11px] font-semibold text-fuchsia-300/85">
+                    Writing live...
+                  </span>
+                )}
+              </div>
 
-              {formulaSteps.map((step, idx) => {
-                const accent = ensureVibrantDarkBoardColor(step.color || step.accent, idx);
-                const isLatest = idx === formulaSteps.length - 1 && isLiveDrawing;
+              {liveNotebookLines.map((line, idx) => {
+                const activeHl = voiceHighlights.get(line.id);
+                const hlColor = activeHl
+                  ? ensureVibrantDarkBoardColor(activeHl.color, idx)
+                  : null;
+                const hlStyle = activeHl?.style || 'underline';
+                const lineColor =
+                  line.color ? ensureVibrantDarkBoardColor(line.color, idx) : undefined;
+
+                const isHeading = line.kind === 'heading';
+                const isEquation = line.kind === 'equation';
+                const isNote = line.kind === 'note';
+                const isConclusion = line.kind === 'conclusion';
+
                 return (
                   <div
-                    key={`live-step-${step.stepNumber}-${idx}`}
-                    data-testid={`whiteboard-step-${step.stepNumber}`}
-                    className={`rounded-2xl border-l-4 bg-[#140d3a]/82 px-3.5 py-3 transition-all ${
-                      isLatest ? 'ring-1 ring-fuchsia-400/50' : ''
+                    key={`live-line-${line.id}-${idx}`}
+                    data-testid={`whiteboard-live-line-${idx + 1}`}
+                    data-voice-highlighted={activeHl ? 'true' : 'false'}
+                    className={`relative flex items-start gap-2 rounded-lg transition-colors duration-300 ${
+                      isHeading ? 'mt-2' : ''
+                    } ${isEquation ? 'pl-2 sm:pl-4' : ''} ${isNote ? 'pl-2 sm:pl-4' : ''} ${
+                      isConclusion ? 'mt-1.5 border-t border-emerald-400/20 pt-2.5' : ''
+                    } ${
+                      activeHl?.isPrimaryFocus
+                        ? 'bg-amber-400/[0.06] px-2 py-1 -mx-2'
+                        : ''
                     }`}
-                    style={{
-                      borderLeftColor: accent,
-                      boxShadow: `0 4px 20px ${accent}18`,
-                    }}
                   >
-                    <div className="flex flex-wrap items-center gap-2">
+                    {/* Subtle luminous voice pointer only when teacher is actively referring to this line */}
+                    {activeHl?.isPrimaryFocus && hlColor && (
                       <span
-                        className="inline-flex h-5 items-center justify-center rounded-md px-2 text-[11px] font-black text-[#080416]"
-                        style={{ backgroundColor: accent }}
+                        aria-hidden="true"
+                        className="mt-1.5 inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{
+                          backgroundColor: hlColor,
+                          boxShadow: `0 0 10px ${hlColor}`,
+                        }}
+                      />
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`relative inline-block max-w-full ${
+                          activeHl && hlColor && hlStyle === 'circle'
+                            ? 'px-3.5 py-1'
+                            : activeHl && hlColor && hlStyle === 'box'
+                            ? 'rounded-lg px-2.5 py-1'
+                            : ''
+                        } ${
+                          isHeading
+                            ? 'text-sm font-extrabold tracking-wide text-cyan-300 sm:text-[15px]'
+                            : isEquation
+                            ? 'text-[15px] font-bold tracking-wide text-white sm:text-[17px]'
+                            : isNote
+                            ? 'text-xs font-semibold italic text-amber-200/90 sm:text-[13px]'
+                            : isConclusion
+                            ? 'text-sm font-extrabold text-emerald-200 sm:text-[15px]'
+                            : 'text-sm font-medium leading-relaxed text-indigo-50/95 sm:text-[15px]'
+                        }`}
+                        style={{
+                          ...(lineColor && (isHeading || isConclusion) ? { color: lineColor } : {}),
+                          ...(activeHl && hlColor && hlStyle === 'box'
+                            ? {
+                                border: `1.5px solid ${hlColor}`,
+                                backgroundColor: `${hlColor}14`,
+                              }
+                            : {}),
+                        }}
                       >
-                        Step {step.stepNumber}
-                      </span>
-                      {step.title && (
-                        <span className="text-xs font-extrabold tracking-wide" style={{ color: accent }}>
-                          <WhiteboardMathText text={step.title} />
+                        <WhiteboardMathText text={line.text} />
+
+                        {/* Voice-synced hand-drawn oval "ghera" — ONLY drawn when teacher's voice triggers it */}
+                        {activeHl && hlColor && hlStyle === 'circle' && (
+                          <svg
+                            viewBox="0 0 220 72"
+                            preserveAspectRatio="none"
+                            data-testid={`whiteboard-highlight-circle-${idx + 1}`}
+                            className="pointer-events-none absolute -inset-1 h-[calc(100%+8px)] w-[calc(100%+8px)] overflow-visible"
+                            aria-hidden="true"
+                          >
+                            <AnimatedPenPath
+                              d="M 10 36 C 10 6, 210 6, 210 36 C 210 66, 10 66, 10 36"
+                              stroke={hlColor}
+                              strokeWidth={2.6}
+                              durationMs={540}
+                              replaySeed={replaySeed}
+                              instant={isScrubbing}
+                            />
+                          </svg>
+                        )}
+
+                        {/* Voice-synced hand-drawn wavy underline — ONLY drawn when teacher's voice triggers it */}
+                        {activeHl && hlColor && (hlStyle === 'underline' || hlStyle === 'pulse') && (
+                          <svg
+                            viewBox="0 0 240 12"
+                            preserveAspectRatio="none"
+                            data-testid={`whiteboard-highlight-underline-${idx + 1}`}
+                            className="mt-0.5 block h-2.5 w-full overflow-visible"
+                            aria-hidden="true"
+                          >
+                            <AnimatedPenPath
+                              d="M 2 6 Q 60 11 120 6 T 238 5"
+                              stroke={hlColor}
+                              strokeWidth={3}
+                              durationMs={480}
+                              replaySeed={replaySeed}
+                              instant={isScrubbing}
+                            />
+                          </svg>
+                        )}
+                      </div>
+
+                      {activeHl?.label && (
+                        <span
+                          className="ml-2 inline-block align-middle text-[11px] font-bold"
+                          style={{ color: hlColor || '#fbbf24' }}
+                        >
+                          ← {activeHl.label}
                         </span>
                       )}
                     </div>
-
-                    {step.formula && (
-                      <div className="mt-2 pl-1 text-[15px] font-bold text-white sm:text-base">
-                        <WhiteboardMathText text={step.formula} />
-                      </div>
-                    )}
-
-                    {step.explanation && (
-                      <div className="mt-1.5 pl-1 text-xs leading-relaxed text-indigo-100/85 sm:text-[13px]">
-                        <WhiteboardMathText text={step.explanation} />
-                      </div>
-                    )}
                   </div>
                 );
               })}
+            </div>
+          )}
 
-              {highlightBadges.map((hl, idx) => {
-                const glow = ensureVibrantDarkBoardColor(hl.color || '#34d399', idx);
-                return (
-                  <div
-                    key={`hl-badge-${hl.id || idx}`}
-                    className="flex items-center gap-2 rounded-2xl border px-3.5 py-2.5 text-sm font-extrabold"
-                    style={{
-                      borderColor: `${glow}88`,
-                      backgroundColor: `${glow}1a`,
-                      color: glow,
-                    }}
-                  >
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    <WhiteboardMathText text={hl.label || ''} />
-                  </div>
-                );
-              })}
+          {/* Compact status when photo diagram is ready and teacher is starting to write Answer : */}
+          {hasLiveBoardContent && liveNotebookLines.length === 0 && isLiveDrawing && (
+            <div className="flex items-center gap-2.5 rounded-2xl border border-purple-400/20 bg-[#100a2c]/72 px-4 py-3.5 text-xs font-semibold text-indigo-100/90">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fuchsia-300" />
+              <span>Teacher is writing the step-by-step solution below...</span>
             </div>
           )}
 
@@ -720,26 +1126,45 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                   : 'Classroom Smartboard Ready'}
               </p>
               <p className="mt-1 max-w-xs text-xs text-indigo-200/70">
-                Diagrams and step-by-step math with real fractions &amp; powers will appear smoothly here.
+                Clean line-by-line solution with diagrams and voice-synced marks will appear here.
               </p>
             </div>
+          )}
+
+          {/* Floating "Follow Pen ↓" button when student manually scrolled up */}
+          {userScrolledUp && hasLiveBoardContent && (
+            <button
+              type="button"
+              data-testid="whiteboard-follow-pen-btn"
+              onClick={() => {
+                setUserScrolledUp(false);
+                boardScrollRef.current?.scrollTo({
+                  top: boardScrollRef.current.scrollHeight,
+                  behavior: 'smooth',
+                });
+              }}
+              className="sticky bottom-2 ml-auto inline-flex items-center gap-1 rounded-full border border-fuchsia-400/55 bg-[#1b0e44]/95 px-3 py-1.5 text-[11px] font-extrabold text-fuchsia-100 shadow-[0_6px_20px_rgba(168,85,247,0.45)] transition hover:brightness-110"
+            >
+              <span>Follow Pen</span>
+              <ArrowDown className="h-3.5 w-3.5 text-cyan-300" />
+            </button>
           )}
         </div>
       )}
 
       {/* ================================================================== */}
-      {/* VIEW MODE 2: PRE-MADE STEPS VIEW (LIVE PAUSED)                     */}
+      {/* VIEW MODE 2: DEDICATED STEPS TAB (Step 1, Step 2, Step 3...)       */}
       {/* ================================================================== */}
       {viewMode === 'steps' && (
-        <div data-testid="whiteboard-steps-view" className="flex flex-1 flex-col gap-2.5 pb-2">
+        <div data-testid="whiteboard-steps-view" className="flex flex-1 flex-col gap-2.5 pb-6">
           {isPreparingSolution && effectiveSteps.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 py-10 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-cyan-300" />
-              <p className="text-xs font-bold text-cyan-100">Preparing clean step-by-step math...</p>
+              <p className="text-xs font-bold text-cyan-100">Preparing Step 1, Step 2, Step 3...</p>
             </div>
           ) : effectiveSteps.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-indigo-200/75">
-              Steps will appear here as soon as the question is analyzed.
+              Steps are being prepared automatically for this question...
             </div>
           ) : (
             <>
@@ -748,23 +1173,28 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                 return (
                   <div
                     key={`pre-step-${step.stepNumber}-${idx}`}
-                    className="rounded-2xl border border-purple-400/25 bg-[#150e3d]/88 px-3.5 py-3"
-                    style={{ borderLeft: `4px solid ${accent}` }}
+                    data-testid={`whiteboard-step-card-${step.stepNumber}`}
+                    className="rounded-2xl border border-purple-400/20 bg-[#140d3a]/88 px-4 py-3 shadow-[0_4px_18px_rgba(5,2,20,0.4)]"
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span
                         className="inline-flex h-5 items-center justify-center rounded-md px-2 text-[11px] font-black text-[#080416]"
                         style={{ backgroundColor: accent }}
                       >
                         Step {step.stepNumber}
                       </span>
-                      <span className="text-xs font-extrabold" style={{ color: accent }}>
+                      <span className="text-xs font-extrabold sm:text-[13px]" style={{ color: accent }}>
                         <WhiteboardMathText text={step.title} />
                       </span>
                     </div>
                     {step.formula && (
-                      <div className="mt-2 pl-1 text-[15px] font-bold text-white sm:text-base">
+                      <div className="mt-2.5 rounded-xl border border-white/10 bg-[#0b0624]/70 px-3 py-2 text-[15px] font-bold text-white sm:text-base">
                         <WhiteboardMathText text={step.formula} />
+                      </div>
+                    )}
+                    {step.explanation && (
+                      <div className="mt-2 text-xs leading-relaxed text-indigo-100/85 sm:text-[13px]">
+                        <WhiteboardMathText text={step.explanation} />
                       </div>
                     )}
                   </div>
@@ -772,7 +1202,7 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
               })}
 
               {preparedSolution?.finalAnswer && (
-                <div className="mt-1 rounded-2xl border border-emerald-400/55 bg-emerald-500/12 px-4 py-3">
+                <div className="mt-1 rounded-2xl border border-emerald-400/45 bg-emerald-500/12 px-4 py-3">
                   <p className="text-[10px] font-black tracking-wider text-emerald-300 uppercase">
                     Final Answer
                   </p>
@@ -787,72 +1217,99 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
       )}
 
       {/* ================================================================== */}
-      {/* VIEW MODE 3: COMPLETE SOLUTION VIEW (STEPS + FULL EXPLANATION)     */}
+      {/* VIEW MODE 3: DEDICATED DIRECT AI SOLUTION VIEW (COLOR-CODED)       */}
       {/* ================================================================== */}
       {viewMode === 'solution' && (
-        <div data-testid="whiteboard-solution-view" className="flex flex-1 flex-col gap-3 pb-2">
-          {isPreparingSolution && effectiveSteps.length === 0 && !preparedSolution?.fullSolutionMarkdown ? (
+        <div data-testid="whiteboard-solution-view" className="flex flex-1 flex-col gap-3 pb-6">
+          {isPreparingSolution && solutionBlocks.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 py-10 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-emerald-300" />
               <p className="text-xs font-bold text-emerald-100">
-                Preparing full written solution &amp; explanation...
+                Preparing complete written solution...
               </p>
             </div>
+          ) : solutionBlocks.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-indigo-200/75">
+              Complete written solution is being generated for this question...
+            </div>
           ) : (
-            <>
-              {preparedSolution?.fullExplanationIntro && (
-                <div className="rounded-2xl border border-cyan-400/30 bg-cyan-500/10 px-4 py-3 text-xs leading-relaxed text-cyan-50 sm:text-sm">
-                  <p className="mb-1 text-[10px] font-black tracking-wider text-cyan-300 uppercase">
-                    Concept Overview
-                  </p>
-                  <WhiteboardMathText text={preparedSolution.fullExplanationIntro} />
-                </div>
-              )}
+            <div className="flex flex-col gap-2.5 rounded-2xl border border-purple-400/20 bg-[#130c36]/88 px-4 py-4 shadow-[0_8px_28px_rgba(4,2,16,0.5)] sm:px-5 sm:py-5">
+              {solutionBlocks.map((block, idx) => {
+                const palette = SOLUTION_ACCENT_STYLES[block.accent || 'cyan'];
 
-              {effectiveSteps.map((step, idx) => {
-                const accent = ensureVibrantDarkBoardColor(step.color, idx);
-                return (
-                  <div
-                    key={`sol-step-${step.stepNumber}-${idx}`}
-                    className="rounded-2xl border border-purple-400/25 bg-[#150e3d]/90 px-4 py-3"
-                    style={{ borderLeft: `4px solid ${accent}` }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="inline-flex h-5 items-center justify-center rounded-md px-2 text-[11px] font-black text-[#080416]"
-                        style={{ backgroundColor: accent }}
-                      >
-                        Step {step.stepNumber}
-                      </span>
-                      <span className="text-xs font-extrabold" style={{ color: accent }}>
-                        <WhiteboardMathText text={step.title} />
-                      </span>
+                if (block.kind === 'heading') {
+                  return (
+                    <h3
+                      key={`sol-blk-${idx}`}
+                      className={`mt-2 border-b border-white/10 pb-1 text-sm font-black tracking-wide sm:text-[15px] ${palette.heading}`}
+                    >
+                      <WhiteboardMathText text={block.text} />
+                    </h3>
+                  );
+                }
+
+                if (block.kind === 'step-heading') {
+                  return (
+                    <div
+                      key={`sol-blk-${idx}`}
+                      className={`mt-2.5 flex items-center gap-2 rounded-xl border px-3 py-1.5 ${palette.border} ${palette.bg}`}
+                    >
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${palette.dot}`} />
+                      <h4 className={`text-xs font-extrabold sm:text-sm ${palette.heading}`}>
+                        <WhiteboardMathText text={block.text} />
+                      </h4>
                     </div>
-                    {step.formula && (
-                      <div className="mt-2 pl-1 text-[15px] font-bold text-white sm:text-base">
-                        <WhiteboardMathText text={step.formula} />
+                  );
+                }
+
+                if (block.kind === 'equation') {
+                  return (
+                    <div
+                      key={`sol-blk-${idx}`}
+                      className="my-0.5 rounded-xl border border-cyan-400/20 bg-[#0b0622]/85 px-3.5 py-2 text-[15px] font-bold text-white sm:text-base"
+                    >
+                      <WhiteboardMathText text={block.text} />
+                    </div>
+                  );
+                }
+
+                if (block.kind === 'bullet') {
+                  return (
+                    <div
+                      key={`sol-blk-${idx}`}
+                      className="flex items-start gap-2.5 pl-1 text-sm leading-7 text-indigo-50/92"
+                    >
+                      <span className="mt-2.5 h-1.5 w-1.5 shrink-0 rounded-full bg-fuchsia-400" />
+                      <div className="min-w-0 flex-1">
+                        <WhiteboardMathText text={block.text} />
                       </div>
-                    )}
-                    {step.explanation && (
-                      <div className="mt-1.5 pl-1 text-xs leading-relaxed text-indigo-100/90 sm:text-[13px]">
-                        <WhiteboardMathText text={step.explanation} />
-                      </div>
-                    )}
-                  </div>
+                    </div>
+                  );
+                }
+
+                if (block.kind === 'conclusion') {
+                  return (
+                    <div
+                      key={`sol-blk-${idx}`}
+                      className="mt-2 rounded-xl border border-emerald-400/45 bg-emerald-500/12 px-4 py-3 text-sm font-extrabold leading-relaxed text-emerald-200 sm:text-[15px]"
+                    >
+                      <WhiteboardMathText text={block.text} />
+                    </div>
+                  );
+                }
+
+                return (
+                  <p
+                    key={`sol-blk-${idx}`}
+                    className="text-sm leading-7 text-indigo-50/92 sm:text-[15px]"
+                  >
+                    <WhiteboardMathText text={block.text} />
+                  </p>
                 );
               })}
 
-              {preparedSolution?.fullSolutionMarkdown && (
-                <div className="rounded-2xl border border-fuchsia-400/30 bg-[#180f42]/88 px-4 py-3.5 text-xs leading-relaxed text-indigo-50 sm:text-sm">
-                  <p className="mb-1.5 text-[10px] font-black tracking-wider text-fuchsia-300 uppercase">
-                    Detailed Written Explanation
-                  </p>
-                  <WhiteboardMathText text={preparedSolution.fullSolutionMarkdown} />
-                </div>
-              )}
-
-              {preparedSolution?.finalAnswer && (
-                <div className="rounded-2xl border border-emerald-400/60 bg-emerald-500/14 px-4 py-3 shadow-[0_0_24px_rgba(52,211,153,0.18)]">
+              {preparedSolution?.finalAnswer && !hasConclusionInSolution && (
+                <div className="mt-2 rounded-xl border border-emerald-400/50 bg-emerald-500/14 px-4 py-3">
                   <p className="text-[10px] font-black tracking-wider text-emerald-300 uppercase">
                     Final Answer
                   </p>
@@ -861,7 +1318,7 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                   </div>
                 </div>
               )}
-            </>
+            </div>
           )}
         </div>
       )}
@@ -883,7 +1340,9 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
           <img
             src={questionImageUrl}
             alt="Zoomed question"
-            className="max-h-[85vh] max-w-[92vw] rounded-2xl border border-purple-400/40 object-contain"
+            className={`max-h-[85vh] max-w-[92vw] rounded-2xl border border-purple-400/40 object-contain ${
+              enhancedDiagram?.wasLightPaper ? 'bg-white p-2' : ''
+            }`}
           />
         </div>
       )}

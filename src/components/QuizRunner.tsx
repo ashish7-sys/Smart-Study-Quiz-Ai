@@ -41,6 +41,13 @@ interface QuizRunnerProps {
   quiz: QuizFile;
   userName: string | null;
   activeChallenge?: FriendChallenge | null;
+  autoStartChallenge?: boolean;
+  challengePlayerName?: string | null;
+  onChallengeSubmitted?: (payload: {
+    challenge: FriendChallenge;
+    scorePercent: number;
+  }) => void;
+  onChallengeUpdated?: (updatedChallenge: FriendChallenge) => void;
   onToggleBookmark: (questionId: string, bookmarked: boolean) => Promise<void>;
   onRecordAttempt: (payload: {
     mode: 'practice' | 'exam';
@@ -126,14 +133,23 @@ export function QuizRunner({
   quiz,
   userName,
   activeChallenge = null,
+  autoStartChallenge = false,
+  challengePlayerName = null,
+  onChallengeSubmitted,
+  onChallengeUpdated,
   onToggleBookmark,
   onRecordAttempt,
   onBackToCapture,
   onBackToQuizzes,
   onGoHome,
 }: QuizRunnerProps) {
+  const effectivePlayerName =
+    challengePlayerName?.trim() || userName?.trim() || 'Guest Student';
+
   // Exam / Mock Test Mode Configuration (pre-start setup screen)
-  const [examStarted, setExamStarted] = useState<boolean>(false);
+  const [examStarted, setExamStarted] = useState<boolean>(
+    () => Boolean(autoStartChallenge && activeChallenge)
+  );
   const [markingScheme, setMarkingScheme] = useState<ExamMarkingScheme>(() =>
     activeChallenge?.markingScheme
       ? { ...activeChallenge.markingScheme }
@@ -178,7 +194,7 @@ export function QuizRunner({
       : buildDefaultScheme('board', quiz.questions.length);
     setLiveChallenge(activeChallenge);
     setMarkingScheme(nextScheme);
-    setExamStarted(false);
+    setExamStarted(Boolean(autoStartChallenge && activeChallenge));
     setCurrentIndex(0);
     setAnswers({});
     setMarkedIds(new Set());
@@ -192,7 +208,7 @@ export function QuizRunner({
     submittedRef.current = false;
     startedAtRef.current = Date.now();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [quiz.id, challengeCode]);
+  }, [quiz.id, challengeCode, autoStartChallenge]);
 
   const currentQuestion = quiz.questions[currentIndex];
 
@@ -238,14 +254,21 @@ export function QuizRunner({
 
       // If this attempt belongs to a Friend Challenge, submit raw answers for authoritative server-side scoring
       if (liveChallenge?.code) {
+        const localEval = evaluateCbtQuiz(quiz.questions, answers, quiz.subject, markingScheme);
         const updated = await api.submitChallengeScore(liveChallenge.code, {
-          playerName: userName?.trim() || 'You',
+          playerName: effectivePlayerName,
           answers: payloadAnswers,
           durationSeconds: duration,
         });
+        const finalChallenge = updated ?? liveChallenge;
         if (updated) {
           setLiveChallenge(updated);
+          onChallengeUpdated?.(updated);
         }
+        onChallengeSubmitted?.({
+          challenge: finalChallenge,
+          scorePercent: localEval.scorePercent,
+        });
       }
 
       setSubmitted(true);
@@ -256,12 +279,14 @@ export function QuizRunner({
     }
   }, [
     answers,
-    liveChallenge?.code,
+    effectivePlayerName,
+    liveChallenge,
     markingScheme,
+    onChallengeSubmitted,
+    onChallengeUpdated,
     onRecordAttempt,
     quiz.questions,
     quiz.subject,
-    userName,
   ]);
 
   // Live countdown / elapsed timer with auto-submit at 00:00 in Timed Exam Mode
@@ -428,9 +453,13 @@ export function QuizRunner({
         quiz={quiz}
         answers={answers}
         durationSeconds={finalDurationSec}
-        userName={userName}
+        userName={liveChallenge ? effectivePlayerName : userName}
         markingScheme={markingScheme}
         activeChallenge={liveChallenge}
+        onChallengeUpdated={(updated) => {
+          setLiveChallenge(updated);
+          onChallengeUpdated?.(updated);
+        }}
         onRetakeQuiz={handleRetake}
         onBackToQuizzes={onBackToQuizzes}
         onGoHome={onGoHome}

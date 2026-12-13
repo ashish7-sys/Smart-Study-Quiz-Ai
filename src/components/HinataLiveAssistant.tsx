@@ -383,6 +383,19 @@ export function HinataLiveAssistant({
     inputTranscriptBufferRef.current = '';
   }, [stopScheduledPlayback]);
 
+  const prevOpenRef = useRef<boolean>(false);
+
+  // Fresh Pop-Up Reset: guarantee zero pre-selected buttons when opening a fresh pop-up
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (open && !wasOpen) {
+      setDrawExplainMode(false);
+      setWhiteboardModalState({ open: false, prompt: '', images: [], reason: 'none' });
+      stopLiveVoice();
+    }
+  }, [open, stopLiveVoice]);
+
   useEffect(() => {
     return () => {
       stopLiveVoice();
@@ -1363,8 +1376,8 @@ export function HinataLiveAssistant({
                 </div>
               )}
 
-            {/* Toggle Row ABOVE Select from Screen / ASK IN APP: "Explain Step by step with drawing" */}
-            <div className="flex items-center justify-between gap-2 border-b border-purple-500/20 bg-[#120b34]/75 px-4 py-2">
+            {/* Toggle Row ABOVE Select from Screen / ASK IN APP: "Explain Step by step with drawing" (Soft Crimson / Red-Pink pop-up palette) */}
+            <div className="flex items-center justify-between gap-2 border-b border-rose-500/20 bg-[#1f0714]/85 px-4 py-2">
               <button
                 type="button"
                 role="switch"
@@ -1373,14 +1386,14 @@ export function HinataLiveAssistant({
                 onClick={() => setDrawExplainMode((prev) => !prev)}
                 className={`inline-flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-extrabold transition active:scale-[0.99] ${
                   drawExplainMode
-                    ? 'border-fuchsia-300/80 bg-gradient-to-r from-[#7c3aed]/65 via-[#c026d3]/55 to-[#06b6d4]/45 text-white shadow-[0_0_20px_rgba(217,70,239,0.45)]'
-                    : 'border-purple-400/35 bg-purple-950/60 text-indigo-100 hover:border-fuchsia-400/55 hover:bg-purple-900/55'
+                    ? 'border-rose-300/85 bg-gradient-to-r from-[#be185d]/85 via-[#e11d48]/80 to-[#db2777]/80 text-white shadow-[0_0_20px_rgba(244,63,94,0.45)]'
+                    : 'border-rose-400/40 bg-[#2c0b1c]/85 text-rose-100 hover:border-rose-300/65 hover:bg-[#3a1026]/85'
                 }`}
               >
                 <span className="flex items-center gap-2">
                   <PenTool
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      drawExplainMode ? 'text-cyan-200' : 'text-fuchsia-300'
+                      drawExplainMode ? 'text-rose-100' : 'text-rose-300'
                     }`}
                   />
                   <span>Explain Step by step with drawing</span>
@@ -1388,8 +1401,8 @@ export function HinataLiveAssistant({
                 <span
                   className={`rounded-md px-2 py-0.5 text-[10px] font-black uppercase ${
                     drawExplainMode
-                      ? 'bg-emerald-400 text-[#070518]'
-                      : 'bg-white/10 text-indigo-200/75'
+                      ? 'bg-rose-100 text-[#4c0519]'
+                      : 'bg-rose-500/20 text-rose-200/85'
                   }`}
                 >
                   {drawExplainMode ? 'ON' : 'OFF'}
@@ -1397,23 +1410,23 @@ export function HinataLiveAssistant({
               </button>
             </div>
 
-            {/* Quick Action Bar: [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT) + Live Voice + Photos */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-purple-500/20 px-4 py-2.5">
+            {/* Quick Action Bar: Soft Crimson / Red-Pink pop-up buttons fitted cleanly for Android */}
+            <div className="flex flex-wrap items-center gap-2 border-b border-rose-500/20 bg-[#190611]/70 px-4 py-2.5">
               <button
                 type="button"
                 onClick={() => void handleSelectFromScreen()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-300/50 bg-gradient-to-r from-cyan-500/25 via-sky-500/25 to-purple-500/25 px-3 py-2 text-xs font-bold text-cyan-100 shadow-[0_0_16px_rgba(34,211,238,0.25)] transition hover:brightness-115 active:scale-95"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/50 bg-[#2c0b1c]/90 px-3 py-2 text-xs font-bold text-rose-50 shadow-[0_0_16px_rgba(244,63,94,0.25)] transition hover:bg-[#3d1027] active:scale-95"
               >
-                <Crop className="h-3.5 w-3.5 text-cyan-300" />
+                <Crop className="h-3.5 w-3.5 text-rose-300" />
                 <span>Select from Screen</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleAskInAppClick}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-pink-400/60 bg-gradient-to-r from-rose-600/35 via-fuchsia-600/35 to-purple-600/35 px-3 py-2 text-xs font-bold text-white shadow-[0_0_16px_rgba(236,72,153,0.3)] transition hover:brightness-115 active:scale-95"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/65 bg-gradient-to-r from-[#be185d]/85 to-[#e11d48]/85 px-3 py-2 text-xs font-bold text-white shadow-[0_0_16px_rgba(244,63,94,0.35)] transition hover:brightness-110 active:scale-95"
               >
-                <ArrowUpRight className="h-3.5 w-3.5 text-cyan-300" />
+                <ArrowUpRight className="h-3.5 w-3.5 text-rose-100" />
                 <span>ASK IN APP</span>
               </button>
 
@@ -1422,10 +1435,10 @@ export function HinataLiveAssistant({
                 onClick={() => void startLiveVoice()}
                 className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition active:scale-95 ${
                   liveState === 'connected'
-                    ? 'border-rose-400/70 bg-rose-500/25 text-rose-100 shadow-[0_0_18px_rgba(244,63,94,0.35)]'
+                    ? 'border-rose-300/80 bg-rose-600/85 text-white shadow-[0_0_18px_rgba(244,63,94,0.45)]'
                     : liveState === 'connecting'
-                      ? 'border-amber-400/50 bg-amber-500/20 text-amber-100'
-                      : 'border-fuchsia-400/50 bg-gradient-to-r from-fuchsia-600/35 to-purple-600/35 text-fuchsia-100 hover:brightness-115'
+                      ? 'border-amber-400/55 bg-amber-500/25 text-amber-100'
+                      : 'border-rose-400/45 bg-[#2c0b1c]/90 text-rose-100 hover:bg-[#3d1027]'
                 }`}
               >
                 {liveState === 'connecting' ? (
@@ -1433,7 +1446,7 @@ export function HinataLiveAssistant({
                 ) : liveState === 'connected' ? (
                   <Square className="h-3 w-3 fill-current" />
                 ) : (
-                  <Mic className="h-3.5 w-3.5 text-fuchsia-300" />
+                  <Mic className="h-3.5 w-3.5 text-rose-300" />
                 )}
                 <span>
                   {liveState === 'connecting'
@@ -1447,9 +1460,9 @@ export function HinataLiveAssistant({
               <button
                 type="button"
                 onClick={() => filePickerRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-purple-400/30 bg-purple-900/40 px-2.5 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-800/55"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-[#280a19]/80 px-2.5 py-2 text-xs font-semibold text-rose-100 hover:bg-[#3b1026]"
               >
-                <ImagePlus className="h-3.5 w-3.5 text-purple-300" />
+                <ImagePlus className="h-3.5 w-3.5 text-rose-300" />
                 <span>Photos ({stagedImages.length}/{MAX_POPUP_IMAGES})</span>
               </button>
             </div>
@@ -1685,7 +1698,7 @@ export function HinataLiveAssistant({
         </div>
       )}
 
-      {/* 80%-Height Dark Purple/Navy Interactive Whiteboard Tutor Modal with Device Assistant Top Actions */}
+      {/* 90%-Height Dark Purple/Navy Interactive Smartboard Modal right inside Pop-Up with Soft Red-Pink Top Actions */}
       <WhiteboardTutorModal
         isOpen={whiteboardModalState.open}
         onClose={() =>
@@ -1700,6 +1713,11 @@ export function HinataLiveAssistant({
         studentContext={{
           studentName: userName || undefined,
           classLabel: studentClass || undefined,
+        }}
+        talkLiveActive={liveState === 'connected'}
+        onTalkLive={() => {
+          setWhiteboardModalState((prev) => ({ ...prev, open: false }));
+          void startLiveVoice();
         }}
         onSelectFromScreen={() => {
           setWhiteboardModalState((prev) => ({ ...prev, open: false }));

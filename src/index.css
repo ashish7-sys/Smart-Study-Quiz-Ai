@@ -896,4 +896,50 @@
   animation: warp-scan-core-pulse 1.15s ease-in-out infinite;
 }
 
+/* ============================================================================
+   CHALLENGE LEADERBOARD — Podium Rise, Crown Bounce & Row Slide Animations
+   ============================================================================ */
+@keyframes podium-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(22px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes leaderboard-row-slide {
+  0% {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes crown-bounce {
+  0%, 100% {
+    transform: translateY(0) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(-5px) rotate(3deg);
+  }
+}
+
+.animate-podium-rise {
+  animation: podium-rise 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-row-slide {
+  animation: leaderboard-row-slide 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-crown-bounce {
+  animation: crown-bounce 2.2s ease-in-out infinite;
+}
+
 

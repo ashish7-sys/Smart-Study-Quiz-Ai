@@ -31,6 +31,7 @@ import { formatMathAndChemistry } from '../utils/mathChemistryFormat';
 import { TopicPerformanceBarChart } from './AnalyticsCharts';
 import { QuizShareExportModal } from './QuizShareExportModal';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
+import { ChallengeLeaderboard } from './ChallengeLeaderboard';
 import {
   loadCachedFullExplainMap,
   loadCachedTutorReplyMap,
@@ -64,6 +65,7 @@ interface QuizResultAnalysisProps {
   onRetakeQuiz: () => void;
   onBackToQuizzes: () => void;
   onGoHome: () => void;
+  onChallengeUpdated?: (updatedChallenge: FriendChallenge) => void;
 }
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'] as const;
@@ -99,9 +101,34 @@ export function QuizResultAnalysis({
   onRetakeQuiz,
   onBackToQuizzes,
   onGoHome,
+  onChallengeUpdated,
 }: QuizResultAnalysisProps) {
   const [filter, setFilter] = useState<AnswerFilter>('all');
   const [shareModalTab, setShareModalTab] = useState<'pdf' | 'challenge' | null>(null);
+  const [displayedChallenge, setDisplayedChallenge] = useState<FriendChallenge | null>(
+    activeChallenge
+  );
+  const [refreshingLeaderboard, setRefreshingLeaderboard] = useState(false);
+
+  React.useEffect(() => {
+    setDisplayedChallenge(activeChallenge);
+  }, [activeChallenge]);
+
+  const handleRefreshLeaderboard = async () => {
+    if (!displayedChallenge?.code || refreshingLeaderboard) return;
+    setRefreshingLeaderboard(true);
+    try {
+      const fresh = await api.getFriendChallenge(displayedChallenge.code, {
+        bypassCache: true,
+      });
+      setDisplayedChallenge(fresh);
+      onChallengeUpdated?.(fresh);
+    } catch {
+      // Keep existing leaderboard visible on transient refresh error
+    } finally {
+      setRefreshingLeaderboard(false);
+    }
+  };
 
   // "Full Explain" Post-Quiz Doubt Solver state (hydrated from persistent background cache!)
   const [fullExplainCache, setFullExplainCache] = useState<Record<string, FullExplainEntry>>(() =>
@@ -433,72 +460,20 @@ export function QuizResultAnalysis({
         </div>
       </section>
 
-      {/* Friend Challenge Head-to-Head & Live Leaderboard */}
-      {activeChallenge && (
-        <section
-          aria-label="Friend challenge leaderboard"
-          className="mt-6 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-500/10 via-white to-purple-500/10 p-5 dark:from-amber-950/35 dark:via-[#110d2e] dark:to-purple-950/35"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-300">
-                <Trophy className="h-5 w-5" aria-hidden="true" />
-              </span>
-              <div>
-                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                  Friend Challenge Leaderboard · {activeChallenge.code}
-                </h2>
-                {activeChallenge.challengerScore && (
-                  <p className="text-xs text-slate-600 dark:text-indigo-200/80">
-                    {evaluation.scorePercent > activeChallenge.challengerScore.scorePercent
-                      ? `You beat ${activeChallenge.challengerName}'s score (${activeChallenge.challengerScore.scorePercent}%)!`
-                      : evaluation.scorePercent === activeChallenge.challengerScore.scorePercent
-                        ? `You tied with ${activeChallenge.challengerName} (${activeChallenge.challengerScore.scorePercent}%)!`
-                        : `${activeChallenge.challengerName} leads with ${activeChallenge.challengerScore.scorePercent}% — retake to beat it!`}
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {activeChallenge.leaderboard.length > 0 && (
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 text-slate-500 dark:border-purple-500/25 dark:text-indigo-200/70">
-                    <th className="py-2 pr-3 font-semibold">#</th>
-                    <th className="py-2 pr-3 font-semibold">Student</th>
-                    <th className="py-2 pr-3 font-semibold">Score</th>
-                    <th className="py-2 pr-3 font-semibold">Accuracy</th>
-                    <th className="py-2 font-semibold">Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/60 dark:divide-purple-500/15">
-                  {activeChallenge.leaderboard.slice(0, 10).map((row, idx) => (
-                    <tr key={`${row.playerName}-${row.completedAt}-${idx}`}>
-                      <td className="py-2 pr-3 font-mono font-bold tabular-nums text-amber-600 dark:text-amber-300">
-                        {idx + 1}
-                      </td>
-                      <td className="py-2 pr-3 font-semibold text-slate-900 dark:text-white">
-                        {row.playerName}
-                      </td>
-                      <td className="py-2 pr-3 font-mono font-semibold tabular-nums text-purple-700 dark:text-cyan-300">
-                        {formatMarkValue(row.score)} / {formatMarkValue(row.maxScore)} (
-                        {row.scorePercent}%)
-                      </td>
-                      <td className="py-2 pr-3 font-mono tabular-nums text-slate-700 dark:text-indigo-200">
-                        {row.accuracyPercent}%
-                      </td>
-                      <td className="py-2 font-mono tabular-nums text-slate-600 dark:text-indigo-200/75">
-                        {formatDuration(row.durationSeconds)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+      {/* Animated Friend Challenge Ranking Leaderboard */}
+      {displayedChallenge && (
+        <div className="mt-6">
+          <ChallengeLeaderboard
+            challengeCode={displayedChallenge.code}
+            challengeTitle={displayedChallenge.quiz?.title || quiz.title}
+            challengerName={displayedChallenge.challengerName}
+            entries={displayedChallenge.leaderboard ?? []}
+            currentPlayerName={userName || undefined}
+            isRefreshing={refreshingLeaderboard}
+            onRefresh={handleRefreshLeaderboard}
+            onChallengeMore={() => setShareModalTab('challenge')}
+          />
+        </div>
       )}
 
       {/* Topic-wise Performance Chart */}

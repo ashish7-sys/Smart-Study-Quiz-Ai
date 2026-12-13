@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateWhiteboardAutoTrigger } from '../src/types/whiteboardTutor.ts';
-import { WHITEBOARD_LIVE_MODELS } from './whiteboardLiveTutor.ts';
+import {
+  WHITEBOARD_LIVE_MODELS,
+  normalizeToolCallToDrawCommand,
+} from './whiteboardLiveTutor.ts';
 import { streamFastStudyChat } from './geminiStream.ts';
 import {
   autoHighlightQuestionForBoard,
   normalizeMathSymbols,
 } from '../src/components/WhiteboardMathText.tsx';
+import { buildFocusAnnotationPath } from '../src/components/WhiteboardTutorCanvas.tsx';
 
 test('WHITEBOARD_LIVE_MODELS maintains strict 4-model Gemini Live fallback order', () => {
   assert.deepEqual(WHITEBOARD_LIVE_MODELS, [
@@ -155,6 +159,19 @@ test('Android HinataAssistActivity and android-native Java sources have no dupli
   assert.ok(
     actSrc.includes('Explain Step by step with drawing'),
     'Missing Explain Step by step with drawing toggle in native overlay'
+  );
+  assert.ok(
+    actSrc.includes('openInOverlaySmartboard(prompt, attachedImages)'),
+    'Native overlay must open AI Smartboard directly inside the floating overlay instead of launching MainActivity'
+  );
+  assert.equal(
+    actSrc.includes('openInAppAiChatInternal(prompt, attachedImages, true)'),
+    false,
+    'submitPrompt must NOT launch MainActivity when Explain Step by step with drawing is used inside the pop-up'
+  );
+  assert.ok(
+    actSrc.includes('sExplainWithDrawingEnabled = false;'),
+    'Fresh pop-up launch & session reset must reset Explain Step by step with drawing toggle to OFF'
   );
   assert.ok(pluginSrc.includes('public void requestInputFocus('), 'Missing requestInputFocus plugin method');
   assert.ok(pluginSrc.includes('openWhiteboard'), 'Missing openWhiteboard handoff payload');
@@ -309,3 +326,45 @@ test('V3 Firestore gzip envelope round-trips oversized >170k section content los
     .replace(':SQ_SCHEMA_V3_END -->', '');
   assert.equal(extractedJson, rawJson);
 });
+
+test('normalizeToolCallToDrawCommand normalizes set_question_text and underline/circle highlight_element args', () => {
+  const qCmd = normalizeToolCallToDrawCommand('set_question_text', {
+    question_text: 'Find x if 3/4 = x/12 and compute x^2',
+    subject_tag: 'Algebra',
+  });
+  assert.ok(qCmd && qCmd.type === 'set_question_text');
+  assert.equal(qCmd.questionText, 'Find x if 3/4 = x/12 and compute x^2');
+  assert.equal(qCmd.subjectTag, 'Algebra');
+
+  const circleCmd = normalizeToolCallToDrawCommand('highlight_element', {
+    target_id: 'step-2',
+    style: 'circle',
+    color: '#fbbf24',
+    note: 'Key step',
+  });
+  assert.ok(circleCmd && circleCmd.type === 'highlight_element');
+  assert.equal(circleCmd.targetId, 'step-2');
+  assert.equal(circleCmd.style, 'circle');
+  assert.equal(circleCmd.color, '#fbbf24');
+
+  const underlineCmd = normalizeToolCallToDrawCommand('highlight_element', {
+    targetId: 'tri-1',
+    style: 'underline',
+  });
+  assert.ok(underlineCmd && underlineCmd.type === 'highlight_element');
+  assert.equal(underlineCmd.style, 'underline');
+});
+
+test('buildFocusAnnotationPath produces valid SVG paths for hand-drawn underline and circle focus marks', () => {
+  const bounds = { x: 100, y: 120, w: 180, h: 48 };
+  const underlinePath = buildFocusAnnotationPath('underline', bounds);
+  assert.ok(underlinePath.startsWith('M '), `Expected SVG M path for underline, got ${underlinePath}`);
+  assert.ok(underlinePath.includes('Q '), `Expected smooth quadratic wave in underline path: ${underlinePath}`);
+  assert.equal(underlinePath.includes('NaN'), false, `Underline path must not contain NaN: ${underlinePath}`);
+
+  const circlePath = buildFocusAnnotationPath('circle', bounds);
+  assert.ok(circlePath.startsWith('M '), `Expected SVG M path for circle, got ${circlePath}`);
+  assert.ok(circlePath.includes('A '), `Expected elliptical arc hand-drawn circle in path: ${circlePath}`);
+  assert.equal(circlePath.includes('NaN'), false, `Circle path must not contain NaN: ${circlePath}`);
+});
+

@@ -111,15 +111,8 @@ export interface ExamMarkingScheme {
   instantFeedback?: boolean;
 }
 
-export interface ChallengeLeaderboardEntry {
-  playerName: string;
-  score: number;
-  maxScore: number;
-  scorePercent: number;
-  accuracyPercent: number;
-  durationSeconds: number;
-  completedAt: string;
-}
+export type { ChallengeLeaderboardEntry, ChallengeReleaseInfo } from './types/challenge';
+import type { ChallengeLeaderboardEntry } from './types/challenge';
 
 export interface FriendChallenge {
   code: string;

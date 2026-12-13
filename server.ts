@@ -4,9 +4,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import {
+  normalizeLeaderboardEntry,
+  sortChallengeLeaderboard,
+  type ChallengeLeaderboardEntry,
+} from './src/types/challenge.ts';
 import { attachLiveAssistantWebSocket } from './server/liveAssistant.ts';
 import {
   attachWhiteboardLiveTutorWebSocket,
+  generateSmartboardFallbackLesson,
   prepareWhiteboardSolution,
 } from './server/whiteboardLiveTutor.ts';
 import {
@@ -326,7 +332,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-StudyQuiz-Client-Id');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma');
       res.setHeader('Access-Control-Max-Age', '86400');
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2890,17 +2896,34 @@ async function startServer() {
       instantFeedback?: boolean;
     };
     quiz: Record<string, unknown>;
-    leaderboard: Array<{
-      playerName: string;
-      score: number;
-      maxScore: number;
-      scorePercent: number;
-      accuracyPercent: number;
-      durationSeconds: number;
-      completedAt: string;
-    }>;
+    leaderboard: ChallengeLeaderboardEntry[];
     createdAt: string;
   }
+
+  let firebasePublicConfig: { projectId?: string; firestoreDatabaseId?: string } | null = null;
+  try {
+    const fbPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(fbPath)) {
+      firebasePublicConfig = JSON.parse(fs.readFileSync(fbPath, 'utf8'));
+    }
+  } catch {
+    firebasePublicConfig = null;
+  }
+
+  const normalizeStoredChallenge = (raw: StoredChallengeEntry): StoredChallengeEntry => {
+    const questions = Array.isArray(raw.quiz?.questions) ? raw.quiz.questions : [];
+    const totalCount = Math.max(1, questions.length);
+    const normalizedBoard = sortChallengeLeaderboard(
+      (Array.isArray(raw.leaderboard) ? raw.leaderboard : []).map((row, idx) =>
+        normalizeLeaderboardEntry(row as unknown as Record<string, unknown>, idx, totalCount)
+      )
+    );
+    return {
+      ...raw,
+      code: String(raw.code || '').trim().toUpperCase(),
+      leaderboard: normalizedBoard,
+    };
+  };
 
   const challengeStore = new Map<string, StoredChallengeEntry>();
   try {
@@ -2909,7 +2932,8 @@ async function startServer() {
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item && typeof item.code === 'string') {
-            challengeStore.set(item.code.toUpperCase(), item as StoredChallengeEntry);
+            const clean = normalizeStoredChallenge(item as StoredChallengeEntry);
+            challengeStore.set(clean.code, clean);
           }
         }
       }
@@ -2922,11 +2946,173 @@ async function startServer() {
     try {
       const dir = path.dirname(CHALLENGES_FILE);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const entries = Array.from(challengeStore.values()).slice(-400);
-      fs.writeFileSync(CHALLENGES_FILE, JSON.stringify(entries), 'utf8');
+      const entries = Array.from(challengeStore.values()).slice(-500);
+      const tmpPath = `${CHALLENGES_FILE}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(entries), 'utf8');
+      fs.renameSync(tmpPath, CHALLENGES_FILE);
     } catch {
       // non-fatal on ephemeral filesystems
     }
+  };
+
+  const decodeFirestoreRestValue = (val: Record<string, unknown> | undefined): unknown => {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('stringValue' in val) return String(val.stringValue);
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('timestampValue' in val) return String(val.timestampValue);
+    if ('nullValue' in val) return null;
+    if ('arrayValue' in val) {
+      const arr = (val.arrayValue as { values?: Array<Record<string, unknown>> })?.values;
+      return Array.isArray(arr) ? arr.map((v) => decodeFirestoreRestValue(v)) : [];
+    }
+    if ('mapValue' in val) {
+      const fields = (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields ?? {};
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fields)) {
+        out[k] = decodeFirestoreRestValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  };
+
+  // Recover a shared Friend Challenge from public Firestore /sharedQuizzes/challenge_<code> after Render restart
+  const hydrateChallengeFromFirestoreRest = async (
+    normalizedCode: string
+  ): Promise<StoredChallengeEntry | null> => {
+    const projectId = firebasePublicConfig?.projectId;
+    if (!projectId) return null;
+    const dbId = firebasePublicConfig?.firestoreDatabaseId || '(default)';
+    const docId = `challenge_${normalizedCode.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`.slice(0, 64);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/sharedQuizzes/${encodeURIComponent(docId)}`;
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeout);
+      if (!response.ok) return null;
+      const docJson = (await response.json()) as {
+        fields?: Record<string, Record<string, unknown>>;
+      };
+      if (!docJson?.fields) return null;
+      const data = decodeFirestoreRestValue({ mapValue: { fields: docJson.fields } }) as Record<
+        string,
+        unknown
+      >;
+      const rawQuestions = Array.isArray(data.questions)
+        ? (data.questions as Array<Record<string, unknown>>)
+        : [];
+      if (rawQuestions.length === 0) return null;
+
+      const metaParts = String(data.studentClass || '').split('|');
+      const isSqc = metaParts[0] === 'SQC';
+      const correctMarks = isSqc ? Number(metaParts[1]) || 1 : 1;
+      const negativeMarks = isSqc ? Number(metaParts[2]) || 0 : 0;
+      const durationMinutes = isSqc
+        ? Number(metaParts[3]) || Math.max(10, rawQuestions.length * 2)
+        : Math.max(10, rawQuestions.length * 2);
+      const timerMode: 'timed' | 'untimed' =
+        isSqc && metaParts[4] === 'untimed' ? 'untimed' : 'timed';
+      const instantFeedback = isSqc && metaParts[5] === '1';
+      const presetId = isSqc && metaParts[6] ? metaParts[6] : 'board';
+      const challengerName = String(data.authorName || 'Student').slice(0, 48);
+      const createdAtIso =
+        typeof data.createdAt === 'string' && data.createdAt
+          ? data.createdAt
+          : new Date().toISOString();
+
+      let challengerScore: StoredChallengeEntry['challengerScore'] = null;
+      const leaderboard: ChallengeLeaderboardEntry[] = [];
+      if (isSqc && metaParts[7]) {
+        const sp = metaParts[7].split(':');
+        if (sp.length >= 5) {
+          challengerScore = {
+            score: Number(sp[0]) || 0,
+            maxScore: Number(sp[1]) || rawQuestions.length * correctMarks,
+            scorePercent: Number(sp[2]) || 0,
+            accuracyPercent: Number(sp[3]) || 0,
+            durationSeconds: Number(sp[4]) || 60,
+          };
+          leaderboard.push(
+            normalizeLeaderboardEntry(
+              {
+                id: `challenger_${normalizedCode.toLowerCase()}`,
+                playerName: challengerName,
+                score: challengerScore.score,
+                total: rawQuestions.length,
+                marks: challengerScore.score,
+                maxScore: challengerScore.maxScore,
+                maxMarks: challengerScore.maxScore,
+                scorePercent: challengerScore.scorePercent,
+                accuracyPercent: challengerScore.accuracyPercent,
+                timeTakenSeconds: challengerScore.durationSeconds,
+                durationSeconds: challengerScore.durationSeconds,
+                submittedAt: createdAtIso,
+                completedAt: createdAtIso,
+                isChallenger: true,
+              },
+              0,
+              rawQuestions.length
+            )
+          );
+        }
+      }
+
+      const hydrated: StoredChallengeEntry = {
+        code: normalizedCode,
+        challengerName,
+        challengerScore,
+        markingScheme: {
+          presetId,
+          label: presetId === 'board' ? 'Board Exam' : 'Exam Mode',
+          correctMarks,
+          negativeMarks,
+          timerMode,
+          durationMinutes,
+          instantFeedback,
+        },
+        quiz: {
+          id: `challenge-${normalizedCode.toLowerCase()}`,
+          title: String(data.title || 'Friend Challenge Quiz').slice(0, 120),
+          subject: String(data.subject || 'General').slice(0, 60),
+          language: String(data.language || 'Hindi').slice(0, 40),
+          pinned: false,
+          captureCount: 1,
+          questions: rawQuestions,
+          attemptHistory: [],
+          bestScorePercent: null,
+          authorName: challengerName,
+          isCommunity: false,
+          isShared: false,
+          sourceSummary: String(data.sourceSummary || `Friend Challenge (${normalizedCode})`),
+          createdAt: createdAtIso,
+          updatedAt: createdAtIso,
+        },
+        leaderboard,
+        createdAt: createdAtIso,
+      };
+      challengeStore.set(normalizedCode, hydrated);
+      persistChallenges();
+      return hydrated;
+    } catch {
+      return null;
+    }
+  };
+
+  const findChallengeEntry = async (rawParam: string): Promise<StoredChallengeEntry | null> => {
+    const rawCode = String(rawParam || '').trim().toUpperCase();
+    if (!rawCode || rawCode.length > 32) return null;
+    const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
+    const existing = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
+    if (existing) {
+      return existing;
+    }
+    return hydrateChallengeFromFirestoreRest(normalized);
   };
 
   const generateChallengeCode = (): string => {
@@ -2955,6 +3141,8 @@ async function startServer() {
         typeof body.challengerName === 'string' && body.challengerName.trim()
           ? body.challengerName.trim().slice(0, 48)
           : 'StudyQuiz Student';
+
+      const platform: 'app' | 'browser' = body.platform === 'app' ? 'app' : 'browser';
 
       const rawScheme = body.markingScheme ?? {};
       const correctMarks =
@@ -3012,10 +3200,12 @@ async function startServer() {
         };
       });
 
+      const code = generateChallengeCode();
+      const nowIso = new Date().toISOString();
       const authoritativeMaxScore = Number((sanitizedQuestions.length * correctMarks).toFixed(2));
       const minPossibleScore = Number((-sanitizedQuestions.length * negativeMarks).toFixed(2));
       let challengerScore: StoredChallengeEntry['challengerScore'] = null;
-      const leaderboard: StoredChallengeEntry['leaderboard'] = [];
+      const leaderboard: ChallengeLeaderboardEntry[] = [];
       if (body.challengerScore && typeof body.challengerScore === 'object') {
         const s = body.challengerScore;
         const clampedScore = Math.max(
@@ -3029,15 +3219,31 @@ async function startServer() {
           accuracyPercent: Math.max(0, Math.min(100, Math.round(Number(s.accuracyPercent) || 0))),
           durationSeconds: Math.max(1, Math.min(86_400, Math.round(Number(s.durationSeconds) || 1))),
         };
-        leaderboard.push({
-          playerName: challengerName,
-          ...challengerScore,
-          completedAt: new Date().toISOString(),
-        });
+        leaderboard.push(
+          normalizeLeaderboardEntry(
+            {
+              id: `challenger_${code.toLowerCase()}`,
+              playerName: challengerName,
+              score: challengerScore.score,
+              total: sanitizedQuestions.length,
+              marks: challengerScore.score,
+              maxScore: challengerScore.maxScore,
+              maxMarks: challengerScore.maxScore,
+              scorePercent: challengerScore.scorePercent,
+              accuracyPercent: challengerScore.accuracyPercent,
+              timeTakenSeconds: challengerScore.durationSeconds,
+              durationSeconds: challengerScore.durationSeconds,
+              submittedAt: nowIso,
+              completedAt: nowIso,
+              isChallenger: true,
+              platform,
+            },
+            0,
+            sanitizedQuestions.length
+          )
+        );
       }
 
-      const code = generateChallengeCode();
-      const nowIso = new Date().toISOString();
       const entry: StoredChallengeEntry = {
         code,
         challengerName,
@@ -3065,12 +3271,13 @@ async function startServer() {
       };
 
       challengeStore.set(code, entry);
-      if (challengeStore.size > 400) {
+      if (challengeStore.size > 500) {
         const oldestKey = challengeStore.keys().next().value;
         if (oldestKey) challengeStore.delete(oldestKey);
       }
       persistChallenges();
 
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.json({ challenge: entry });
     } catch (err) {
       res.status(500).json({
@@ -3079,29 +3286,59 @@ async function startServer() {
     }
   });
 
-  app.get('/api/challenges/:code', (req, res) => {
-    const rawCode = String(req.params.code || '').trim().toUpperCase();
-    const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
-    const entry = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
+  app.get('/api/challenges/:code', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const entry = await findChallengeEntry(String(req.params.code || ''));
     if (!entry) {
       res.status(404).json({
-        error: `Challenge "${rawCode}" was not found or has expired. Ask your friend to generate a fresh link.`,
+        error: `Challenge "${String(req.params.code || '').trim().toUpperCase()}" was not found or has expired. Ask your friend to generate a fresh link.`,
       });
       return;
     }
-    res.json({ challenge: entry });
+    const cleanEntry = normalizeStoredChallenge(entry);
+    res.json({
+      challenge: cleanEntry,
+      leaderboard: cleanEntry.leaderboard,
+    });
   });
 
-  app.post('/api/challenges/:code/score', challengeLimiter, (req, res) => {
-    const rawCode = String(req.params.code || '').trim().toUpperCase();
-    const normalized = rawCode.startsWith('SQ-') ? rawCode : `SQ-${rawCode.replace(/^SQ-?/i, '')}`;
-    const entry = challengeStore.get(rawCode) ?? challengeStore.get(normalized);
+  const handleChallengeSubmission = async (
+    req: express.Request,
+    res: express.Response,
+    requireArrayAnswers: boolean
+  ) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const entry = await findChallengeEntry(String(req.params.code || ''));
     if (!entry) {
       res.status(404).json({ error: 'Challenge not found.' });
       return;
     }
+
     const body = req.body ?? {};
-    if (!Array.isArray(body.answers)) {
+    const selectedByQuestionId = new Map<string, number>();
+
+    if (Array.isArray(body.answers)) {
+      for (const item of body.answers) {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { questionId?: unknown }).questionId === 'string' &&
+          typeof (item as { selectedIndex?: unknown }).selectedIndex === 'number' &&
+          Number.isInteger((item as { selectedIndex: number }).selectedIndex)
+        ) {
+          const idx = (item as { selectedIndex: number }).selectedIndex;
+          if (idx >= 0 && idx <= 3) {
+            selectedByQuestionId.set((item as { questionId: string }).questionId, idx);
+          }
+        }
+      }
+    } else if (!requireArrayAnswers && body.answers && typeof body.answers === 'object') {
+      for (const [qId, val] of Object.entries(body.answers as Record<string, unknown>)) {
+        if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 3) {
+          selectedByQuestionId.set(qId, val);
+        }
+      }
+    } else {
       res.status(400).json({
         error: 'Submitted answers array is required for verified challenge scoring.',
       });
@@ -3111,31 +3348,20 @@ async function startServer() {
     const playerName =
       typeof body.playerName === 'string' && body.playerName.trim()
         ? body.playerName.trim().slice(0, 48)
-        : 'Challenger';
-    const durationSeconds = Math.max(
-      1,
-      Math.min(86_400, Math.round(Number(body.durationSeconds) || 1))
-    );
+        : 'Guest Student';
+    const rawDuration =
+      typeof body.timeTakenSeconds === 'number'
+        ? body.timeTakenSeconds
+        : typeof body.durationSeconds === 'number'
+          ? body.durationSeconds
+          : 1;
+    const durationSeconds = Math.max(1, Math.min(86_400, Math.round(Number(rawDuration) || 1)));
+    const platform: 'app' | 'browser' = body.platform === 'app' ? 'app' : 'browser';
 
     // Authoritative server-side grading against stored challenge questions & marking scheme
     const storedQuestions = Array.isArray(entry.quiz?.questions)
       ? (entry.quiz.questions as Array<{ id?: string; correctIndex?: number }>)
       : [];
-    const selectedByQuestionId = new Map<string, number>();
-    for (const item of body.answers) {
-      if (
-        item &&
-        typeof item === 'object' &&
-        typeof (item as { questionId?: unknown }).questionId === 'string' &&
-        typeof (item as { selectedIndex?: unknown }).selectedIndex === 'number' &&
-        Number.isInteger((item as { selectedIndex: number }).selectedIndex)
-      ) {
-        const idx = (item as { selectedIndex: number }).selectedIndex;
-        if (idx >= 0 && idx <= 3) {
-          selectedByQuestionId.set((item as { questionId: string }).questionId, idx);
-        }
-      }
-    }
 
     const correctMarks = entry.markingScheme?.correctMarks ?? 1;
     const negativeMarks = entry.markingScheme?.negativeMarks ?? 0;
@@ -3160,28 +3386,54 @@ async function startServer() {
       maxScore > 0 ? Math.max(0, Math.min(100, Math.round((Math.max(0, rawScore) / maxScore) * 100))) : 0;
     const accuracyPercent =
       attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
+    const nowIso = new Date().toISOString();
 
-    const nextRow = {
-      playerName,
-      score: rawScore,
-      maxScore,
-      scorePercent,
-      accuracyPercent,
-      durationSeconds,
-      completedAt: new Date().toISOString(),
-    };
-
-    entry.leaderboard.push(nextRow);
-    entry.leaderboard.sort(
-      (a, b) =>
-        b.scorePercent - a.scorePercent ||
-        b.score - a.score ||
-        a.durationSeconds - b.durationSeconds
+    const nextRow = normalizeLeaderboardEntry(
+      {
+        id: `att_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        playerName,
+        score: rawScore,
+        total: totalCount,
+        marks: rawScore,
+        maxScore,
+        maxMarks: maxScore,
+        scorePercent,
+        accuracyPercent,
+        timeTakenSeconds: durationSeconds,
+        durationSeconds,
+        submittedAt: nowIso,
+        completedAt: nowIso,
+        isChallenger: false,
+        platform,
+      },
+      entry.leaderboard.length,
+      totalCount
     );
-    entry.leaderboard = entry.leaderboard.slice(0, 50);
+
+    entry.leaderboard = sortChallengeLeaderboard([
+      ...entry.leaderboard.map((row, idx) =>
+        normalizeLeaderboardEntry(row as unknown as Record<string, unknown>, idx, totalCount)
+      ),
+      nextRow,
+    ]).slice(0, 100);
     persistChallenges();
 
-    res.json({ challenge: entry });
+    const rank = entry.leaderboard.findIndex((r) => r.id === nextRow.id) + 1;
+
+    res.json({
+      challenge: entry,
+      entry: nextRow,
+      rank: rank > 0 ? rank : entry.leaderboard.length,
+      leaderboard: entry.leaderboard,
+    });
+  };
+
+  app.post('/api/challenges/:code/submit', challengeLimiter, (req, res) => {
+    void handleChallengeSubmission(req, res, false);
+  });
+
+  app.post('/api/challenges/:code/score', challengeLimiter, (req, res) => {
+    void handleChallengeSubmission(req, res, true);
   });
 
   // =========================================================================
@@ -3592,6 +3844,49 @@ async function startServer() {
     }
   });
 
+  // Automatic Smartboard REST fallback endpoint (never leaves board blank if Live WS drops)
+  app.post('/api/whiteboard-fallback', async (req, res) => {
+    try {
+      const prompt =
+        typeof req.body?.prompt === 'string'
+          ? req.body.prompt
+          : typeof req.body?.promptText === 'string'
+            ? req.body.promptText
+            : '';
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const images = rawImages
+        .filter(
+          (i: unknown): i is { data: string; mimeType?: string } =>
+            Boolean(i && typeof i === 'object' && typeof (i as { data?: unknown }).data === 'string')
+        )
+        .slice(0, 4)
+        .map((i: { data: string; mimeType?: string }) => ({
+          data: i.data,
+          mimeType: i.mimeType || 'image/jpeg',
+        }));
+      if (images.length === 0 && typeof req.body?.imageBase64 === 'string' && req.body.imageBase64) {
+        images.push({
+          data: req.body.imageBase64,
+          mimeType: typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'image/jpeg',
+        });
+      }
+      const studentContext =
+        req.body?.studentContext && typeof req.body.studentContext === 'object'
+          ? req.body.studentContext
+          : undefined;
+      const lesson = await generateSmartboardFallbackLesson({
+        prompt,
+        images,
+        studentContext,
+      });
+      res.json({ lesson });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not generate Smartboard fallback lesson.',
+      });
+    }
+  });
+
   // Global 50+ Question Shared Community Quizzes (Cross-Device & Guest Fallback)
   app.get('/api/shared-quizzes', (_req, res) => {
     res.json({ quizzes: listPublicSharedQuizzes() });
@@ -3759,6 +4054,14 @@ async function startServer() {
     });
   });
 
+  // Never cache SPA HTML entrypoints so Render/CDN never serves stale challenge bundles
+  app.get(['/', '/challenge/:code'], (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
@@ -3767,7 +4070,9 @@ async function startServer() {
       })
     );
     app.get('*', (_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

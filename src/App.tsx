@@ -1,6 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { AlertCircle, Bell, BookOpen, Check, Cloud, Loader2, Menu, X } from 'lucide-react';
+import { AlertCircle, Bell, BookOpen, Check, Cloud, Loader2, Menu, RefreshCw, X } from 'lucide-react';
 import type {
   AiChatMessage,
   AiChatSession,
@@ -59,10 +61,10 @@ import {
   publishSharedQuizOnceToCloud,
   subscribeCloudMyQuizzes,
   subscribeCloudSharedQuizzes,
-  syncCloudChapterSection,
   syncMyQuizToCloud,
   unpublishSharedQuizFromCloud,
 } from './services/firestoreSync';
+import { isFirestoreQuotaPaused } from './utils/firestoreQuotaGuard';
 import { computeSpacedRepetition, evaluateCbtQuiz } from './utils/quizLogic';
 import {
   captureFrameFromVideoElement,
@@ -101,6 +103,9 @@ import {
 } from './components/QuantumTransitionOverlay';
 import ProfileAvatar from './components/ProfileAvatar';
 import { attachCurriculumScopeToQuiz } from './utils/quizCurriculumMatcher';
+import { extractChallengeCodeFromUrl, type ChallengeReleaseInfo } from './types/challenge';
+import { ChallengeEntryGate } from './components/ChallengeEntryGate';
+import { BrowserDownloadAppModal } from './components/BrowserDownloadAppModal';
 
 const QUANTUM_DURATION_MS = 2000;
 const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
@@ -118,6 +123,9 @@ const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
 };
 
 // Code-split heavy secondary views & modals to reduce initial WebView cold-boot JS parse time (AUD-017)
+const EmbeddedSmartboardOverlayHost = lazy(() =>
+  import('./components/EmbeddedSmartboardOverlayHost')
+);
 const StudyCaptureWorkspace = lazy(() =>
   import('./components/StudyCaptureWorkspace').then((m) => ({ default: m.StudyCaptureWorkspace }))
 );
@@ -408,37 +416,138 @@ function StudyQuizMainApp() {
     [triggerQuantumTransition]
   );
 
-  // Auto-open shared Friend Challenge links (?challenge=SQ-XXXXXX) on boot
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const challengeCode = params.get('challenge')?.trim();
-    if (!challengeCode) return;
+  // Browser Challenge Entry Gate, Deep-Link Loading/Error & Post-Quiz Download Popup state
+  const [pendingBrowserChallenge, setPendingBrowserChallenge] = useState<FriendChallenge | null>(
+    null
+  );
+  const [browserChallengePlayerName, setBrowserChallengePlayerName] = useState<string | null>(null);
+  const [autoStartChallengeQuiz, setAutoStartChallengeQuiz] = useState<boolean>(false);
+  const [loadingChallengeCode, setLoadingChallengeCode] = useState<string | null>(null);
+  const [challengeLoadError, setChallengeLoadError] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
+  const [latestReleaseInfo, setLatestReleaseInfo] = useState<ChallengeReleaseInfo | null>(null);
+  const [showBrowserDownloadPopup, setShowBrowserDownloadPopup] = useState<boolean>(false);
+  const [lastChallengeScorePercent, setLastChallengeScorePercent] = useState<number | undefined>(
+    undefined
+  );
+  const [initialChallengeBootPending, setInitialChallengeBootPending] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? Boolean(extractChallengeCodeFromUrl(window.location.href)) : false
+  );
 
-    let cancelled = false;
-    void api
-      .getFriendChallenge(window.location.search || challengeCode)
-      .then((challenge) => {
-        if (cancelled) return;
-        setActiveChallenge(challenge);
-        setEphemeralWeakQuiz(challenge.quiz);
-        setSkippedAuthThisSession(true);
-        setActiveTab('quiz');
-        // Remove ?challenge= and &sqc= from URL cleanly without page reload
+  const clearChallengeUrlFromAddressBar = useCallback(() => {
+    setInitialChallengeBootPending(false);
+    if (typeof window === 'undefined') return;
+    try {
+      const pathIsChallenge = /^\/challenge\/[^/]+/i.test(window.location.pathname);
+      const params = new URLSearchParams(window.location.search);
+      const hadChallengeParam = params.has('challenge') || params.has('sqc');
+      if (pathIsChallenge) {
+        window.history.replaceState({}, '', '/');
+      } else if (hadChallengeParam) {
         params.delete('challenge');
         params.delete('sqc');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
         window.history.replaceState({}, '', nextUrl);
-      })
-      .catch(() => {
-        // Ignore expired/invalid links silently so normal app launch continues
+      }
+    } catch {
+      // Ignore history errors in restricted frames
+    }
+  }, []);
+
+  const loadChallengeByCode = useCallback(async (rawUrlOrCode: string) => {
+    const extractedCode = extractChallengeCodeFromUrl(rawUrlOrCode);
+    if (!extractedCode) return;
+
+    setLoadingChallengeCode(extractedCode);
+    setChallengeLoadError(null);
+    setSkippedAuthThisSession(true);
+
+    if (!Capacitor.isNativePlatform()) {
+      void checkForAppUpdate()
+        .then((res) => {
+          if (res.latest) {
+            setLatestReleaseInfo({
+              versionName: res.latest.versionName,
+              apkUrl: res.latest.apkUrl,
+              releasePageUrl: res.latest.releasePageUrl,
+              releaseNotes: res.latest.releaseNotes,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    try {
+      const challenge = await api.getFriendChallenge(rawUrlOrCode, { bypassCache: true });
+      setLoadingChallengeCode(null);
+      setInitialChallengeBootPending(false);
+      setChallengeLoadError(null);
+
+      if (Capacitor.isNativePlatform()) {
+        setPendingBrowserChallenge(null);
+        setShowBrowserDownloadPopup(false);
+        setBrowserChallengePlayerName(null);
+        setActiveChallenge(challenge);
+        setEphemeralWeakQuiz(challenge.quiz);
+        setAutoStartChallengeQuiz(true);
+        setActiveTab('quiz');
+      } else {
+        setShowBrowserDownloadPopup(false);
+        setPendingBrowserChallenge(challenge);
+      }
+    } catch (err) {
+      setLoadingChallengeCode(null);
+      setInitialChallengeBootPending(false);
+      setChallengeLoadError({
+        code: extractedCode,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load this challenge right now. Please try again.',
       });
+    }
+  }, []);
+
+  // Auto-open shared Friend Challenge links (/challenge/:code, ?challenge=:code, studyquiz://challenge/:code)
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const initialCode = extractChallengeCodeFromUrl(window.location.href);
+      if (initialCode) {
+        void loadChallengeByCode(window.location.href);
+      }
+    }
+
+    if (!Capacitor.isNativePlatform()) return;
+
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+
+    void CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (launch?.url && extractChallengeCodeFromUrl(launch.url)) {
+          void loadChallengeByCode(launch.url);
+        }
+      })
+      .catch(() => {});
+
+    void CapacitorApp.addListener('appUrlOpen', ({ url }) => {
+      if (url && extractChallengeCodeFromUrl(url)) {
+        void loadChallengeByCode(url);
+      }
+    })
+      .then((handle) => {
+        listenerHandle = handle;
+      })
+      .catch(() => {});
 
     return () => {
-      cancelled = true;
+      if (listenerHandle) {
+        void listenerHandle.remove();
+      }
     };
-  }, []);
+  }, [loadChallengeByCode]);
 
   // Capture focus mode passed from Home Quick Actions (Camera / Photos / Screen)
   const [captureInitialFocus, setCaptureInitialFocus] = useState<'screen' | 'camera' | 'photos' | null>(
@@ -922,6 +1031,14 @@ function StudyQuizMainApp() {
           if (!res.offline) {
             lastSuccessfulCheckAt = Date.now();
           }
+          if (res.latest) {
+            setLatestReleaseInfo({
+              versionName: res.latest.versionName,
+              apkUrl: res.latest.apkUrl,
+              releasePageUrl: res.latest.releasePageUrl,
+              releaseNotes: res.latest.releaseNotes,
+            });
+          }
           if (res.updateAvailable && res.latest) {
             setAvailableUpdate(res.latest);
             setUpdateModalOpen(true);
@@ -1292,108 +1409,14 @@ function StudyQuizMainApp() {
     };
   }, [firebaseUser, isCloudAuthenticated]);
 
-  // Quietly replicate all generated global Subjects sections from backend + bundled seed into Firestore
-  // so every student on any APK, browser, or Gmail/guest session receives the complete curriculum library live.
+  // Keep built-in offline chapter seed hydrated locally without bulk-uploading static seed
+  // libraries to Firestore (individual newly generated sections sync on creation to stay well
+  // within Firestore's daily free-tier write quota).
   useEffect(() => {
-    if (!authReady || !isCloudAuthenticated || !firebaseUser) return;
-    let cancelled = false;
-    let inFlight = false;
-    let followupTimer: number | null = null;
-    const SYNC_CACHE_KEY = 'studyquiz_subj_cloud_synced_v2';
-
-    const replicateSubjectsToFirestore = async () => {
-      if (inFlight || cancelled) return;
-      inFlight = true;
-      try {
-        await localOfflineStore.ensureSeedHydrated();
-        const snapshot = await api.getSubjectsLibrarySnapshot({
-          limit: 4000,
-        });
-        if (cancelled) return;
-
-        const byId = new Map<string, import('./types').ChapterSectionRecord>();
-        for (const sec of localOfflineStore.listAllCachedChapterSections()) {
-          byId.set(sec.id, sec);
-        }
-        for (const sec of snapshot.sections) {
-          const prev = byId.get(sec.id);
-          if (!prev || (sec.version || 1) >= (prev.version || 1)) {
-            byId.set(sec.id, sec);
-          }
-        }
-        // Sort newest-first so freshly generated chapters sync to all devices immediately
-        const allSections = Array.from(byId.values()).sort(
-          (a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0')
-        );
-        if (allSections.length === 0) return;
-
-        let syncedMap: Record<string, string> = {};
-        try {
-          syncedMap = JSON.parse(
-            window.localStorage.getItem(SYNC_CACHE_KEY) || '{}'
-          ) as Record<string, string>;
-        } catch {
-          syncedMap = {};
-        }
-
-        const sectionStamp = (sec: import('./types').ChapterSectionRecord) =>
-          `${sec.version || 1}:${sec.updatedAt || ''}:${sec.content.length}`;
-
-        const pending = allSections.filter(
-          (sec) => sec.content.trim().length >= 40 && syncedMap[sec.id] !== sectionStamp(sec)
-        );
-        if (pending.length === 0) return;
-
-        let uploaded = 0;
-        const batchToUpload = pending.slice(0, 56);
-        for (let i = 0; i < batchToUpload.length; i += 4) {
-          if (cancelled) break;
-          const chunk = batchToUpload.slice(i, i + 4);
-          await Promise.all(
-            chunk.map(async (sec) => {
-              const ok = await syncCloudChapterSection(firebaseUser, sec);
-              if (ok) {
-                syncedMap[sec.id] = sectionStamp(sec);
-                uploaded += 1;
-              }
-            })
-          );
-          await new Promise((resolve) => setTimeout(resolve, 140));
-        }
-        if (uploaded > 0) {
-          try {
-            window.localStorage.setItem(SYNC_CACHE_KEY, JSON.stringify(syncedMap));
-          } catch {
-            // Ignore localStorage quota
-          }
-        }
-        // If more sections still need syncing, schedule an immediate next batch so full library syncs fast!
-        if (!cancelled && uploaded > 0 && pending.length > batchToUpload.length) {
-          followupTimer = window.setTimeout(() => {
-            void replicateSubjectsToFirestore();
-          }, 2200);
-        }
-      } catch {
-        // Non-blocking background global sync
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    const initialTimer = window.setTimeout(() => {
-      void replicateSubjectsToFirestore();
-    }, 2000);
-    const periodicTimer = window.setInterval(() => {
-      void replicateSubjectsToFirestore();
-    }, 10_000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(periodicTimer);
-      if (followupTimer) window.clearTimeout(followupTimer);
-    };
-  }, [authReady, isCloudAuthenticated, firebaseUser]);
+    void localOfflineStore.ensureSeedHydrated().catch(() => {
+      // Non-blocking local seed hydration
+    });
+  }, []);
 
   // Reset community notification baseline whenever account changes
   useEffect(() => {
@@ -1435,6 +1458,7 @@ function StudyQuizMainApp() {
   // One-time migration: push existing local AI-generated quizzes up to Firestore on verified sign-in
   useEffect(() => {
     if (!authReady || !isCloudAuthenticated || !firebaseUser || loading) return;
+    if (isFirestoreQuotaPaused()) return;
     if (cloudMigratedUidRef.current === firebaseUser.uid) return;
     cloudMigratedUidRef.current = firebaseUser.uid;
 
@@ -4075,20 +4099,29 @@ function StudyQuizMainApp() {
   );
 
   const hasOptimisticOrLiveSession = Boolean(firebaseUser || cachedSession);
-  const waitingForLocalAuthCheck = !authReady && !cachedSession;
+  const isChallengeFlowActive = Boolean(
+    initialChallengeBootPending ||
+      loadingChallengeCode ||
+      challengeLoadError ||
+      pendingBrowserChallenge ||
+      activeChallenge
+  );
+  const waitingForLocalAuthCheck = !authReady && !cachedSession && !isChallengeFlowActive;
 
-  // Single-mount Studio Intro v2 overlay rendered ONCE at root outside auth/main switches (zero double-mount, zero flash)
-  const bootSplashOverlay = !bootSplashGone ? (
-    <StudyQuizLoadingScreen
-      fullscreen
-      message="Loading StudyQuiz AI..."
-      readyToFinish={hasOptimisticOrLiveSession || authReady}
-      onFinish={handleBootSplashFinish}
-    />
-  ) : null;
+  // Single-mount Studio Intro v2 overlay rendered ONCE at root outside auth/main switches (skipped on direct challenge links)
+  const bootSplashOverlay =
+    !bootSplashGone && !isChallengeFlowActive ? (
+      <StudyQuizLoadingScreen
+        fullscreen
+        message="Loading StudyQuiz AI..."
+        readyToFinish={hasOptimisticOrLiveSession || authReady}
+        onFinish={handleBootSplashFinish}
+      />
+    ) : null;
 
-  // NEVER show Login screen while checking local/Firebase auth state — only once confirmed signed out
-  const showAuthScreen = authReady && !hasOptimisticOrLiveSession && !skippedAuthThisSession;
+  // NEVER show Login screen while checking local/Firebase auth state or during a shared Friend Challenge
+  const showAuthScreen =
+    !isChallengeFlowActive && authReady && !hasOptimisticOrLiveSession && !skippedAuthThisSession;
 
   return (
     <>
@@ -4099,7 +4132,7 @@ function StudyQuizMainApp() {
         theme={quantumTheme}
         durationMs={QUANTUM_DURATION_MS}
       />
-      {firstLaunchPermsOpen && (
+      {firstLaunchPermsOpen && !isChallengeFlowActive && (
         <Suspense fallback={null}>
           <FirstLaunchPermissionsModal
             open={firstLaunchPermsOpen}
@@ -4108,7 +4141,7 @@ function StudyQuizMainApp() {
         </Suspense>
       )}
       <Suspense fallback={null}>
-        {updateModalOpen && (
+        {updateModalOpen && !isChallengeFlowActive && (
           <AppUpdateModal
             open={updateModalOpen}
             currentVersionName={installedVersionName}
@@ -4117,6 +4150,97 @@ function StudyQuizMainApp() {
           />
         )}
       </Suspense>
+
+      {/* Friend Challenge Loading Overlay */}
+      {loadingChallengeCode && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed inset-0 z-[140] flex flex-col items-center justify-center bg-[#080B16]/95 px-6 text-center text-slate-100 backdrop-blur-md"
+        >
+          <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-400/30">
+            <Loader2 className="h-7 w-7 animate-spin" />
+          </div>
+          <h2 className="text-lg font-extrabold text-white">
+            Loading Challenge {loadingChallengeCode}...
+          </h2>
+          <p className="mt-1.5 max-w-xs text-xs text-slate-400">
+            Connecting to StudyQuiz AI servers and fetching the live leaderboard.
+          </p>
+        </div>
+      )}
+
+      {/* Friend Challenge Error / Retry Overlay (never silently swallows link errors) */}
+      {challengeLoadError && !loadingChallengeCode && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[140] flex items-center justify-center bg-[#080B16]/95 p-4 text-slate-100 backdrop-blur-md"
+        >
+          <div className="w-full max-w-md rounded-3xl border border-rose-400/25 bg-[#12162A] p-6 text-center shadow-2xl">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300">
+              <AlertCircle className="h-6 w-6" />
+            </div>
+            <h2 className="text-lg font-extrabold text-white">Challenge Link Unavailable</h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-300">
+              {challengeLoadError.message}
+            </p>
+            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
+              <button
+                type="button"
+                onClick={() => void loadChallengeByCode(challengeLoadError.code)}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-xs font-bold text-white transition hover:bg-indigo-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Try Again</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setChallengeLoadError(null);
+                  clearChallengeUrlFromAddressBar();
+                  setActiveTab('home');
+                }}
+                className="flex flex-1 items-center justify-center rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-xs font-semibold text-slate-200 transition hover:bg-white/10"
+              >
+                Go to StudyQuiz Home
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Browser-Only Friend Challenge Entry Gate */}
+      {pendingBrowserChallenge && !Capacitor.isNativePlatform() && (
+        <ChallengeEntryGate
+          challenge={pendingBrowserChallenge}
+          latestRelease={latestReleaseInfo}
+          onContinueInBrowser={(playerName) => {
+            setBrowserChallengePlayerName(playerName);
+            setActiveChallenge(pendingBrowserChallenge);
+            setEphemeralWeakQuiz(pendingBrowserChallenge.quiz);
+            setAutoStartChallengeQuiz(true);
+            setSkippedAuthThisSession(true);
+            setPendingBrowserChallenge(null);
+            setActiveTab('quiz');
+          }}
+          onDismiss={() => {
+            setPendingBrowserChallenge(null);
+            clearChallengeUrlFromAddressBar();
+            setActiveTab('home');
+          }}
+        />
+      )}
+
+      {/* Browser-Only Post-Quiz Latest App Download Modal (10s Mandatory Close Countdown) */}
+      {showBrowserDownloadPopup && !Capacitor.isNativePlatform() && (
+        <BrowserDownloadAppModal
+          isOpen={showBrowserDownloadPopup}
+          latestRelease={latestReleaseInfo}
+          playerScorePercent={lastChallengeScorePercent}
+          onClose={() => setShowBrowserDownloadPopup(false)}
+        />
+      )}
       {waitingForLocalAuthCheck ? (
         <div
           role="status"
@@ -4713,12 +4837,26 @@ function StudyQuizMainApp() {
               quiz={(ephemeralWeakQuiz ?? activeQuiz)!}
               userName={effectiveStats?.userName ?? null}
               activeChallenge={activeChallenge}
+              autoStartChallenge={autoStartChallengeQuiz}
+              challengePlayerName={browserChallengePlayerName}
+              onChallengeUpdated={(updated) => setActiveChallenge(updated)}
+              onChallengeSubmitted={({ challenge, scorePercent }) => {
+                setActiveChallenge(challenge);
+                setLastChallengeScorePercent(scorePercent);
+                if (!Capacitor.isNativePlatform()) {
+                  setShowBrowserDownloadPopup(true);
+                }
+              }}
               onToggleBookmark={handleToggleBookmark}
               onRecordAttempt={handleRecordAttempt}
               onBackToCapture={() => {
+                clearChallengeUrlFromAddressBar();
                 switchTab('capture', () => {
                   setActiveChallenge(null);
                   setEphemeralWeakQuiz(null);
+                  setBrowserChallengePlayerName(null);
+                  setAutoStartChallengeQuiz(false);
+                  setShowBrowserDownloadPopup(false);
                 });
               }}
               onBackToQuizzes={() => {
@@ -4732,14 +4870,22 @@ function StudyQuizMainApp() {
                     : wasWeak
                       ? 'weak'
                       : 'quizzes';
+                clearChallengeUrlFromAddressBar();
                 switchTab(nextTab, () => {
                   setActiveChallenge(null);
                   setEphemeralWeakQuiz(null);
+                  setBrowserChallengePlayerName(null);
+                  setAutoStartChallengeQuiz(false);
+                  setShowBrowserDownloadPopup(false);
                 });
               }}
               onGoHome={() => {
+                clearChallengeUrlFromAddressBar();
                 setActiveChallenge(null);
                 setEphemeralWeakQuiz(null);
+                setBrowserChallengePlayerName(null);
+                setAutoStartChallengeQuiz(false);
+                setShowBrowserDownloadPopup(false);
                 setActiveTab('home');
               }}
             />
@@ -4854,7 +5000,7 @@ function StudyQuizMainApp() {
 
       {/* One-Time Post-Login Name & Optional Class Onboarding Modal */}
       <FirstRunNameModal
-        open={showNameModal && !firstLaunchPermsOpen}
+        open={showNameModal && !firstLaunchPermsOpen && !isChallengeFlowActive}
         initialName={stats?.userName || firebaseUser?.displayName || ''}
         initialClass={stats?.studentClass === 'All Classes' ? '' : (stats?.studentClass ?? '')}
         onSubmitProfile={handleSaveProfile}
@@ -4930,33 +5076,49 @@ function StudyQuizMainApp() {
 }
 
 export default function App() {
-  if (typeof window !== 'undefined' && !isNativeCapacitorApp()) {
+  if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
-    const isBridgeQuery = params.get('mobileGoogleAuth') === '1';
-    const isBridgePath = window.location.pathname === '/mobile-google-auth';
-    const bridgeTs = Number(window.sessionStorage.getItem('sq_bridge_active_ts') || '0');
-    const hasFreshBridgeSession =
-      Boolean(window.sessionStorage.getItem('sq_bridge_pending_state')) &&
-      bridgeTs > 0 &&
-      Date.now() - bridgeTs < 10 * 60 * 1000;
-
-    if (isBridgeQuery || isBridgePath || hasFreshBridgeSession) {
+    if (params.get('embedSmartboard') === '1') {
       return (
         <Suspense
           fallback={
-            <div
-              className="fixed inset-0 bg-[#020617]"
-              role="status"
-              aria-live="polite"
-              aria-label="Opening Google Sign-In..."
-            >
-              <QuantumTransitionOverlay active theme="magenta" durationMs={QUANTUM_DURATION_MS} />
+            <div className="flex h-[100dvh] w-full items-center justify-center bg-[#09061d] text-xs font-bold text-indigo-100">
+              Loading AI Smartboard...
             </div>
           }
         >
-          <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />
+          <EmbeddedSmartboardOverlayHost />
         </Suspense>
       );
+    }
+
+    if (!isNativeCapacitorApp()) {
+      const isBridgeQuery = params.get('mobileGoogleAuth') === '1';
+      const isBridgePath = window.location.pathname === '/mobile-google-auth';
+      const bridgeTs = Number(window.sessionStorage.getItem('sq_bridge_active_ts') || '0');
+      const hasFreshBridgeSession =
+        Boolean(window.sessionStorage.getItem('sq_bridge_pending_state')) &&
+        bridgeTs > 0 &&
+        Date.now() - bridgeTs < 10 * 60 * 1000;
+
+      if (isBridgeQuery || isBridgePath || hasFreshBridgeSession) {
+        return (
+          <Suspense
+            fallback={
+              <div
+                className="fixed inset-0 bg-[#020617]"
+                role="status"
+                aria-live="polite"
+                aria-label="Opening Google Sign-In..."
+              >
+                <QuantumTransitionOverlay active theme="magenta" durationMs={QUANTUM_DURATION_MS} />
+              </div>
+            }
+          >
+            <MobileGoogleAuthBridge stateParam={params.get('state') || ''} />
+          </Suspense>
+        );
+      }
     }
   }
   return <StudyQuizMainApp />;

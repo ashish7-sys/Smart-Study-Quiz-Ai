@@ -24,6 +24,7 @@ import {
 import { api, getActiveApiBaseUrl } from '../services/api';
 import { saveWhiteboardSolution } from '../services/whiteboardSolutionsStore';
 import { WhiteboardTutorCanvas } from './WhiteboardTutorCanvas';
+import { WhiteboardMathText } from './WhiteboardMathText';
 import type {
   SavedWhiteboardSolution,
   WhiteboardAudioChunkRecord,
@@ -46,10 +47,14 @@ export interface WhiteboardTutorModalProps {
   savedSolution?: SavedWhiteboardSolution | null;
   /** Optional callback fired whenever this whiteboard recording is saved/updated */
   onSolutionSaved?: (solution: SavedWhiteboardSolution) => void;
-  /** Optional Device Assistant actions rendered cleanly above the 80% Whiteboard panel */
+  /** Optional Device Assistant actions rendered cleanly above the 90% Whiteboard panel */
+  onTalkLive?: () => void;
+  talkLiveActive?: boolean;
   onSelectFromScreen?: () => void;
   onAskInApp?: (prompt: string) => void;
   onMinimize?: () => void;
+  /** True when mounted full-bleed inside the native Android overlay WebView */
+  embeddedInNativeOverlay?: boolean;
 }
 
 function getWhiteboardWsUrl(): string {
@@ -103,6 +108,152 @@ function formatClock(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+async function compressImageForLiveSocket(
+  img: WhiteboardInitialImage,
+  maxSide = 1024,
+  quality = 0.78
+): Promise<WhiteboardInitialImage> {
+  if (!img?.data || typeof document === 'undefined') return img;
+  try {
+    const dataUrl = img.data.startsWith('data:')
+      ? img.data
+      : `data:${img.mimeType || 'image/jpeg'};base64,${img.data}`;
+    const loaded = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = reject;
+      image.src = dataUrl;
+    });
+    const w = loaded.naturalWidth || loaded.width;
+    const h = loaded.naturalHeight || loaded.height;
+    if (!w || !h) return img;
+    const scale = Math.min(1, maxSide / Math.max(w, h));
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return img;
+    ctx.drawImage(loaded, 0, 0, tw, th);
+    const outUrl = canvas.toDataURL('image/jpeg', quality);
+    const commaIdx = outUrl.indexOf(',');
+    if (commaIdx < 0) return img;
+    return { data: outUrl.slice(commaIdx + 1), mimeType: 'image/jpeg' };
+  } catch {
+    return img;
+  }
+}
+
+interface LivePromptBlueprint {
+  extractedQuestion?: string;
+  diagramDescription?: string;
+  diagramBox?: [number, number, number, number] | null;
+  hasPhotoDiagram?: boolean;
+  plannedLines?: Array<{
+    id?: string;
+    lineNumber?: number;
+    kind?: 'heading' | 'text' | 'equation' | 'note' | 'conclusion';
+    text: string;
+  }>;
+  finalAnswer?: string;
+  isContinuation?: boolean;
+}
+
+function countWrittenSolutionLines(evts: WhiteboardTimelineEvent[]): number {
+  let count = 0;
+  for (const e of evts) {
+    if (
+      e.kind === 'draw_command' &&
+      (e.command.type === 'write_board_line' || e.command.type === 'write_formula_step')
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function getPlannedLinesFromPrepared(
+  sol: WhiteboardPreparedSolution | null
+): Array<{
+  id: string;
+  lineNumber: number;
+  kind: 'heading' | 'text' | 'equation' | 'note' | 'conclusion';
+  text: string;
+  color?: string;
+  speakKeywords?: string[];
+  highlightStyle?: 'none' | 'underline' | 'circle' | 'box' | 'pulse';
+  highlightColor?: string;
+}> {
+  if (!sol) return [];
+  if (Array.isArray(sol.liveBoardLines) && sol.liveBoardLines.length > 0) {
+    return sol.liveBoardLines
+      .filter((l) => Boolean(l?.text?.trim()))
+      .map((l, idx) => ({
+        id: l.id || `line-${idx + 1}`,
+        lineNumber: l.lineNumber || idx + 1,
+        kind: l.kind || 'text',
+        text: l.text.trim(),
+        color: l.color,
+        speakKeywords: l.speakKeywords,
+        highlightStyle: l.highlightStyle,
+        highlightColor: l.highlightColor,
+      }));
+  }
+  if (Array.isArray(sol.steps) && sol.steps.length > 0) {
+    const derived: Array<{
+      id: string;
+      lineNumber: number;
+      kind: 'heading' | 'text' | 'equation' | 'note' | 'conclusion';
+      text: string;
+      color?: string;
+    }> = [];
+    let num = 1;
+    for (const st of sol.steps) {
+      if (st.title?.trim()) {
+        derived.push({
+          id: `line-${num}`,
+          lineNumber: num,
+          kind: 'heading',
+          text: st.title.trim(),
+          color: st.color,
+        });
+        num += 1;
+      }
+      if (st.explanation?.trim()) {
+        derived.push({
+          id: `line-${num}`,
+          lineNumber: num,
+          kind: 'text',
+          text: st.explanation.trim(),
+        });
+        num += 1;
+      }
+      if (st.formula?.trim()) {
+        derived.push({
+          id: `line-${num}`,
+          lineNumber: num,
+          kind: 'equation',
+          text: st.formula.trim(),
+          color: st.color,
+        });
+        num += 1;
+      }
+    }
+    if (sol.finalAnswer?.trim()) {
+      derived.push({
+        id: `line-${num}`,
+        lineNumber: num,
+        kind: 'conclusion',
+        text: `Final Answer: ${sol.finalAnswer.trim()}`,
+        color: '#34d399',
+      });
+    }
+    return derived;
+  }
+  return [];
+}
+
 export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   isOpen,
   onClose,
@@ -112,9 +263,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   triggerReason,
   savedSolution = null,
   onSolutionSaved,
+  onTalkLive,
+  talkLiveActive = false,
   onSelectFromScreen,
   onAskInApp,
   onMinimize,
+  embeddedInNativeOverlay = false,
 }) => {
   const [connectionState, setConnectionState] = useState<'idle' | 'connecting' | 'ready' | 'error'>(
     'idle'
@@ -132,6 +286,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
   // Question & Pre-made Steps / Solution
   const [activeQuestion, setActiveQuestion] = useState('');
+  const [subjectTag, setSubjectTag] = useState('');
   const [questionImageUrl, setQuestionImageUrl] = useState<string | null>(null);
   const [preparedSolution, setPreparedSolution] = useState<WhiteboardPreparedSolution | null>(null);
   const [isPreparingSolution, setIsPreparingSolution] = useState(false);
@@ -139,6 +294,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const [replaySeed, setReplaySeed] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isDrawingTurn, setIsDrawingTurn] = useState(false);
+  const [usingFallbackLesson, setUsingFallbackLesson] = useState(false);
   const [followUpInput, setFollowUpInput] = useState('');
   const [micActive, setMicActive] = useState(false);
   const [speakerMuted, setSpeakerMuted] = useState(false);
@@ -153,6 +309,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const onSolutionSavedRef = useRef(onSolutionSaved);
 
   const speakerMutedRef = useRef(false);
+  const micActiveRef = useRef(false);
   const isPausedRef = useRef(false);
   const isAtLiveEdgeRef = useRef(true);
   const viewModeRef = useRef<WhiteboardViewMode>('live');
@@ -175,6 +332,14 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const activeQuestionRef = useRef<string>('');
   const questionImageUrlRef = useRef<string | null>(null);
   const liveConnectedForSessionRef = useRef(false);
+  const fallbackTriggeredRef = useRef(false);
+  const fallbackTimersRef = useRef<number[]>([]);
+  const completionTimersRef = useRef<number[]>([]);
+  const completionTriggeredRef = useRef(false);
+  const autoContinueCountRef = useRef(0);
+  const initialPromptSpecRef = useRef<{ text: string; images: WhiteboardInitialImage[] } | null>(
+    null
+  );
   const captionsEndRef = useRef<HTMLDivElement | null>(null);
 
   // Keep latest prop refs synced without triggering WebSocket reconnects!
@@ -188,6 +353,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   useEffect(() => {
     speakerMutedRef.current = speakerMuted;
   }, [speakerMuted]);
+
+  useEffect(() => {
+    micActiveRef.current = micActive;
+  }, [micActive]);
 
   useEffect(() => {
     isPausedRef.current = isPaused;
@@ -241,7 +410,25 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     if (playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
       nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
     }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
     setIsSpeaking(false);
+  }, []);
+
+  const clearFallbackTimers = useCallback(() => {
+    for (const t of fallbackTimersRef.current) {
+      window.clearTimeout(t);
+    }
+    fallbackTimersRef.current = [];
+    for (const t of completionTimersRef.current) {
+      window.clearTimeout(t);
+    }
+    completionTimersRef.current = [];
   }, []);
 
   const ensurePlaybackCtx = useCallback((): AudioContext | null => {
@@ -278,7 +465,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         src.buffer = buffer;
         src.connect(ctx.destination);
 
-        const startAt = Math.max(ctx.currentTime + 0.015, nextPlayTimeRef.current);
+        // Use an 85ms initial jitter cushion when starting from silence so minor WS jitter never chops voice audio
+        const now = ctx.currentTime;
+        const isStartingFromSilence = nextPlayTimeRef.current <= now + 0.006;
+        const startAt = isStartingFromSilence
+          ? now + 0.085
+          : Math.max(now + 0.015, nextPlayTimeRef.current);
         src.start(startAt);
         nextPlayTimeRef.current = startAt + buffer.duration;
         activeSourcesRef.current.push(src);
@@ -378,17 +570,86 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     }
   }, []);
 
+  const completeRemainingLinesFromPrepared = useCallback((): boolean => {
+    const planned = getPlannedLinesFromPrepared(preparedSolutionRef.current);
+    if (planned.length === 0) return false;
+
+    const alreadyWritten = countWrittenSolutionLines(eventsRef.current);
+    const remaining = planned.slice(alreadyWritten);
+    if (remaining.length === 0) {
+      setIsDrawingTurn(false);
+      window.setTimeout(() => persistCurrentSolution(true), 250);
+      return false;
+    }
+
+    if (completionTriggeredRef.current) return true;
+    completionTriggeredRef.current = true;
+    setIsDrawingTurn(true);
+    setStatusError(null);
+    setConnectionState((prev) => (prev === 'error' ? 'ready' : prev));
+
+    for (const t of completionTimersRef.current) {
+      window.clearTimeout(t);
+    }
+    completionTimersRef.current = [];
+
+    remaining.forEach((line, idx) => {
+      const tid = window.setTimeout(() => {
+        const tMs = getCurrentRecordTimestamp();
+        const lineEvt: WhiteboardTimelineEvent = {
+          id: `comp-${Date.now()}-${idx}`,
+          tMs,
+          kind: 'draw_command',
+          command: {
+            type: 'write_board_line',
+            id: line.id,
+            lineNumber: alreadyWritten + idx + 1,
+            kind: line.kind,
+            text: line.text,
+            color: line.color,
+            speakKeywords: line.speakKeywords,
+          },
+        };
+        setEvents((prev) => [...prev, lineEvt]);
+        setDurationMs((d) => Math.max(d, tMs + 500));
+        if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+          setPlayheadMs(tMs);
+        }
+        if (idx === remaining.length - 1) {
+          setIsDrawingTurn(false);
+          window.setTimeout(() => persistCurrentSolution(true), 250);
+        }
+      }, idx * 360);
+      completionTimersRef.current.push(tid);
+    });
+
+    return true;
+  }, [getCurrentRecordTimestamp, persistCurrentSolution]);
+
   const sendPromptOverSocket = useCallback(
-    (ws: WebSocket, text: string, images?: WhiteboardInitialImage[]) => {
+    async (
+      ws: WebSocket,
+      text: string,
+      images?: WhiteboardInitialImage[],
+      blueprint?: LivePromptBlueprint
+    ) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       const trimmed = text.trim();
-      const safeImages = (images || []).filter((i) => i?.data).slice(0, 4);
-      if (!trimmed && safeImages.length === 0) return;
+      const rawImages = (images || []).filter((i) => i?.data).slice(0, 4);
+      if (!trimmed && rawImages.length === 0 && !blueprint?.extractedQuestion) return;
 
-      stopAudioPlayback();
-      pendingLiveAudioRef.current = [];
+      // Compress images to max 1024px JPEG (0.78) so oversized photos never drop the Live WS (code 1007)
+      const safeImages = await Promise.all(
+        rawImages.map((img) => compressImageForLiveSocket(img, 1024, 0.78))
+      );
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      if (!blueprint?.isContinuation) {
+        stopAudioPlayback();
+        pendingLiveAudioRef.current = [];
+      }
       setIsDrawingTurn(true);
-      if (trimmed) {
+      if (trimmed && !blueprint?.isContinuation) {
         const tMs = getCurrentRecordTimestamp();
         const capEvt: WhiteboardTimelineEvent = {
           id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -408,6 +669,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           type: 'prompt',
           text: trimmed,
           images: safeImages,
+          extractedQuestion: blueprint?.extractedQuestion,
+          diagramDescription: blueprint?.diagramDescription,
+          diagramBox: blueprint?.diagramBox,
+          hasPhotoDiagram: blueprint?.hasPhotoDiagram,
+          plannedLines: blueprint?.plannedLines,
+          finalAnswer: blueprint?.finalAnswer,
+          isContinuation: blueprint?.isContinuation,
           studentContext: studentContextRef.current,
         })
       );
@@ -415,11 +683,143 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     [getCurrentRecordTimestamp, stopAudioPlayback]
   );
 
+  const runRestFallbackLesson = useCallback(
+    async (promptText: string, images?: WhiteboardInitialImage[]) => {
+      if (fallbackTriggeredRef.current) return;
+      // Only skip fallback if actual solution lines are already written on the board!
+      if (countWrittenSolutionLines(eventsRef.current) > 0) return;
+      fallbackTriggeredRef.current = true;
+      setUsingFallbackLesson(true);
+      setIsDrawingTurn(true);
+      setStatusError(null);
+
+      try {
+        const safeImgs = await Promise.all(
+          (images || [])
+            .filter((i) => i?.data)
+            .slice(0, 4)
+            .map((img) => compressImageForLiveSocket(img, 1024, 0.78))
+        );
+        const lesson = await api.generateWhiteboardFallback({
+          prompt: promptText,
+          images: safeImgs,
+          studentContext: studentContextRef.current,
+        });
+        if (!lesson) {
+          setIsDrawingTurn(false);
+          setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
+          return;
+        }
+
+        if (lesson.extractedQuestion) {
+          setActiveQuestion(lesson.extractedQuestion);
+        }
+        if (lesson.subjectTag) {
+          setSubjectTag(lesson.subjectTag);
+        }
+        setPreparedSolution((prev) => ({
+          extractedQuestion: lesson.extractedQuestion || prev?.extractedQuestion,
+          diagramDescription: lesson.diagramDescription || prev?.diagramDescription,
+          diagramBox: lesson.diagramBox ?? prev?.diagramBox ?? null,
+          subjectTag: lesson.subjectTag || prev?.subjectTag,
+          highlightedQuestion: lesson.highlightedQuestion || prev?.highlightedQuestion || '',
+          boardTitle: lesson.boardTitle || prev?.boardTitle || 'Smartboard Solution',
+          needsDiagram: lesson.needsDiagram || Boolean(lesson.diagramBox ?? prev?.diagramBox),
+          liveBoardLines:
+            lesson.liveBoardLines && lesson.liveBoardLines.length > 0
+              ? lesson.liveBoardLines
+              : prev?.liveBoardLines,
+          steps: lesson.steps.length > 0 ? lesson.steps : prev?.steps || [],
+          fullExplanationIntro: lesson.fullExplanationIntro || prev?.fullExplanationIntro,
+          fullSolutionMarkdown: lesson.fullSolutionMarkdown || prev?.fullSolutionMarkdown || '',
+          finalAnswer: lesson.finalAnswer || prev?.finalAnswer || '',
+        }));
+        setIsPreparingSolution(false);
+        setConnectionState('ready');
+        setStatusError(null);
+
+        // Animate commands progressively onto the Smartboard so it feels live & smooth!
+        clearFallbackTimers();
+        const cmds = lesson.commands || [];
+        cmds.forEach((cmd, idx) => {
+          const tid = window.setTimeout(() => {
+            const tMs = getCurrentRecordTimestamp();
+            const evt: WhiteboardTimelineEvent = {
+              id: `fb-${Date.now()}-${idx}`,
+              tMs,
+              kind: 'draw_command',
+              command: cmd,
+            };
+            setEvents((prev) => [...prev, evt]);
+            setDurationMs((d) => Math.max(d, tMs + 700));
+            if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+              setPlayheadMs(tMs);
+            }
+            if (idx === cmds.length - 1) {
+              setIsDrawingTurn(false);
+              window.setTimeout(() => persistCurrentSolution(true), 300);
+            }
+          }, idx * 520);
+          fallbackTimersRef.current.push(tid);
+        });
+
+        if (cmds.length === 0) {
+          setIsDrawingTurn(false);
+        }
+
+        if (lesson.narrationText) {
+          const capT = getCurrentRecordTimestamp();
+          setEvents((prev) => [
+            ...prev,
+            {
+              id: `fb-cap-${Date.now()}`,
+              tMs: capT,
+              kind: 'caption',
+              role: 'assistant',
+              text: lesson.narrationText,
+            },
+          ]);
+          if (!speakerMutedRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try {
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(lesson.narrationText);
+              utter.lang = /[\u0900-\u097F]/.test(lesson.narrationText) ? 'hi-IN' : 'en-IN';
+              utter.rate = 1.02;
+              utter.onstart = () => setIsSpeaking(true);
+              utter.onend = () => setIsSpeaking(false);
+              utter.onerror = () => setIsSpeaking(false);
+              window.speechSynthesis.speak(utter);
+            } catch {
+              // ignore speech synthesis restrictions
+            }
+          }
+        }
+      } catch {
+        setIsDrawingTurn(false);
+        setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
+      }
+    },
+    [clearFallbackTimers, getCurrentRecordTimestamp, persistCurrentSolution]
+  );
+
   const connectLiveSocket = useCallback(
-    (promptOnReady?: { text: string; images?: WhiteboardInitialImage[] }) => {
+    (
+      promptOnReady?: {
+        text: string;
+        images?: WhiteboardInitialImage[];
+        blueprint?: LivePromptBlueprint;
+      },
+      onSocketReady?: (ws: WebSocket) => void
+    ) => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        onSocketReady?.(wsRef.current);
         if (promptOnReady) {
-          sendPromptOverSocket(wsRef.current, promptOnReady.text, promptOnReady.images);
+          void sendPromptOverSocket(
+            wsRef.current,
+            promptOnReady.text,
+            promptOnReady.images,
+            promptOnReady.blueprint
+          );
         }
         return;
       }
@@ -461,21 +861,33 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             role?: 'user' | 'assistant';
             text?: string;
             message?: string;
+            fallbackSuggested?: boolean;
           };
 
           if (msg.type === 'ready') {
             setConnectionState('ready');
             setStatusError(null);
             liveConnectedForSessionRef.current = true;
+            onSocketReady?.(ws);
             if (!sentInitial && promptOnReady) {
               sentInitial = true;
-              sendPromptOverSocket(ws, promptOnReady.text, promptOnReady.images);
+              void sendPromptOverSocket(
+                ws,
+                promptOnReady.text,
+                promptOnReady.images,
+                promptOnReady.blueprint
+              );
             }
           } else if (msg.type === 'draw_command' && msg.command) {
             const cmd = msg.command;
             // ANTI-GLITCH GUARD: NEVER wipe the board mid-solution when commands already exist!
             if (cmd.type === 'clear_board') {
               return;
+            }
+            setStatusError(null);
+            if (cmd.type === 'set_question_text') {
+              if (cmd.questionText) setActiveQuestion(cmd.questionText);
+              if (cmd.subjectTag) setSubjectTag(cmd.subjectTag);
             }
             const tMs = getCurrentRecordTimestamp();
             const drawEvt: WhiteboardTimelineEvent = {
@@ -490,6 +902,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               setPlayheadMs(tMs);
             }
           } else if (msg.type === 'audio' && msg.data) {
+            setStatusError(null);
             const tMs = getCurrentRecordTimestamp();
             // Estimate duration of 24kHz PCM16 mono chunk
             const approxBytes = Math.floor((msg.data.length * 3) / 4);
@@ -511,8 +924,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               playPcm24kNow(msg.data);
             }
           } else if (msg.type === 'interrupted') {
-            stopAudioPlayback();
-            setIsDrawingTurn(false);
+            // ONLY cut off playback when the student's microphone is actually ON!
+            // Prevents spurious VAD/background interruptions from stopping the solution halfway.
+            if (micActiveRef.current) {
+              stopAudioPlayback();
+              setIsDrawingTurn(false);
+            }
           } else if (msg.type === 'transcript' && msg.text) {
             const role = msg.role === 'user' ? 'user' : 'assistant';
             const chunk = msg.text;
@@ -541,18 +958,73 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               setPlayheadMs(tMs);
             }
           } else if (msg.type === 'turn_complete') {
-            setIsDrawingTurn(false);
             const finalT = getCurrentRecordTimestamp();
             setDurationMs((d) => Math.max(d, finalT));
             if (isAtLiveEdgeRef.current && !isPausedRef.current) {
               setPlayheadMs(finalT);
             }
-            // Auto-save completed solution video into AI Chat History -> Solutions!
+
+            const writtenLines = countWrittenSolutionLines(eventsRef.current);
+            const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
+
+            // If Live teacher stopped before writing all planned solution lines, auto-continue seamlessly in voice (up to 2 times),
+            // then guarantee 100% completion from our verified preparedSolution so the board is NEVER stuck empty or unfinished!
+            if (plannedLines.length > 0 && writtenLines < plannedLines.length) {
+              if (
+                autoContinueCountRef.current < 2 &&
+                ws.readyState === WebSocket.OPEN &&
+                !completionTriggeredRef.current &&
+                !micActiveRef.current
+              ) {
+                autoContinueCountRef.current += 1;
+                const remainingPlanned = plannedLines.slice(writtenLines);
+                const nextLineNum = writtenLines + 1;
+                void sendPromptOverSocket(
+                  ws,
+                  `Continue solving immediately from line ${nextLineNum}. Call write_board_line for each remaining step through the final answer while speaking smoothly.`,
+                  [],
+                  {
+                    isContinuation: true,
+                    hasPhotoDiagram: Boolean(questionImageUrlRef.current),
+                    plannedLines: remainingPlanned.map((l, i) => ({
+                      id: l.id,
+                      lineNumber: nextLineNum + i,
+                      kind: l.kind,
+                      text: l.text,
+                    })),
+                    finalAnswer: preparedSolutionRef.current?.finalAnswer,
+                  }
+                );
+                return;
+              }
+              completeRemainingLinesFromPrepared();
+              return;
+            }
+
+            if (writtenLines === 0 && plannedLines.length === 0) {
+              const spec = promptOnReady || initialPromptSpecRef.current;
+              if (spec && !fallbackTriggeredRef.current) {
+                void runRestFallbackLesson(spec.text, spec.images);
+                return;
+              }
+            }
+
+            setIsDrawingTurn(false);
             window.setTimeout(() => persistCurrentSolution(true), 250);
           } else if (msg.type === 'error') {
-            setConnectionState('error');
-            setIsDrawingTurn(false);
-            setStatusError(msg.message || 'Live Whiteboard Tutor encountered an error.');
+            const completedFromPrep = completeRemainingLinesFromPrepared();
+            if (completedFromPrep) {
+              return;
+            }
+            const writtenLines = countWrittenSolutionLines(eventsRef.current);
+            const spec = promptOnReady || initialPromptSpecRef.current;
+            if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+              void runRestFallbackLesson(spec.text, spec.images);
+            } else {
+              setConnectionState('error');
+              setIsDrawingTurn(false);
+              setStatusError(msg.message || 'Live Whiteboard Tutor encountered an error.');
+            }
           }
         } catch {
           // ignore malformed packets
@@ -561,6 +1033,14 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       ws.onerror = () => {
         if (wsRef.current !== ws) return;
+        const completedFromPrep = completeRemainingLinesFromPrepared();
+        if (completedFromPrep) return;
+        const writtenLines = countWrittenSolutionLines(eventsRef.current);
+        const spec = promptOnReady || initialPromptSpecRef.current;
+        if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+          void runRestFallbackLesson(spec.text, spec.images);
+          return;
+        }
         setConnectionState('error');
         setIsDrawingTurn(false);
         setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
@@ -568,15 +1048,25 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
-        setIsDrawingTurn(false);
         liveConnectedForSessionRef.current = false;
+        const completedFromPrep = completeRemainingLinesFromPrepared();
+        if (completedFromPrep) return;
+        const writtenLines = countWrittenSolutionLines(eventsRef.current);
+        const spec = promptOnReady || initialPromptSpecRef.current;
+        if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+          void runRestFallbackLesson(spec.text, spec.images);
+          return;
+        }
+        setIsDrawingTurn(false);
       };
     },
     [
       closeSocketOnly,
+      completeRemainingLinesFromPrepared,
       getCurrentRecordTimestamp,
       persistCurrentSolution,
       playPcm24kNow,
+      runRestFallbackLesson,
       sendPromptOverSocket,
       stopAudioPlayback,
     ]
@@ -605,6 +1095,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     setIsPaused(false);
     setIsScrubbing(false);
     setSavedNotice(false);
+    setUsingFallbackLesson(false);
+    setSubjectTag(studentContextRef.current?.subject || '');
+    fallbackTriggeredRef.current = false;
+    completionTriggeredRef.current = false;
+    autoContinueCountRef.current = 0;
+    initialPromptSpecRef.current = null;
+    clearFallbackTimers();
     audioChunksRef.current = [];
     pendingLiveAudioRef.current = [];
     replayAudioPlayedIdxRef.current = 0;
@@ -618,6 +1115,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setActiveQuestion(saved.question);
       setQuestionImageUrl(saved.imageDataUrl || null);
       setPreparedSolution(saved.preparedSolution);
+      setSubjectTag(saved.preparedSolution?.subjectTag || saved.studentContext?.subject || '');
       setIsPreparingSolution(false);
       setEvents(saved.events || []);
       setDurationMs(totalDur);
@@ -631,8 +1129,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       sessionIdRef.current = `wbsol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       recordStartPerfRef.current = performance.now();
       recordedElapsedMsRef.current = 0;
-      const imgUrl = imgs[0] ? `data:${imgs[0].mimeType || 'image/jpeg'};base64,${imgs[0].data}` : null;
-      setActiveQuestion(prompt || (imgs.length > 0 ? 'Solve the question shown in the image' : ''));
+      const rawFirstImg = imgs[0];
+      const imgUrl = rawFirstImg
+        ? rawFirstImg.data.startsWith('data:')
+          ? rawFirstImg.data
+          : `data:${rawFirstImg.mimeType || 'image/jpeg'};base64,${rawFirstImg.data}`
+        : null;
+      setActiveQuestion(prompt);
       setQuestionImageUrl(imgUrl);
       setPreparedSolution(null);
       setEvents([]);
@@ -641,37 +1144,108 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setIsAtLiveEdge(true);
       setIsDrawingTurn(Boolean(prompt || imgs.length > 0));
 
-      // 1. In parallel, prepare pre-made Steps & Full Solution immediately so Steps & Solution buttons are instant!
+      // Compress attached photos ONCE at high crispness (1280px JPEG) for accurate OCR & diagram cropping
+      const preparedImgsPromise =
+        imgs.length > 0
+          ? Promise.all(imgs.map((img) => compressImageForLiveSocket(img, 1280, 0.84)))
+          : Promise.resolve<WhiteboardInitialImage[]>([]);
+
       if (prompt || imgs.length > 0) {
         setIsPreparingSolution(true);
-        void api
-          .prepareWhiteboardSolution({
-            prompt,
-            images: imgs,
-            studentContext: studentContextRef.current,
+
+        // 1. Open Live Voice + Drawing WebSocket handshake IMMEDIATELY in parallel (no blind prompt yet!)
+        let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
+        const wsReadyPromise = new Promise<WebSocket | null>((resolve) => {
+          resolveWsReady = resolve;
+          window.setTimeout(() => resolve(wsRef.current), 9000);
+        });
+        connectLiveSocket(undefined, (readyWs) => {
+          resolveWsReady?.(readyWs);
+          resolveWsReady = null;
+        });
+
+        // 2. Concurrently extract FULL question + diagramBox + verified solution blueprint!
+        const preparedSolPromise: Promise<WhiteboardPreparedSolution | null> = preparedImgsPromise
+          .then((safeImgs) => {
+            if (!cancelled) {
+              initialPromptSpecRef.current = { text: prompt, images: safeImgs };
+            }
+            return api.prepareWhiteboardSolution({
+              prompt,
+              images: safeImgs,
+              studentContext: studentContextRef.current,
+            });
           })
           .then((sol) => {
-            if (cancelled) return;
+            if (cancelled) return null;
             if (sol) {
+              preparedSolutionRef.current = sol;
               setPreparedSolution(sol);
-              if (!prompt && sol.highlightedQuestion) {
+              if (sol.subjectTag) setSubjectTag(sol.subjectTag);
+              if (sol.extractedQuestion) {
+                setActiveQuestion(sol.extractedQuestion);
+              } else if (!prompt && sol.highlightedQuestion) {
                 setActiveQuestion(sol.highlightedQuestion);
               }
             }
+            return sol;
           })
+          .catch(() => null)
           .finally(() => {
             if (!cancelled) setIsPreparingSolution(false);
           });
-      }
 
-      // 2. Connect Live Voice + Drawing WebSocket ONCE for this session!
-      connectLiveSocket(
-        prompt || imgs.length > 0 ? { text: prompt, images: imgs } : undefined
-      );
+        // 3. Launch Live Teacher with the verified blueprint (allow up to 14s for complex JEE vision OCR so Live gets the full verified blueprint!)
+        const boundedSolPromise = Promise.race<WhiteboardPreparedSolution | null>([
+          preparedSolPromise,
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 14000)),
+        ]);
+
+        void Promise.all([preparedImgsPromise, boundedSolPromise, wsReadyPromise]).then(
+          ([safeImgs, sol, readyWs]) => {
+            if (cancelled) return;
+            const effectiveSol = sol || preparedSolutionRef.current;
+            const plannedLines = getPlannedLinesFromPrepared(effectiveSol);
+            const blueprint: LivePromptBlueprint | undefined = effectiveSol
+              ? {
+                  extractedQuestion: effectiveSol.extractedQuestion || prompt,
+                  diagramDescription: effectiveSol.diagramDescription || '',
+                  diagramBox: effectiveSol.diagramBox ?? null,
+                  hasPhotoDiagram: Boolean(safeImgs.length > 0),
+                  plannedLines: plannedLines.map((l) => ({
+                    id: l.id,
+                    lineNumber: l.lineNumber,
+                    kind: l.kind,
+                    text: l.text,
+                  })),
+                  finalAnswer: effectiveSol.finalAnswer || '',
+                }
+              : safeImgs.length > 0
+                ? { hasPhotoDiagram: true }
+                : undefined;
+
+            if (readyWs && readyWs.readyState === WebSocket.OPEN) {
+              void sendPromptOverSocket(
+                readyWs,
+                prompt || effectiveSol?.extractedQuestion || '',
+                safeImgs,
+                blueprint
+              );
+            } else if (plannedLines.length > 0) {
+              completeRemainingLinesFromPrepared();
+            } else if (!fallbackTriggeredRef.current) {
+              void runRestFallbackLesson(prompt, safeImgs);
+            }
+          }
+        );
+      } else {
+        connectLiveSocket();
+      }
     }
 
     return () => {
       cancelled = true;
+      clearFallbackTimers();
       // Save whatever was taught before closing!
       persistCurrentSolution(false);
       stopMicrophone();
@@ -689,9 +1263,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   }, [
     isOpen,
     sessionOpenKey,
+    clearFallbackTimers,
     closeSocketOnly,
+    completeRemainingLinesFromPrepared,
     connectLiveSocket,
     persistCurrentSolution,
+    runRestFallbackLesson,
+    sendPromptOverSocket,
     stopAudioPlayback,
     stopMicrophone,
   ]);
@@ -765,25 +1343,36 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     playPcm24kNow,
   ]);
 
-  // Reconstruct exact visible commands & captions at current timeline `playheadMs`!
-  const { visibleCommands, visibleCaptions, stepMarkers } = useMemo(() => {
-    const cutoff = isAtLiveEdge && !isScrubbing ? Number.MAX_SAFE_INTEGER : playheadMs;
-    const cmds: WhiteboardDrawCommand[] = [];
-    const caps: Array<{ role: 'user' | 'assistant'; text: string }> = [];
-    const markers: number[] = [];
+  // Reconstruct exact visible commands, captions, and voice-sync speech state at current timeline `playheadMs`!
+  const { visibleCommands, visibleCaptions, stepMarkers, assistantSpeechText, recentSpeechChunk } =
+    useMemo(() => {
+      const cutoff = isAtLiveEdge && !isScrubbing ? Number.MAX_SAFE_INTEGER : playheadMs;
+      const cmds: WhiteboardDrawCommand[] = [];
+      const caps: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+      const assistantChunks: string[] = [];
+      const markers: number[] = [];
 
-    for (const evt of events) {
-      if (evt.kind === 'draw_command') {
-        markers.push(evt.tMs);
-        if (evt.tMs <= cutoff) {
-          cmds.push(evt.command);
+      for (const evt of events) {
+        if (evt.kind === 'draw_command') {
+          markers.push(evt.tMs);
+          if (evt.tMs <= cutoff) {
+            cmds.push(evt.command);
+          }
+        } else if (evt.kind === 'caption' && evt.tMs <= cutoff) {
+          caps.push({ role: evt.role, text: evt.text });
+          if (evt.role === 'assistant') {
+            assistantChunks.push(evt.text);
+          }
         }
-      } else if (evt.kind === 'caption' && evt.tMs <= cutoff) {
-        caps.push({ role: evt.role, text: evt.text });
       }
-    }
-    return { visibleCommands: cmds, visibleCaptions: caps, stepMarkers: markers };
-  }, [events, playheadMs, isAtLiveEdge, isScrubbing]);
+      return {
+        visibleCommands: cmds,
+        visibleCaptions: caps,
+        stepMarkers: markers,
+        assistantSpeechText: assistantChunks.join(' '),
+        recentSpeechChunk: assistantChunks.slice(-2).join(' '),
+      };
+    }, [events, playheadMs, isAtLiveEdge, isScrubbing]);
 
   useEffect(() => {
     captionsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -936,7 +1525,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
   if (!isOpen) return null;
 
-  const hasAssistantTopBar = Boolean(onSelectFromScreen || onAskInApp || onMinimize);
+  const hasAssistantTopBar = Boolean(onTalkLive || onSelectFromScreen || onAskInApp || onMinimize);
   const safeSliderMax = Math.max(durationMs, 1000);
   const safeSliderVal = Math.min(safeSliderMax, playheadMs);
 
@@ -946,25 +1535,50 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       aria-modal="true"
       aria-label="Interactive AI Whiteboard Tutor"
       data-testid="whiteboard-tutor-modal"
-      className="fixed inset-0 z-[75] flex flex-col justify-end bg-[#040210]/80 p-1.5 backdrop-blur-md sm:items-center sm:justify-center sm:p-4"
+      className={
+        embeddedInNativeOverlay
+          ? 'fixed inset-0 z-[75] flex flex-col bg-transparent p-0'
+          : 'fixed inset-0 z-[75] flex flex-col justify-end bg-[#040210]/75 p-1 backdrop-blur-md sm:items-center sm:justify-center sm:p-3'
+      }
       onClick={(e) => {
-        if (e.target === e.currentTarget) handleCloseClean();
+        if (!embeddedInNativeOverlay && e.target === e.currentTarget) handleCloseClean();
       }}
     >
-      <div className="flex w-full max-w-5xl flex-col gap-2">
-        {/* Optional Floating Device Assistant Action Bar directly ABOVE the 80% Whiteboard */}
-        {hasAssistantTopBar && (
+      <div
+        className={
+          embeddedInNativeOverlay
+            ? 'flex h-full w-full flex-col'
+            : 'flex w-full max-w-5xl flex-col gap-1.5'
+        }
+      >
+        {/* Floating Device Assistant Pop-Up Top Bar (Soft Red-Pink / Crimson Glass matching Android pop-up!) */}
+        {hasAssistantTopBar && !embeddedInNativeOverlay && (
           <div
             data-testid="whiteboard-assistant-topbar"
-            className="flex w-full items-center gap-2 rounded-2xl border border-purple-400/35 bg-[#120b2e]/95 px-2.5 py-2 shadow-[0_8px_28px_rgba(4,2,14,0.75)] backdrop-blur-xl"
+            className="flex w-full items-center gap-1.5 rounded-2xl border border-rose-400/40 bg-[#230917]/95 px-2 py-1.5 shadow-[0_8px_28px_rgba(12,2,10,0.82)] backdrop-blur-xl"
           >
+            {onTalkLive && (
+              <button
+                type="button"
+                onClick={onTalkLive}
+                aria-label="Talk Live"
+                className={`flex shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 py-2 text-[11px] font-extrabold transition ${
+                  talkLiveActive
+                    ? 'border-rose-300 bg-gradient-to-r from-[#e11d48] to-[#db2777] text-white shadow-[0_0_14px_rgba(244,63,94,0.55)]'
+                    : 'border-rose-400/40 bg-[#361024]/90 text-rose-100 hover:bg-[#4a1431]'
+                }`}
+              >
+                <Mic className="h-3.5 w-3.5 shrink-0 text-rose-200" />
+                <span className="hidden xs:inline sm:inline">Live</span>
+              </button>
+            )}
             {onSelectFromScreen && (
               <button
                 type="button"
                 onClick={onSelectFromScreen}
-                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-2.5 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
+                className="flex min-w-0 flex-[1.25] items-center justify-center gap-1 rounded-xl border border-rose-400/45 bg-[#381026]/92 px-2 py-2 text-[11px] font-extrabold text-rose-50 transition hover:bg-[#4b1633] sm:text-xs"
               >
-                <Scan className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                <Scan className="h-3.5 w-3.5 shrink-0 text-rose-300" />
                 <span className="truncate">Select from Screen</span>
               </button>
             )}
@@ -972,10 +1586,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               <button
                 type="button"
                 onClick={() => onAskInApp(followUpInput.trim() || activeQuestion || initialPrompt)}
-                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/50 bg-gradient-to-r from-[#7c3aed]/80 to-[#db2777]/80 px-2.5 py-2 text-xs font-extrabold text-white transition hover:brightness-110"
+                className="flex min-w-0 flex-1 items-center justify-center gap-1 rounded-xl border border-pink-400/55 bg-gradient-to-r from-[#be185d]/90 to-[#e11d48]/90 px-2 py-2 text-[11px] font-extrabold text-white shadow-[0_0_14px_rgba(225,29,72,0.35)] transition hover:brightness-110 sm:text-xs"
               >
                 <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">Ask in App</span>
+                <span className="truncate">ASK IN APP</span>
               </button>
             )}
             {onMinimize && (
@@ -983,19 +1597,25 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                 type="button"
                 onClick={onMinimize}
                 aria-label="Minimise"
-                className="flex shrink-0 items-center justify-center gap-1 rounded-xl border border-purple-400/35 bg-purple-950/70 px-3 py-2 text-xs font-bold text-indigo-100 transition hover:bg-purple-900/80"
+                className="flex shrink-0 items-center justify-center gap-1 rounded-xl border border-rose-400/40 bg-[#2d0c1f]/90 px-2.5 py-2 text-[11px] font-bold text-rose-100 transition hover:bg-[#44132e]"
               >
-                <Minimize2 className="h-3.5 w-3.5" />
+                <Minimize2 className="h-3.5 w-3.5 text-rose-200" />
                 <span className="hidden sm:inline">Minimise</span>
               </button>
             )}
           </div>
         )}
 
-        {/* 80%-Height Dark Purple/Navy Classroom Smartboard Container */}
+        {/* 90%-Height Dark Purple/Navy Classroom Smartboard Container (preserves board palette!) */}
         <div
           data-testid="whiteboard-tutor-panel"
-          className="flex h-[82dvh] w-full flex-col overflow-hidden rounded-3xl border border-fuchsia-400/35 bg-gradient-to-b from-[#130d38] via-[#0c0826] to-[#070518] text-white shadow-[0_20px_64px_rgba(6,3,22,0.92)] sm:h-[80dvh]"
+          className={`flex w-full flex-col overflow-hidden border border-fuchsia-400/40 bg-gradient-to-b from-[#130d38] via-[#0c0826] to-[#070518] text-white shadow-[0_20px_64px_rgba(6,3,22,0.92)] ${
+            embeddedInNativeOverlay
+              ? 'h-full rounded-[24px]'
+              : hasAssistantTopBar
+                ? 'h-[calc(90dvh-52px)] rounded-t-[26px] rounded-b-2xl sm:h-[90dvh] sm:rounded-3xl'
+                : 'h-[90dvh] rounded-t-[26px] rounded-b-2xl sm:rounded-3xl'
+          }`}
         >
           {/* Header Bar */}
           <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-purple-400/20 bg-[#120b30]/95 px-2.5 py-2 sm:gap-2 sm:px-5">
@@ -1099,86 +1719,83 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           </div>
 
           {/* ================================================================ */}
-          {/* TOP BOARD 2-BUTTON MODE BAR (Steps / Solution <-> Live Solution) */}
+          {/* TOP BOARD 3-BUTTON MODE BAR (Live Solution | Steps | Solution)   */}
+          {/* Always shows all 3 tabs in fixed order so there is zero confusion */}
           {/* ================================================================ */}
           <div
+            role="tablist"
+            aria-label="Smartboard view modes"
             data-testid="whiteboard-mode-bar"
-            className="flex shrink-0 items-center gap-2 border-b border-purple-400/20 bg-[#0e0829]/95 px-3 py-2 sm:px-5"
+            className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-purple-400/20 bg-[#0e0829]/95 px-2.5 py-2 sm:gap-2 sm:px-5"
           >
-            {viewMode === 'live' && (
-              <>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-steps"
-                  onClick={() => handleSwitchMode('steps')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
-                >
-                  <ListOrdered className="h-3.5 w-3.5 text-cyan-300" />
-                  <span>Steps</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-solution"
-                  onClick={() => handleSwitchMode('solution')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-extrabold text-emerald-100 transition hover:bg-emerald-500/25"
-                >
-                  <BookOpenText className="h-3.5 w-3.5 text-emerald-300" />
-                  <span>Solution</span>
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'live'}
+              data-testid="whiteboard-btn-live"
+              onClick={() => handleSwitchMode('live')}
+              className={`flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2 py-2 text-[11px] font-extrabold transition sm:px-3 sm:text-xs ${
+                viewMode === 'live'
+                  ? 'border-fuchsia-400/75 bg-gradient-to-r from-[#7c3aed] to-[#db2777] text-white shadow-[0_0_16px_rgba(217,70,239,0.4)]'
+                  : 'border-fuchsia-400/30 bg-fuchsia-500/10 text-fuchsia-100/85 hover:bg-fuchsia-500/20 hover:text-white'
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">Live Solution</span>
+            </button>
 
-            {viewMode === 'steps' && (
-              <>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-live"
-                  onClick={() => handleSwitchMode('live')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/60 bg-gradient-to-r from-[#7c3aed]/80 to-[#ec4899]/80 px-3 py-2 text-xs font-extrabold text-white shadow-[0_0_16px_rgba(217,70,239,0.35)] transition hover:brightness-110"
-                >
-                  <Radio className="h-3.5 w-3.5" />
-                  <span>Live Solution</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-solution"
-                  onClick={() => handleSwitchMode('solution')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-extrabold text-emerald-100 transition hover:bg-emerald-500/25"
-                >
-                  <BookOpenText className="h-3.5 w-3.5 text-emerald-300" />
-                  <span>Solution</span>
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'steps'}
+              data-testid="whiteboard-btn-steps"
+              onClick={() => handleSwitchMode('steps')}
+              className={`flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2 py-2 text-[11px] font-extrabold transition sm:px-3 sm:text-xs ${
+                viewMode === 'steps'
+                  ? 'border-cyan-300/80 bg-cyan-500/30 text-white shadow-[0_0_14px_rgba(34,211,238,0.32)]'
+                  : 'border-cyan-400/30 bg-cyan-500/10 text-cyan-100/85 hover:bg-cyan-500/20 hover:text-white'
+              }`}
+            >
+              <ListOrdered className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+              <span className="truncate">Steps</span>
+            </button>
 
-            {viewMode === 'solution' && (
-              <>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-steps"
-                  onClick={() => handleSwitchMode('steps')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/25"
-                >
-                  <ListOrdered className="h-3.5 w-3.5 text-cyan-300" />
-                  <span>Steps</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="whiteboard-btn-live"
-                  onClick={() => handleSwitchMode('live')}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/60 bg-gradient-to-r from-[#7c3aed]/80 to-[#ec4899]/80 px-3 py-2 text-xs font-extrabold text-white shadow-[0_0_16px_rgba(217,70,239,0.35)] transition hover:brightness-110"
-                >
-                  <Radio className="h-3.5 w-3.5" />
-                  <span>Live Solution</span>
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'solution'}
+              data-testid="whiteboard-btn-solution"
+              onClick={() => handleSwitchMode('solution')}
+              className={`flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-2 py-2 text-[11px] font-extrabold transition sm:px-3 sm:text-xs ${
+                viewMode === 'solution'
+                  ? 'border-emerald-300/80 bg-emerald-500/30 text-white shadow-[0_0_14px_rgba(52,211,153,0.32)]'
+                  : 'border-emerald-400/30 bg-emerald-500/10 text-emerald-100/85 hover:bg-emerald-500/20 hover:text-white'
+              }`}
+            >
+              <BookOpenText className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+              <span className="truncate">Solution</span>
+            </button>
           </div>
 
-          {/* Error Banner if any */}
+          {/* Error Banner with instant Retry action if any */}
           {statusError && (
-            <div className="shrink-0 border-b border-rose-400/30 bg-rose-500/15 px-4 py-1.5 text-xs font-semibold text-rose-200">
-              {statusError}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-rose-400/30 bg-rose-500/15 px-3.5 py-1.5 text-xs font-semibold text-rose-200 sm:px-5">
+              <span className="min-w-0 flex-1">{statusError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  fallbackTriggeredRef.current = false;
+                  setStatusError(null);
+                  const imgs = (initialImagesRef.current || []).filter((i) => i?.data).slice(0, 4);
+                  connectLiveSocket({
+                    text: activeQuestionRef.current || initialPromptRef.current,
+                    images: imgs,
+                  });
+                }}
+                className="shrink-0 rounded-lg border border-rose-300/45 bg-rose-500/25 px-2.5 py-1 text-[11px] font-extrabold text-white transition hover:bg-rose-500/40"
+              >
+                Retry
+              </button>
             </div>
           )}
 
@@ -1189,10 +1806,14 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               viewMode={viewMode}
               questionText={activeQuestion}
               highlightedQuestion={preparedSolution?.highlightedQuestion}
+              subjectTag={subjectTag || preparedSolution?.subjectTag}
               questionImageUrl={questionImageUrl}
               preparedSolution={preparedSolution}
               isPreparingSolution={isPreparingSolution}
-              isLiveDrawing={connectionState === 'connecting' || isDrawingTurn}
+              isLiveDrawing={connectionState === 'connecting' || isDrawingTurn || (usingFallbackLesson && isDrawingTurn)}
+              isSpeaking={isSpeaking}
+              assistantSpeechText={assistantSpeechText}
+              recentSpeechChunk={recentSpeechChunk}
               isScrubbing={isScrubbing || !isAtLiveEdge}
               replaySeed={replaySeed}
             />
@@ -1213,7 +1834,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                   <span className="mr-1.5 text-[10px] font-black uppercase opacity-75">
                     {cap.role === 'user' ? 'You:' : 'Teacher:'}
                   </span>
-                  {cap.text}
+                  <WhiteboardMathText text={cap.text} />
                 </p>
               ))}
               <div ref={captionsEndRef} />

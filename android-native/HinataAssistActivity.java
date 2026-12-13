@@ -66,6 +66,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -252,6 +257,8 @@ public class HinataAssistActivity extends Activity {
         }
         sResponseReadyUnread = false;
         sSavedDraftPrompt = "";
+        sExplainWithDrawingEnabled = false;
+        sSelectedActionMode = ACTION_MODE_NONE;
     }
 
     public static void clearResponseReadyFlag() {
@@ -314,6 +321,14 @@ public class HinataAssistActivity extends Activity {
     private LinearLayout minimisePillBtn;
     private TextView minimisePillLabel;
     private FrameLayout answerCardContainer;
+    private FrameLayout smartboardCardContainer;
+    private WebView smartboardWebView;
+    private boolean isSmartboardOverlayOpen = false;
+    private boolean smartboardPageReady = false;
+    private String pendingSmartboardPayloadJson = null;
+    private String lastSmartboardPrompt = "";
+    private List<String> lastSmartboardImages = Collections.emptyList();
+    private Runnable refreshDrawToggleUiRunnable;
     private ScrollView answerScrollView;
     private LinearLayout answerMessagesList;
     private FrameLayout ttsSpeakerBtn;
@@ -571,6 +586,7 @@ public class HinataAssistActivity extends Activity {
             } catch (Throwable ignored) {}
             textToSpeech = null;
         }
+        destroySmartboardWebView();
         recycleLocalBitmap();
         if (!isMinimizing && !isPickingGalleryImage && !isHandingOffToApp) {
             // Strict privacy & memory cleanup: clear RAM screenshot & temporary session on full close
@@ -600,6 +616,10 @@ public class HinataAssistActivity extends Activity {
     public void onBackPressed() {
         if (isSelectingOnScreen) {
             exitScreenSelectionMode();
+            return;
+        }
+        if (isSmartboardOverlayOpen) {
+            closeInOverlaySmartboard(true);
             return;
         }
         synchronized (sSessionTurns) {
@@ -828,6 +848,13 @@ public class HinataAssistActivity extends Activity {
         }
 
         // Fresh Home-button Assist launch: consume fresh RAM screenshot ONCE for immediate selection!
+        // Reset ALL toggle buttons so NOTHING starts pre-selected on a fresh pop-up launch!
+        sExplainWithDrawingEnabled = false;
+        sSelectedActionMode = ACTION_MODE_NONE;
+        closeInOverlaySmartboard(false);
+        if (refreshDrawToggleUiRunnable != null) {
+            refreshDrawToggleUiRunnable.run();
+        }
         cancelActiveRequest();
         recycleLocalBitmap();
         localAssistBitmap = HinataAssistantPlugin.consumeFreshAssistBitmapCopy();
@@ -1014,8 +1041,11 @@ public class HinataAssistActivity extends Activity {
         topBarRow.setVisibility(View.GONE);
 
         selectAgainPillBtn = buildCompactNeonPillButton(new ScanCropIconView(this), "Select from Screen");
-        // Always capture the CURRENT live screen when user taps Select from Screen above the Answer Card!
+        // Always capture the CURRENT live screen when user taps Select from Screen above the Answer/Smartboard Card!
         selectAgainPillBtn.setOnClickListener(v -> {
+            if (isSmartboardOverlayOpen) {
+                closeInOverlaySmartboard(false);
+            }
             setSelectedActionMode(ACTION_MODE_SELECT_SCREEN);
             triggerSelectFromScreen(true);
         });
@@ -1028,7 +1058,16 @@ public class HinataAssistActivity extends Activity {
         topBarRow.addView(selectAgainPillBtn, selectAgainLp);
 
         askInAppTopPillBtn = buildCompactNeonPillButton(new OpenInAppIconView(this), "ASK IN APP");
-        askInAppTopPillBtn.setOnClickListener(v -> openInAppAiChat());
+        askInAppTopPillBtn.setOnClickListener(v -> {
+            if (isSmartboardOverlayOpen) {
+                String sbPrompt = lastSmartboardPrompt != null ? lastSmartboardPrompt : "";
+                List<String> sbImages = lastSmartboardImages != null ? lastSmartboardImages : Collections.emptyList();
+                closeInOverlaySmartboard(false);
+                openInAppAiChatInternal(sbPrompt, sbImages, false);
+            } else {
+                openInAppAiChat();
+            }
+        });
         LinearLayout.LayoutParams askTopLp = new LinearLayout.LayoutParams(
             0,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1126,6 +1165,27 @@ public class HinataAssistActivity extends Activity {
 
         bottomColumn.addView(answerCardContainer);
 
+        // In-Overlay 90%-Height Dark Purple/Navy AI Smartboard Container (runs right inside the Pop-Up — NEVER launches MainActivity!)
+        smartboardCardContainer = new FrameLayout(this);
+        smartboardCardContainer.setClickable(true);
+        GradientDrawable sbFrameBg = new GradientDrawable();
+        sbFrameBg.setColor(0xFF0A0720);
+        sbFrameBg.setCornerRadius(dp(24));
+        sbFrameBg.setStroke(dp(1), 0x88A855F7);
+        smartboardCardContainer.setBackground(sbFrameBg);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            smartboardCardContainer.setClipToOutline(true);
+        }
+        int targetSmartboardH = Math.max(dp(420), Math.round(screenH * 0.90f) - dp(76));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            targetSmartboardH
+        );
+        sbLp.bottomMargin = dp(4);
+        smartboardCardContainer.setLayoutParams(sbLp);
+        smartboardCardContainer.setVisibility(View.GONE);
+        bottomColumn.addView(smartboardCardContainer);
+
         // Floating Neon Action Pills above prompt bar (Android-fitted full-width row):
         // Talk Live cleanly above; primary row has [Select from Screen] (LEFT) + [ASK IN APP] (RIGHT)
         floatingPillsRow = new LinearLayout(this);
@@ -1187,21 +1247,24 @@ public class HinataAssistActivity extends Activity {
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setCornerRadius(dp(8));
             if (sExplainWithDrawingEnabled) {
-                pillBg.setColor(0xD95B21B6);
-                pillBg.setStroke(dp(1), 0xFFE879F9);
-                badgeBg.setColor(0xFF34D399);
+                // Soft Crimson / Red-Pink active glass matching the Device Assistant pop-up buttons
+                pillBg.setColor(0xE6BE185D);
+                pillBg.setStroke(dp(1), 0xFFFF7AA2);
+                badgeBg.setColor(0xFFFFE4E6);
                 drawExplainBadgeView.setText("ON");
-                drawExplainBadgeView.setTextColor(0xFF070518);
+                drawExplainBadgeView.setTextColor(0xFF4C0519);
             } else {
-                pillBg.setColor(0xCC1A103B);
-                pillBg.setStroke(dp(1), 0x88A855F7);
-                badgeBg.setColor(0x33FFFFFF);
+                // Soft Red-Pink dark glass idle state matching Talk Live / Select from Screen / ASK IN APP
+                pillBg.setColor(0xCC2C0B1C);
+                pillBg.setStroke(dp(1), 0x88FF2E7E);
+                badgeBg.setColor(0x33FF6B9D);
                 drawExplainBadgeView.setText("OFF");
-                drawExplainBadgeView.setTextColor(0xFFE0E7FF);
+                drawExplainBadgeView.setTextColor(0xFFFFE4E6);
             }
             drawExplainPillBtn.setBackground(pillBg);
             drawExplainBadgeView.setBackground(badgeBg);
         };
+        refreshDrawToggleUiRunnable = refreshDrawToggleUi;
         refreshDrawToggleUi.run();
         drawExplainPillBtn.setOnClickListener(v -> {
             sExplainWithDrawingEnabled = !sExplainWithDrawingEnabled;
@@ -2219,6 +2282,154 @@ public class HinataAssistActivity extends Activity {
         return false;
     }
 
+    private final class AndroidSmartboardBridge {
+        @JavascriptInterface
+        public void onClose() {
+            mainHandler.post(() -> closeInOverlaySmartboard(true));
+        }
+
+        @JavascriptInterface
+        public void onAskInApp(String promptText) {
+            mainHandler.post(() -> {
+                String finalPrompt = (promptText != null && !promptText.trim().isEmpty())
+                    ? promptText.trim()
+                    : (lastSmartboardPrompt != null ? lastSmartboardPrompt : "");
+                List<String> imgs = lastSmartboardImages != null
+                    ? lastSmartboardImages
+                    : Collections.emptyList();
+                closeInOverlaySmartboard(false);
+                openInAppAiChatInternal(finalPrompt, imgs, false);
+            });
+        }
+    }
+
+    @SuppressWarnings("SetJavaScriptEnabled")
+    private void ensureSmartboardWebViewCreated() {
+        if (smartboardWebView != null || smartboardCardContainer == null) return;
+        smartboardWebView = new WebView(this);
+        smartboardWebView.setBackgroundColor(Color.TRANSPARENT);
+        smartboardWebView.setVerticalScrollBarEnabled(false);
+        WebSettings settings = smartboardWebView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        smartboardWebView.addJavascriptInterface(new AndroidSmartboardBridge(), "AndroidSmartboardBridge");
+        smartboardWebView.setWebChromeClient(new WebChromeClient());
+        smartboardWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                smartboardPageReady = true;
+                if (pendingSmartboardPayloadJson != null) {
+                    String payloadToSend = pendingSmartboardPayloadJson;
+                    pendingSmartboardPayloadJson = null;
+                    dispatchSmartboardPayloadToWebView(payloadToSend);
+                }
+            }
+        });
+        smartboardCardContainer.removeAllViews();
+        smartboardCardContainer.addView(smartboardWebView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+    }
+
+    private void dispatchSmartboardPayloadToWebView(String jsonPayload) {
+        if (smartboardWebView == null || jsonPayload == null) return;
+        final String js = "try{window.__HINATA_SMARTBOARD_PAYLOAD__=" + jsonPayload
+            + ";if(typeof window.__HINATA_LAUNCH_SMARTBOARD__==='function'){window.__HINATA_LAUNCH_SMARTBOARD__("
+            + jsonPayload + ");}}catch(e){}";
+        smartboardWebView.post(() -> {
+            if (smartboardWebView == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                smartboardWebView.evaluateJavascript(js, null);
+            } else {
+                smartboardWebView.loadUrl("javascript:" + js);
+            }
+        });
+    }
+
+    private void openInOverlaySmartboard(String prompt, List<String> imagesBase64) {
+        String effectivePrompt = (prompt != null && !prompt.trim().isEmpty())
+            ? prompt.trim()
+            : "Explain this clearly step by step on the AI Smartboard.";
+        lastSmartboardPrompt = effectivePrompt;
+        lastSmartboardImages = imagesBase64 != null
+            ? new ArrayList<>(imagesBase64)
+            : Collections.emptyList();
+
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("prompt", effectivePrompt);
+            payload.put("reason", sExplainWithDrawingEnabled ? "manual_toggle" : "drawing_keyword");
+            JSONArray imgs = new JSONArray();
+            if (imagesBase64 != null) {
+                for (String b64 : imagesBase64) {
+                    if (b64 == null || b64.isEmpty()) continue;
+                    JSONObject imgObj = new JSONObject();
+                    imgObj.put("data", b64);
+                    imgObj.put("mimeType", "image/jpeg");
+                    imgs.put(imgObj);
+                }
+            }
+            payload.put("images", imgs);
+            pendingSmartboardPayloadJson = payload.toString();
+        } catch (Throwable ignored) {
+            pendingSmartboardPayloadJson = null;
+        }
+
+        ensureSmartboardWebViewCreated();
+        isSmartboardOverlayOpen = true;
+        updateChromeVisibility();
+
+        String apiBase = sWarmConnectedApiBase != null
+            ? sWarmConnectedApiBase
+            : HinataAssistantPlugin.getStoredApiBaseUrl(getApplicationContext());
+        if (apiBase == null || apiBase.trim().isEmpty()) {
+            apiBase = HinataAssistantPlugin.DEFAULT_API_BASE_URL;
+        }
+        String embedUrl = apiBase.replaceAll("/+$", "") + "/?embedSmartboard=1";
+
+        if (smartboardWebView != null) {
+            if (smartboardPageReady && pendingSmartboardPayloadJson != null) {
+                String payloadToSend = pendingSmartboardPayloadJson;
+                pendingSmartboardPayloadJson = null;
+                dispatchSmartboardPayloadToWebView(payloadToSend);
+            } else {
+                smartboardPageReady = false;
+                smartboardWebView.loadUrl(embedUrl);
+            }
+        }
+    }
+
+    private void closeInOverlaySmartboard(boolean refreshChrome) {
+        isSmartboardOverlayOpen = false;
+        if (smartboardCardContainer != null) {
+            smartboardCardContainer.setVisibility(View.GONE);
+        }
+        if (refreshChrome) {
+            updateChromeVisibility();
+        }
+    }
+
+    private void destroySmartboardWebView() {
+        isSmartboardOverlayOpen = false;
+        smartboardPageReady = false;
+        pendingSmartboardPayloadJson = null;
+        if (smartboardWebView != null) {
+            try {
+                if (smartboardCardContainer != null) {
+                    smartboardCardContainer.removeView(smartboardWebView);
+                }
+                smartboardWebView.stopLoading();
+                smartboardWebView.loadUrl("about:blank");
+                smartboardWebView.destroy();
+            } catch (Throwable ignored) {}
+            smartboardWebView = null;
+        }
+    }
+
     private void submitPrompt(String rawPrompt) {
         String prompt = rawPrompt != null ? rawPrompt.trim() : "";
         List<String> attachedImages = getStagedImagesSnapshot();
@@ -2239,11 +2450,20 @@ public class HinataAssistActivity extends Activity {
             }
         }
 
-        // If "Explain Step by step with drawing" is ON or smart auto-trigger fires, launch live Whiteboard Tutor in-app!
+        // If "Explain Step by step with drawing" is ON or smart auto-trigger fires,
+        // open the 90%-height AI Smartboard RIGHT INSIDE this floating overlay (NEVER launch MainActivity!).
         if (shouldAutoLaunchWhiteboard(prompt, priorTurns)) {
+            synchronized (sSessionTurns) {
+                sStagedImagesBase64.clear();
+                sPreExtractedImageSignature = null;
+                sPreExtractedImageContext = null;
+            }
             sSavedDraftPrompt = "";
             if (promptInput != null) promptInput.setText("");
-            openInAppAiChatInternal(prompt, attachedImages, true);
+            hideSoftKeyboard();
+            refreshCroppedChipFromState();
+            exitScreenSelectionMode();
+            openInOverlaySmartboard(prompt, attachedImages);
             return;
         }
 
@@ -2820,6 +3040,46 @@ public class HinataAssistActivity extends Activity {
 
         if (thinkingWarpScanView != null) {
             thinkingWarpScanView.setScanning(false);
+        }
+
+        // In-Overlay 90%-Height AI Smartboard mode: keep soft crimson-pink top action pills cleanly above the Smartboard!
+        if (isSmartboardOverlayOpen && !isSelectingOnScreen) {
+            hideSoftKeyboard();
+            rootLayout.setBackgroundColor(0x660D030A);
+            answerCardContainer.setVisibility(View.GONE);
+            floatingPillsRow.setVisibility(View.GONE);
+            promptCard.setVisibility(View.GONE);
+            thinkingBar.setVisibility(View.GONE);
+            topBarRow.setVisibility(View.VISIBLE);
+            selectAgainPillBtn.setVisibility(View.VISIBLE);
+            if (askInAppTopPillBtn != null) {
+                askInAppTopPillBtn.setVisibility(View.VISIBLE);
+            }
+            if (topBarSpacer != null) {
+                topBarSpacer.setVisibility(View.GONE);
+            }
+            if (minimisePillLabel != null) {
+                float density = getResources().getDisplayMetrics().density;
+                int screenWidthDp = Math.round(getResources().getDisplayMetrics().widthPixels / Math.max(1f, density));
+                minimisePillLabel.setVisibility(screenWidthDp < 345 ? View.GONE : View.VISIBLE);
+            }
+            minimisePillBtn.setVisibility(View.VISIBLE);
+            if (smartboardCardContainer != null) {
+                int screenH = getResources().getDisplayMetrics().heightPixels;
+                int targetSbH = Math.max(dp(420), Math.round(screenH * 0.90f) - dp(76));
+                ViewGroup.LayoutParams sbLp = smartboardCardContainer.getLayoutParams();
+                if (sbLp != null && sbLp.height != targetSbH) {
+                    sbLp.height = targetSbH;
+                    smartboardCardContainer.setLayoutParams(sbLp);
+                }
+                smartboardCardContainer.setVisibility(View.VISIBLE);
+            }
+            wasAnswerCardVisible = false;
+            return;
+        }
+
+        if (smartboardCardContainer != null) {
+            smartboardCardContainer.setVisibility(View.GONE);
         }
 
         boolean showAnswerCard = (hasTurns || liveActive) && !isSelectingOnScreen;

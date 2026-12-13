@@ -15,7 +15,21 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  pauseFirestoreNetworkForQuota,
+} from '../firebase';
+import {
+  didChapterSectionChange,
+  didQuizContentChange,
+  didUserProfileChange,
+  isFirestoreQuotaExceededError,
+  isFirestoreQuotaPaused,
+  markFirestoreQuotaExceeded,
+} from '../utils/firestoreQuotaGuard';
 import type {
   BoardId,
   ChapterSectionRecord,
@@ -198,9 +212,19 @@ export interface CloudUserProfileData {
   isNewProfile?: boolean;
 }
 
+// Session-level cache of UIDs whose /users/{uid} document has already been confirmed to exist.
+// Prevents helper writes (chapter sections, video cache) from re-reading or re-writing /users/{uid}.
+const ensuredCloudProfileUids = new Set<string>();
+
+async function ensureCloudUserProfileExistsFast(user: User): Promise<void> {
+  const uid = sanitizeId(user.uid, 'user');
+  if (ensuredCloudProfileUids.has(uid) || isFirestoreQuotaPaused()) return;
+  await ensureCloudUserProfile(user, {});
+}
+
 /**
  * Ensures /users/{uid} exists (required by Master Gate before writing subcollection quizzes)
- * and syncs student profile/settings cleanly.
+ * and syncs student profile/settings cleanly — skipping no-op writes to conserve Firestore quota.
  */
 export async function ensureCloudUserProfile(
   user: User,
@@ -217,13 +241,6 @@ export async function ensureCloudUserProfile(
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
 
-  let snap;
-  try {
-    snap = await getDoc(ref);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
-
   const fallbackName = clampString(
     input.userName || user.displayName || user.email?.split('@')[0],
     60,
@@ -231,6 +248,26 @@ export async function ensureCloudUserProfile(
   );
   const fallbackClass = clampString(input.studentClass, 60, 'Class 10');
   const today = new Date().toISOString().slice(0, 10);
+
+  if (isFirestoreQuotaPaused()) {
+    return {
+      uid,
+      userName: fallbackName,
+      studentClass: fallbackClass,
+      streakDays: clampNumber(input.streakDays, 0, 10000, 1),
+      lastStudyDate: clampOptionalString(input.lastStudyDate || today, 32),
+      theme: input.theme === 'light' ? 'light' : 'dark',
+      autoShareQuizzes: input.autoShareQuizzes !== false,
+      isNewProfile: false,
+    };
+  }
+
+  let snap;
+  try {
+    snap = await getDoc(ref);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
 
   if (!snap.exists()) {
     const resolvedTheme: 'dark' | 'light' = input.theme === 'light' ? 'light' : 'dark';
@@ -247,6 +284,7 @@ export async function ensureCloudUserProfile(
     };
     try {
       await setDoc(ref, payload);
+      ensuredCloudProfileUids.add(uid);
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, path);
     }
@@ -262,7 +300,8 @@ export async function ensureCloudUserProfile(
     };
   }
 
-  const existing = snap.data();
+  ensuredCloudProfileUids.add(uid);
+  const existing = snap.data() as Record<string, unknown>;
   const nextProfile: CloudUserProfileData = {
     uid,
     userName: clampString(input.userName || existing.userName || fallbackName, 60, 'Student'),
@@ -284,18 +323,20 @@ export async function ensureCloudUserProfile(
         : Boolean(existing.autoShareQuizzes),
   };
 
-  try {
-    await updateDoc(ref, {
-      userName: nextProfile.userName,
-      studentClass: nextProfile.studentClass,
-      streakDays: nextProfile.streakDays,
-      lastStudyDate: nextProfile.lastStudyDate,
-      theme: nextProfile.theme,
-      autoShareQuizzes: nextProfile.autoShareQuizzes,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  if (didUserProfileChange(existing, nextProfile)) {
+    try {
+      await updateDoc(ref, {
+        userName: nextProfile.userName,
+        studentClass: nextProfile.studentClass,
+        streakDays: nextProfile.streakDays,
+        lastStudyDate: nextProfile.lastStudyDate,
+        theme: nextProfile.theme,
+        autoShareQuizzes: nextProfile.autoShareQuizzes,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
   }
 
   return { ...nextProfile, isNewProfile: false };
@@ -310,7 +351,12 @@ export async function syncMyQuizToCloud(
   quiz: QuizFile,
   profileFallback?: { userName?: string | null; studentClass?: string | null }
 ): Promise<void> {
-  if (quiz.isCommunity || quiz.isWeakPractice || quiz.sourceSummary === 'Weak Bank Generator') {
+  if (
+    isFirestoreQuotaPaused() ||
+    quiz.isCommunity ||
+    quiz.isWeakPractice ||
+    quiz.sourceSummary === 'Weak Bank Generator'
+  ) {
     return;
   }
 
@@ -371,7 +417,8 @@ export async function syncMyQuizToCloud(
       handleFirestoreError(err, OperationType.CREATE, path);
     }
   } else {
-    const updatePayload = {
+    const existingData = snap.data() as Record<string, unknown>;
+    const nextContentFields = {
       title: clampString(quiz.title, 140, 'Untitled Study Session'),
       subject: clampString(quiz.subject, 80, 'General'),
       language: clampString(quiz.language, 40, 'auto'),
@@ -385,15 +432,19 @@ export async function syncMyQuizToCloud(
           : -1,
       questions,
       attemptHistory: attempts,
-      updatedAt: serverTimestamp(),
     };
-    try {
-      await updateDoc(ref, updatePayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+    if (didQuizContentChange(existingData, nextContentFields)) {
+      try {
+        await updateDoc(ref, {
+          ...nextContentFields,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     }
     // If pinned changed, run Action 1 metadata update cleanly
-    if (Boolean(snap.data().pinned) !== Boolean(quiz.pinned)) {
+    if (Boolean(existingData.pinned) !== Boolean(quiz.pinned)) {
       try {
         await updateDoc(ref, {
           pinned: Boolean(quiz.pinned),
@@ -433,6 +484,7 @@ export async function publishSharedQuizOnceToCloud(
   displayName?: string | null
 ): Promise<boolean> {
   if (
+    isFirestoreQuotaPaused() ||
     quiz.isCommunity ||
     quiz.isWeakPractice ||
     !quiz.isShared ||
@@ -567,6 +619,7 @@ export async function publishSharedQuizOnceToCloud(
 }
 
 export async function unpublishSharedQuizFromCloud(user: User, quiz: QuizFile): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
   const uid = sanitizeId(user.uid, 'user');
   const candidateIds = new Set<string>();
   candidateIds.add(computeStableSharedQuizId(uid, quiz.id));
@@ -595,6 +648,7 @@ export async function unpublishSharedQuizFromCloud(user: User, quiz: QuizFile): 
 }
 
 export async function deleteMyQuizFromCloud(user: User, quizId: string): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
   const uid = sanitizeId(user.uid, 'user');
   const safeQuizId = sanitizeId(quizId, 'quiz');
   const path = `users/${uid}/quizzes/${safeQuizId}`;
@@ -800,10 +854,15 @@ export async function publishFriendChallengeToCloud(
     updatedAt: serverTimestamp(),
   };
 
+  if (isFirestoreQuotaPaused()) return false;
   try {
     await setDoc(doc(db, 'sharedQuizzes', docId), payload);
     return true;
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+      void pauseFirestoreNetworkForQuota();
+    }
     return false;
   }
 }
@@ -854,9 +913,20 @@ export async function fetchFriendChallengeFromCloud(
           durationSeconds: Number(sp[4]) || 60,
         };
         leaderboard.push({
+          id: `challenger_${normalized.toLowerCase()}`,
           playerName: challengerName,
-          ...challengerScore,
+          score: challengerScore.score,
+          total: questions.length,
+          marks: challengerScore.score,
+          maxScore: challengerScore.maxScore,
+          maxMarks: challengerScore.maxScore,
+          scorePercent: challengerScore.scorePercent,
+          accuracyPercent: challengerScore.accuracyPercent,
+          timeTakenSeconds: challengerScore.durationSeconds,
+          durationSeconds: challengerScore.durationSeconds,
+          submittedAt: createdAtIso,
           completedAt: createdAtIso,
+          isChallenger: true,
         });
       }
     }
@@ -1187,7 +1257,7 @@ export async function saveCloudVideoStudyCache(
   writeLocalVideoCacheRecord(mergedLocalRecord);
 
   const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
+  if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
     return mergedLocalRecord;
   }
 
@@ -1196,8 +1266,8 @@ export async function saveCloudVideoStudyCache(
   const ref = doc(db, 'videoStudyCache', videoKey);
 
   try {
-    // Ensure /users/{uid} exists to satisfy Firestore exists(/users/$(request.auth.uid)) check
-    await ensureCloudUserProfile(user, {});
+    // Ensure /users/{uid} exists once per session to satisfy Firestore rules with zero redundant writes
+    await ensureCloudUserProfileExistsFast(user);
 
     const existingSnap = await getDoc(ref);
 
@@ -1429,7 +1499,9 @@ export function buildInstantResultFromCloudVideoCache(
 
 const SQ_V3_START = '<!-- SQ_SCHEMA_V3_JSON:';
 const SQ_V3_END = ':SQ_SCHEMA_V3_END -->';
-const FIRESTORE_SAFE_CONTENT_CHARS = 170_000;
+// Compress any V3 section > 8 KB with gzip_b64 so ~100 KB chapters shrink to ~15 KB,
+// cutting Firestore write units (1 KiB/unit) and read units (4 KiB/unit) by ~85%!
+const FIRESTORE_GZIP_THRESHOLD_CHARS = 8_000;
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -1475,8 +1547,8 @@ async function gunzipBase64ToString(b64: string): Promise<string | null> {
 /**
  * Prepares a V3 section's content cleanly for Firestore without EVER corrupting the V3 JSON:
  * 1. Strips the redundant human-readable Markdown tail after `:SQ_SCHEMA_V3_END -->` (cuts ~50% immediately).
- * 2. If still > 170k chars (large detailed History/Science chapters), transparently gzip-compresses the JSON
- *    into a tiny valid V3 envelope (`kind: "gzip_b64"`) so 100% of chapters fit safely under Firestore limits!
+ * 2. Transparently gzip-compresses payloads > 8 KB into a compact valid V3 envelope (`kind: "gzip_b64"`)
+ *    cutting Firestore write & read billing units by ~80-85% while staying 100% lossless!
  */
 export async function prepareV3ContentForFirestore(content: string): Promise<string | null> {
   if (!content || !content.includes(SQ_V3_START)) return null;
@@ -1485,16 +1557,20 @@ export async function prepareV3ContentForFirestore(content: string): Promise<str
   if (startIdx < 0 || endIdx <= startIdx) return null;
 
   const compactV3 = content.slice(startIdx, endIdx + SQ_V3_END.length);
-  if (compactV3.length <= FIRESTORE_SAFE_CONTENT_CHARS) {
+  if (compactV3.length <= FIRESTORE_GZIP_THRESHOLD_CHARS) {
     return compactV3;
   }
 
   const rawJson = content.slice(startIdx + SQ_V3_START.length, endIdx).trim();
   const gz = await gzipStringToBase64(rawJson);
-  if (!gz) return null;
+  if (!gz) {
+    return compactV3.length <= 170_000 ? compactV3 : null;
+  }
   const wrapped = `${SQ_V3_START}${JSON.stringify({ schemaVersion: 3, kind: 'gzip_b64', gz })}${SQ_V3_END}`;
-  if (wrapped.length > 179_000) return null;
-  return wrapped;
+  if (wrapped.length < compactV3.length && wrapped.length <= 179_000) {
+    return wrapped;
+  }
+  return compactV3.length <= 179_000 ? compactV3 : null;
 }
 
 /**
@@ -1649,11 +1725,12 @@ export async function fetchCloudBoardSections(params: {
   classId: string;
   boardId: BoardId;
 }): Promise<ChapterSectionRecord[]> {
+  if (isFirestoreQuotaPaused()) return [];
   try {
     const q = query(
       collection(db, 'subjectChapterSections'),
       where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-      limit(2500)
+      limit(300)
     );
     const snap = await getDocs(q);
     const matchingDocs = snap.docs.filter((d) => {
@@ -1669,15 +1746,18 @@ export async function fetchCloudBoardSections(params: {
       )
     );
     return hydrated.filter((r): r is ChapterSectionRecord => Boolean(r));
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+      void pauseFirestoreNetworkForQuota();
+    }
     return [];
   }
 }
 
 /**
- * Real-time global subscription for ALL saved/verified learning sections of a class & board.
- * Whenever autonomous AI or any user generates a new chapter section and syncs it to Firestore,
- * EVERY open browser and Android APK receives it LIVE without reopening or refreshing!
+ * Real-time global subscription for saved/verified learning sections of a class & board.
+ * Bounded to 300 docs for quota efficiency and pauses gracefully if daily quota is reached.
  */
 export function subscribeCloudBoardSections(
   params: {
@@ -1686,10 +1766,13 @@ export function subscribeCloudBoardSections(
   },
   onSections: (sections: ChapterSectionRecord[]) => void
 ): Unsubscribe {
+  if (isFirestoreQuotaPaused()) {
+    return () => {};
+  }
   const q = query(
     collection(db, 'subjectChapterSections'),
     where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-    limit(2500)
+    limit(300)
   );
   return onSnapshot(
     q,
@@ -1713,8 +1796,11 @@ export function subscribeCloudBoardSections(
         }
       });
     },
-    () => {
-      // Non-fatal: backend API & built-in seed cache remain active
+    (err) => {
+      if (isFirestoreQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+        void pauseFirestoreNetworkForQuota();
+      }
     }
   );
 }
@@ -1781,6 +1867,7 @@ export async function syncCloudChapterSection(
   user: User,
   section: ChapterSectionRecord
 ): Promise<boolean> {
+  if (isFirestoreQuotaPaused()) return false;
   if (!user || !user.emailVerified || !section?.content?.trim()) return false;
   if (!section.id?.startsWith('v3__') || !section.content.includes(SQ_V3_START)) {
     return false;
@@ -1835,8 +1922,8 @@ export async function syncCloudChapterSection(
   };
 
   try {
-    // Ensure /users/{uid} exists so Firestore rule exists(/users/$(request.auth.uid)) always passes
-    await ensureCloudUserProfile(user, {});
+    // Ensure /users/{uid} exists once per session (0 redundant reads/writes on subsequent sections!)
+    await ensureCloudUserProfileExistsFast(user);
 
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -1859,7 +1946,7 @@ export async function syncCloudChapterSection(
       return true;
     }
 
-    const existing = snap.data();
+    const existing = snap.data() as Record<string, unknown>;
     const existingVer = typeof existing.version === 'number' ? existing.version : 1;
     const isContributor = existing.contributorId === uid;
     const existingContent = typeof existing.content === 'string' ? existing.content : '';
@@ -1877,6 +1964,19 @@ export async function syncCloudChapterSection(
       return true;
     }
 
+    // Skip no-op updateDoc when cloud section already matches content, status, and version!
+    if (
+      !didChapterSectionChange(existing, {
+        content: safeContent,
+        status: safeStatus,
+        verificationStatus: safeVerStatus,
+        version: sharedFields.version,
+        isUpgrade,
+      })
+    ) {
+      return true;
+    }
+
     await updateDoc(ref, {
       ...sharedFields,
       version: isUpgrade
@@ -1884,7 +1984,11 @@ export async function syncCloudChapterSection(
         : Math.max(existingVer, sharedFields.version),
     });
     return true;
-  } catch {
+  } catch (err) {
+    if (isFirestoreQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+      void pauseFirestoreNetworkForQuota();
+    }
     return false;
   }
 }

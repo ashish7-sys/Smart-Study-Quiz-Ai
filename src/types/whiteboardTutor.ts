@@ -70,24 +70,51 @@ export interface WriteFormulaStepCommand {
   accent?: string;
 }
 
+export type WhiteboardLineKind = 'heading' | 'text' | 'equation' | 'note' | 'conclusion';
+
+export interface WriteBoardLineCommand {
+  type: 'write_board_line';
+  id?: string;
+  lineNumber: number;
+  kind?: WhiteboardLineKind;
+  text: string;
+  color?: string;
+  /** Optional short spoken keywords that trigger marking this line when heard in teacher voice */
+  speakKeywords?: string[];
+}
+
+export interface SetQuestionTextCommand {
+  type: 'set_question_text';
+  questionText: string;
+  subjectTag?: string;
+  diagramBox?: [number, number, number, number] | null;
+}
+
+export type HighlightAnnotationStyle = 'underline' | 'circle' | 'box' | 'pulse';
+
 export interface HighlightElementCommand {
   type: 'highlight_element';
   id?: string;
   targetId?: string;
+  style?: HighlightAnnotationStyle;
   x?: number;
   y?: number;
   width?: number;
   height?: number;
   color?: string;
   label?: string;
+  /** Optional phrase from speech that confirms this highlight should activate now */
+  triggerPhrase?: string;
 }
 
 export type WhiteboardDrawCommand =
   | ClearBoardCommand
+  | SetQuestionTextCommand
   | DrawTriangleCommand
   | DrawShapeCommand
   | WriteTextCommand
   | WriteFormulaStepCommand
+  | WriteBoardLineCommand
   | HighlightElementCommand;
 
 export interface WhiteboardStudentContext {
@@ -114,14 +141,36 @@ export interface WhiteboardPremadeStep {
   color?: string;
 }
 
+export interface WhiteboardLiveBoardLine {
+  id: string;
+  lineNumber: number;
+  kind: WhiteboardLineKind;
+  text: string;
+  color?: string;
+  speakKeywords?: string[];
+  highlightStyle?: 'underline' | 'circle' | 'none';
+  highlightColor?: string;
+}
+
 export interface WhiteboardPreparedSolution {
+  extractedQuestion?: string;
+  diagramDescription?: string;
+  diagramBox?: [number, number, number, number] | null;
+  subjectTag?: string;
   highlightedQuestion: string;
   boardTitle: string;
   needsDiagram: boolean;
+  diagramCommands?: WhiteboardDrawCommand[];
+  liveBoardLines?: WhiteboardLiveBoardLine[];
   steps: WhiteboardPremadeStep[];
   fullExplanationIntro?: string;
   fullSolutionMarkdown: string;
   finalAnswer: string;
+}
+
+export interface WhiteboardFallbackLesson extends WhiteboardPreparedSolution {
+  commands: WhiteboardDrawCommand[];
+  narrationText: string;
 }
 
 export type WhiteboardTimelineEvent =

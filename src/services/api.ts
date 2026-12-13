@@ -33,6 +33,12 @@ import {
   fetchFriendChallengeFromCloud,
   publishFriendChallengeToCloud,
 } from './firestoreSync';
+import {
+  extractChallengeCodeFromUrl,
+  normalizeChallengeCode,
+  normalizeLeaderboardEntry,
+  sortChallengeLeaderboard,
+} from '../types/challenge';
 
 const CUSTOM_API_URL_KEY = 'studyquiz_custom_api_url';
 const REMOTE_API_URL_KEY = 'studyquiz_remote_api_url';
@@ -1853,53 +1859,28 @@ export const api = {
     });
   },
 
-  buildChallengeShareUrl(code: string, challenge?: import('../types').FriendChallenge): string {
-    const cleanCode = code.trim().toUpperCase();
+  buildChallengeShareUrl(code: string, _challenge?: import('../types').FriendChallenge): string {
+    const cleanCode = normalizeChallengeCode(code);
     let originBase = '';
     if (
       typeof window !== 'undefined' &&
       window.location?.origin &&
       /^https?:\/\//i.test(window.location.origin) &&
-      !window.location.hostname.includes('localhost')
+      !window.location.hostname.includes('localhost') &&
+      !window.location.hostname.startsWith('127.') &&
+      !isNativeCapacitorApp()
     ) {
-      originBase = window.location.origin;
+      originBase = window.location.origin.replace(/\/+$/, '');
     } else {
-      originBase = (getActiveApiBaseUrl() || FALLBACK_PRODUCTION_API_URL).replace(/\/+$/, '');
-    }
-
-    let url = `${originBase}/?challenge=${encodeURIComponent(cleanCode)}`;
-    if (challenge && Array.isArray(challenge.quiz?.questions) && challenge.quiz.questions.length <= 25) {
-      try {
-        const compact = {
-          c: challenge.code,
-          n: challenge.challengerName,
-          s: challenge.challengerScore,
-          m: challenge.markingScheme,
-          t: challenge.quiz.title,
-          u: challenge.quiz.subject,
-          l: challenge.quiz.language,
-          q: challenge.quiz.questions.map((q) => ({
-            i: q.id,
-            q: q.question,
-            o: q.options,
-            a: q.correctIndex,
-            e: (q.explanation || '').slice(0, 220),
-          })),
-        };
-        const bytes = new TextEncoder().encode(JSON.stringify(compact));
-        let binary = '';
-        for (let i = 0; i < bytes.length; i += 1) {
-          binary += String.fromCharCode(bytes[i]);
-        }
-        const b64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-        if (b64.length <= 6500) {
-          url += `&sqc=${b64}`;
-        }
-      } catch {
-        // Ignore encoding errors
+      const activeBase = (getActiveApiBaseUrl() || '').replace(/\/+$/, '');
+      if (activeBase && /^https:\/\//i.test(activeBase) && !activeBase.includes('localhost')) {
+        originBase = activeBase;
+      } else {
+        originBase = FALLBACK_PRODUCTION_API_URL.replace(/\/+$/, '');
       }
     }
-    return url;
+
+    return `${originBase}/challenge/${encodeURIComponent(cleanCode)}`;
   },
 
   async createFriendChallenge(payload: {
@@ -1915,17 +1896,25 @@ export const api = {
     } | null;
   }): Promise<{ challenge: import('../types').FriendChallenge; shareUrl: string }> {
     let challenge: import('../types').FriendChallenge | null = null;
+    const platform: 'app' | 'browser' = isNativeCapacitorApp() ? 'app' : 'browser';
     try {
       const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
         '/api/challenges',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, platform }),
         },
-        10_000
+        12_000
       );
       if (res?.challenge?.code) {
-        challenge = res.challenge;
+        challenge = {
+          ...res.challenge,
+          leaderboard: sortChallengeLeaderboard(
+            (res.challenge.leaderboard ?? []).map((entry, idx) =>
+              normalizeLeaderboardEntry(entry, idx, res.challenge.quiz?.questions?.length || 1)
+            )
+          ),
+        };
       }
     } catch {
       // Fall back to local + Firestore cloud challenge generation below
@@ -1939,7 +1928,6 @@ export const api = {
       const nowIso = new Date().toISOString();
       const challengerName = (payload.challengerName || 'StudyQuiz Student').trim().slice(0, 48);
       const correctMarks = Math.max(0.25, Number(payload.markingScheme?.correctMarks) || 1);
-      const negativeMarks = Math.max(0, Number(payload.markingScheme?.negativeMarks) || 0);
       const questions = (payload.quiz?.questions ?? []).slice(0, 100).map((q, idx) =>
         normalizeQuizQuestion(q, idx)
       );
@@ -1975,11 +1963,27 @@ export const api = {
         },
         leaderboard: challengerScore
           ? [
-              {
-                playerName: challengerName,
-                ...challengerScore,
-                completedAt: nowIso,
-              },
+              normalizeLeaderboardEntry(
+                {
+                  id: `challenger_${code.toLowerCase()}`,
+                  playerName: challengerName,
+                  score: challengerScore.score,
+                  total: questions.length,
+                  marks: challengerScore.score,
+                  maxScore: challengerScore.maxScore,
+                  maxMarks: challengerScore.maxScore,
+                  scorePercent: challengerScore.scorePercent,
+                  accuracyPercent: challengerScore.accuracyPercent,
+                  timeTakenSeconds: challengerScore.durationSeconds,
+                  durationSeconds: challengerScore.durationSeconds,
+                  submittedAt: nowIso,
+                  completedAt: nowIso,
+                  isChallenger: true,
+                  platform,
+                },
+                0,
+                questions.length
+              ),
             ]
           : [],
         createdAt: nowIso,
@@ -1999,10 +2003,97 @@ export const api = {
     };
   },
 
-  async getFriendChallenge(codeOrUrl: string): Promise<import('../types').FriendChallenge> {
+  async getFriendChallenge(
+    codeOrUrl: string,
+    options?: { bypassCache?: boolean }
+  ): Promise<import('../types').FriendChallenge> {
     const raw = codeOrUrl.trim();
+    const bypassCache = Boolean(options?.bypassCache);
 
-    // 1. Check if raw string or current browser URL contains an embedded &sqc=... payload
+    const extracted = extractChallengeCodeFromUrl(raw);
+    const normalized = extracted || normalizeChallengeCode(raw);
+
+    const normalizeReturnedChallenge = (
+      ch: import('../types').FriendChallenge
+    ): import('../types').FriendChallenge => ({
+      ...ch,
+      code: normalizeChallengeCode(ch.code || normalized),
+      leaderboard: sortChallengeLeaderboard(
+        (ch.leaderboard ?? []).map((entry, idx) =>
+          normalizeLeaderboardEntry(entry, idx, ch.quiz?.questions?.length || 1)
+        )
+      ),
+    });
+
+    // 1. Always try live backend /api/challenges/:code FIRST (with up to 3 attempts for Render cold starts)
+    let serverNotFound = false;
+    const challengePath = bypassCache
+      ? `/api/challenges/${encodeURIComponent(normalized)}?_t=${Date.now()}`
+      : `/api/challenges/${encodeURIComponent(normalized)}`;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const res = isNativeCapacitorApp()
+          ? await requestAiJson<{ challenge?: import('../types').FriendChallenge }>(
+              challengePath,
+              { method: 'GET', cache: 'no-store' },
+              attempt === 1 ? 8_000 : 12_000
+            )
+          : await fetchJsonWithTimeout<{ challenge?: import('../types').FriendChallenge }>(
+              challengePath,
+              { method: 'GET', cache: 'no-store' },
+              attempt === 1 ? 8_000 : 12_000,
+              ''
+            );
+        if (res?.challenge?.code) {
+          const cleanChallenge = normalizeReturnedChallenge(res.challenge);
+          try {
+            window.localStorage.setItem(
+              `sq_challenge_${cleanChallenge.code}`,
+              JSON.stringify(cleanChallenge)
+            );
+          } catch {
+            // ignore
+          }
+          return cleanChallenge;
+        }
+      } catch (err) {
+        const is404 =
+          (err instanceof ApiHttpError && err.status === 404 && !err.nonJson) ||
+          (err instanceof Error &&
+            (err.message.toLowerCase().includes('not found') || err.message.includes('404')));
+        if (is404) {
+          serverNotFound = true;
+          break;
+        }
+        if (attempt < 3) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt * 900));
+        }
+      }
+    }
+
+    // 2. Check Firebase Firestore (/sharedQuizzes/challenge_{code}) for cross-device recovery (capped at 3.5s)
+    try {
+      const cloudChallenge = await Promise.race([
+        fetchFriendChallengeFromCloud(normalized),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 3500)),
+      ]);
+      if (cloudChallenge) {
+        const cleanChallenge = normalizeReturnedChallenge(cloudChallenge);
+        try {
+          window.localStorage.setItem(
+            `sq_challenge_${cleanChallenge.code}`,
+            JSON.stringify(cleanChallenge)
+          );
+        } catch {
+          // ignore
+        }
+        return cleanChallenge;
+      }
+    } catch {
+      // Continue to offline fallback
+    }
+
+    // 3. Check embedded &sqc=... payload (legacy share links)
     const extractSqcParam = (input: string): string | null => {
       const m = input.match(/[?&]sqc=([A-Za-z0-9_-]+)/);
       return m?.[1] ?? null;
@@ -2049,7 +2140,7 @@ export const api = {
               idx
             )
           );
-          const decodedChallenge: import('../types').FriendChallenge = {
+          const decodedChallenge = normalizeReturnedChallenge({
             code: parsed.c.toUpperCase(),
             challengerName: parsed.n || 'Student',
             challengerScore: parsed.s ?? null,
@@ -2067,88 +2158,47 @@ export const api = {
             }),
             leaderboard: parsed.s
               ? [
-                  {
-                    playerName: parsed.n || 'Student',
-                    ...parsed.s,
-                    completedAt: nowIso,
-                  },
+                  normalizeLeaderboardEntry(
+                    {
+                      id: `challenger_${parsed.c.toLowerCase()}`,
+                      playerName: parsed.n || 'Student',
+                      ...parsed.s,
+                      total: questions.length,
+                      completedAt: nowIso,
+                      isChallenger: true,
+                    },
+                    0,
+                    questions.length
+                  ),
                 ]
               : [],
             createdAt: nowIso,
-          };
-          try {
-            window.localStorage.setItem(
-              `sq_challenge_${decodedChallenge.code}`,
-              JSON.stringify(decodedChallenge)
-            );
-          } catch {
-            // ignore
-          }
+          });
           return decodedChallenge;
         }
       } catch {
-        // Continue to code lookup
+        // Ignore malformed sqc
       }
     }
 
-    let extractedCode = raw;
-    if (raw.includes('challenge=')) {
-      const match = raw.match(/[?&]challenge=([A-Za-z0-9-]+)/i);
-      if (match?.[1]) extractedCode = match[1];
-    }
-    const clean = extractedCode.trim().toUpperCase();
-    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
-
-    // 2. Check localStorage cache first for instant loading
-    try {
-      const cached =
-        window.localStorage.getItem(`sq_challenge_${normalized}`) ??
-        window.localStorage.getItem(`sq_challenge_${clean}`);
-      if (cached) {
-        return JSON.parse(cached) as import('../types').FriendChallenge;
-      }
-    } catch {
-      // ignore
-    }
-
-    // 3. Check Firebase Firestore (/sharedQuizzes/challenge_{code}) for cross-device codes
-    const cloudChallenge = await fetchFriendChallengeFromCloud(normalized);
-    if (cloudChallenge) {
+    // 4. Local cache fallback ONLY when offline / server unreachable
+    if (!bypassCache && !serverNotFound) {
       try {
-        window.localStorage.setItem(
-          `sq_challenge_${cloudChallenge.code}`,
-          JSON.stringify(cloudChallenge)
-        );
+        const cached =
+          window.localStorage.getItem(`sq_challenge_${normalized}`) ??
+          window.localStorage.getItem(`sq_challenge_${raw.toUpperCase()}`);
+        if (cached) {
+          return normalizeReturnedChallenge(
+            JSON.parse(cached) as import('../types').FriendChallenge
+          );
+        }
       } catch {
         // ignore
       }
-      return cloudChallenge;
-    }
-
-    // 4. Try backend /api/challenges/:code
-    try {
-      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
-        `/api/challenges/${encodeURIComponent(normalized)}`,
-        { method: 'GET' },
-        10_000
-      );
-      if (res?.challenge) {
-        try {
-          window.localStorage.setItem(
-            `sq_challenge_${res.challenge.code}`,
-            JSON.stringify(res.challenge)
-          );
-        } catch {
-          // ignore
-        }
-        return res.challenge;
-      }
-    } catch {
-      // Fall through to friendly not-found error
     }
 
     throw new Error(
-      `Challenge "${normalized}" was not found. Ask your friend to share the full Challenge Link or verify the code.`
+      `Challenge "${normalized}" was not found or has expired. Ask your friend to share a fresh Challenge Link.`
     );
   },
 
@@ -2158,38 +2208,61 @@ export const api = {
       playerName: string;
       answers: Array<{ questionId: string; selectedIndex: number }>;
       durationSeconds: number;
+      platform?: 'app' | 'browser';
     }
   ): Promise<import('../types').FriendChallenge | null> {
-    const clean = code.trim().toUpperCase();
-    const normalized = clean.startsWith('SQ-') ? clean : `SQ-${clean.replace(/^SQ-?/i, '')}`;
-    try {
-      const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
-        `/api/challenges/${encodeURIComponent(normalized)}/score`,
-        {
-          method: 'POST',
-          body: JSON.stringify(entry),
-        },
-        10_000
-      );
-      if (res?.challenge) {
-        try {
-          window.localStorage.setItem(
-            `sq_challenge_${normalized}`,
-            JSON.stringify(res.challenge)
-          );
-        } catch {
-          // ignore
+    const normalized = normalizeChallengeCode(code);
+    const platform: 'app' | 'browser' =
+      entry.platform ?? (isNativeCapacitorApp() ? 'app' : 'browser');
+    const bodyPayload = {
+      playerName: (entry.playerName || 'Guest Student').trim().slice(0, 48),
+      answers: entry.answers,
+      durationSeconds: Math.max(1, Math.round(entry.durationSeconds || 1)),
+      timeTakenSeconds: Math.max(1, Math.round(entry.durationSeconds || 1)),
+      platform,
+    };
+
+    for (const endpoint of [
+      `/api/challenges/${encodeURIComponent(normalized)}/submit`,
+      `/api/challenges/${encodeURIComponent(normalized)}/score`,
+    ]) {
+      try {
+        const res = await requestAiJson<{ challenge: import('../types').FriendChallenge }>(
+          endpoint,
+          {
+            method: 'POST',
+            body: JSON.stringify(bodyPayload),
+          },
+          12_000
+        );
+        if (res?.challenge) {
+          const normalizedChallenge: import('../types').FriendChallenge = {
+            ...res.challenge,
+            leaderboard: sortChallengeLeaderboard(
+              (res.challenge.leaderboard ?? []).map((item, idx) =>
+                normalizeLeaderboardEntry(item, idx, res.challenge.quiz?.questions?.length || 1)
+              )
+            ),
+          };
+          try {
+            window.localStorage.setItem(
+              `sq_challenge_${normalized}`,
+              JSON.stringify(normalizedChallenge)
+            );
+          } catch {
+            // ignore
+          }
+          return normalizedChallenge;
         }
-        return res.challenge;
+      } catch {
+        // Try fallback endpoint or local grading
       }
-    } catch {
-      // Fall back to local authoritative grading below
     }
 
     try {
       const cachedRaw =
         window.localStorage.getItem(`sq_challenge_${normalized}`) ??
-        window.localStorage.getItem(`sq_challenge_${clean}`);
+        window.localStorage.getItem(`sq_challenge_${code.trim().toUpperCase()}`);
       if (!cachedRaw) return null;
       const challenge = JSON.parse(cachedRaw) as import('../types').FriendChallenge;
       const questions = challenge.quiz?.questions ?? [];
@@ -2216,24 +2289,33 @@ export const api = {
       const scorePercent = maxScore > 0 ? Math.max(0, Math.round((rawScore / maxScore) * 100)) : 0;
       const accuracyPercent =
         answeredCount > 0 ? Math.round((correctCount / answeredCount) * 100) : 0;
+      const nowIso = new Date().toISOString();
 
-      const nextBoard = [
-        ...(challenge.leaderboard ?? []),
-        {
-          playerName: (entry.playerName || 'Challenger').trim().slice(0, 48),
-          score: rawScore,
-          maxScore,
-          scorePercent,
-          accuracyPercent,
-          durationSeconds: Math.max(1, Math.round(entry.durationSeconds || 1)),
-          completedAt: new Date().toISOString(),
-        },
-      ]
-        .sort((a, b) => {
-          if (b.scorePercent !== a.scorePercent) return b.scorePercent - a.scorePercent;
-          return a.durationSeconds - b.durationSeconds;
-        })
-        .slice(0, 50);
+      const nextBoard = sortChallengeLeaderboard([
+        ...(challenge.leaderboard ?? []).map((item, idx) =>
+          normalizeLeaderboardEntry(item, idx, totalCount)
+        ),
+        normalizeLeaderboardEntry(
+          {
+            id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            playerName: bodyPayload.playerName,
+            score: rawScore,
+            total: totalCount,
+            marks: rawScore,
+            maxScore,
+            maxMarks: maxScore,
+            scorePercent,
+            accuracyPercent,
+            timeTakenSeconds: bodyPayload.timeTakenSeconds,
+            durationSeconds: bodyPayload.durationSeconds,
+            submittedAt: nowIso,
+            completedAt: nowIso,
+            platform,
+          },
+          (challenge.leaderboard ?? []).length,
+          totalCount
+        ),
+      ]).slice(0, 100);
 
       const updated: import('../types').FriendChallenge = {
         ...challenge,
@@ -3105,6 +3187,29 @@ export const api = {
         28_000
       );
       return res.solution ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  async generateWhiteboardFallback(params: {
+    prompt: string;
+    images?: Array<{ data: string; mimeType: string }>;
+    studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
+  }): Promise<import('../types/whiteboardTutor').WhiteboardFallbackLesson | null> {
+    if (!canReachExpressBackend()) return null;
+    try {
+      const res = await fetchJsonWithTimeout<{
+        lesson?: import('../types/whiteboardTutor').WhiteboardFallbackLesson;
+      }>(
+        '/api/whiteboard-fallback',
+        {
+          method: 'POST',
+          body: JSON.stringify(params),
+        },
+        32_000
+      );
+      return res.lesson ?? null;
     } catch {
       return null;
     }

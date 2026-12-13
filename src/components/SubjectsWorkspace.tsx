@@ -57,6 +57,7 @@ import {
   subscribeCloudChapterSections,
   syncCloudChapterSection,
 } from '../services/firestoreSync';
+import { isFirestoreQuotaPaused } from '../utils/firestoreQuotaGuard';
 import { localOfflineStore } from '../services/localOfflineStore';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
 import type {
@@ -588,18 +589,37 @@ export function SubjectsWorkspace({
           }
           return merged;
         });
-        if (firebaseUser) {
-          // Upload newest unsynced sections to Firestore so all other devices see them live immediately
-          const newest = [...snap.sections]
+        if (firebaseUser && !isFirestoreQuotaPaused()) {
+          // Upload ONLY genuinely newly generated sections (deduped via localStorage stamps, max 4 per tick)
+          // to prevent redundant 100 KB rewrites against Firestore's daily write quota.
+          const SYNC_STAMP_KEY = 'studyquiz_subj_cloud_synced_v3';
+          let syncedMap: Record<string, string> = {};
+          try {
+            syncedMap = JSON.parse(window.localStorage.getItem(SYNC_STAMP_KEY) || '{}') as Record<string, string>;
+          } catch {
+            syncedMap = {};
+          }
+          const stampOf = (s: ChapterSectionRecord) => `${s.version || 1}:${s.updatedAt || ''}:${s.content.length}`;
+          const unsyncedNewest = [...snap.sections]
+            .filter((sec) => sec?.content?.trim().length >= 40 && syncedMap[sec.id] !== stampOf(sec))
             .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'))
-            .slice(0, 28);
-          for (let i = 0; i < newest.length; i += 4) {
-            if (cancelled) break;
-            await Promise.all(
-              newest.slice(i, i + 4).map((sec) =>
-                sec?.content?.trim() ? syncCloudChapterSection(firebaseUser, sec) : Promise.resolve(false)
-              )
-            );
+            .slice(0, 4);
+
+          let changed = false;
+          for (const sec of unsyncedNewest) {
+            if (cancelled || isFirestoreQuotaPaused()) break;
+            const ok = await syncCloudChapterSection(firebaseUser, sec);
+            if (ok) {
+              syncedMap[sec.id] = stampOf(sec);
+              changed = true;
+            }
+          }
+          if (changed) {
+            try {
+              window.localStorage.setItem(SYNC_STAMP_KEY, JSON.stringify(syncedMap));
+            } catch {
+              // Ignore storage quota
+            }
           }
         }
       } catch {

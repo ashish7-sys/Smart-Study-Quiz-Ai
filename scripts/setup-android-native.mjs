@@ -286,8 +286,39 @@ if (!xml.includes('android:scheme="com.studyquiz.ai"')) {
   xml = xml.replace('</activity>', `${googleAuthIntentFilter}\n        </activity>`);
 }
 
+const challengeCustomSchemeIntentFilter = `            <!-- StudyQuiz AI Friend Challenge Custom Deep Link (studyquiz://challenge/<CODE>) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="studyquiz" android:host="challenge" />
+            </intent-filter>`;
+
+if (!xml.includes('android:scheme="studyquiz"')) {
+  xml = xml.replace('</activity>', `${challengeCustomSchemeIntentFilter}\n        </activity>`);
+}
+
+const challengeHttpsIntentFilter = `            <!-- StudyQuiz AI Friend Challenge HTTPS Deep Links (/challenge/<CODE>) -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="studyquiz-ai-api.onrender.com"
+                    android:pathPrefix="/challenge" />
+                <data
+                    android:scheme="https"
+                    android:host="ais-pre-t2ddydp2sfh2gcp5a6gs64-129876694118.asia-southeast1.run.app"
+                    android:pathPrefix="/challenge" />
+            </intent-filter>`;
+
+if (!xml.includes('android:pathPrefix="/challenge"')) {
+  xml = xml.replace('</activity>', `${challengeHttpsIntentFilter}\n        </activity>`);
+}
+
 fs.writeFileSync(manifestPath, xml, 'utf8');
-console.log('Patched AndroidManifest.xml with camera <queries>, adjustResize, allowBackup=false, networkSecurityConfig, Question Finder overlay service, Hinata Live Assistant overlay + Digital Assistant services, Google Auth deep link, and updater permissions.');
+console.log('Patched AndroidManifest.xml with camera <queries>, adjustResize, allowBackup=false, networkSecurityConfig, Question Finder overlay service, Hinata Live Assistant overlay + Digital Assistant services, Google Auth + Friend Challenge deep links, and updater permissions.');
 
 // Sync Android app versionCode/versionName AND inject Native Google Sign-In (Credential Manager) dependencies
 const versionJsonPath = path.join(rootDir, 'public', 'version.json');

@@ -15,7 +15,9 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -25,6 +27,12 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  clearFirestoreQuotaPause,
+  isFirestoreQuotaExceededError,
+  isFirestoreQuotaPaused,
+  markFirestoreQuotaExceeded,
+} from './utils/firestoreQuotaGuard';
 
 // Silence non-fatal Firestore network timeout warnings in offline-first/sandboxed environments
 setLogLevel('error');
@@ -180,6 +188,37 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+let firestoreNetworkPausedForQuota = false;
+
+/**
+ * Stops Firestore's background write stream & backoff retries immediately when the free-tier
+ * daily write quota is exhausted. Offline persistentLocalCache remains readable and local
+ * storage keeps working seamlessly until quota resets at midnight Pacific.
+ */
+export async function pauseFirestoreNetworkForQuota(): Promise<void> {
+  if (firestoreNetworkPausedForQuota) return;
+  firestoreNetworkPausedForQuota = true;
+  try {
+    await disableNetwork(db);
+  } catch {
+    // Ignore if already offline/disabled
+  }
+}
+
+export async function resumeFirestoreNetworkAfterQuota(): Promise<void> {
+  clearFirestoreQuotaPause();
+  firestoreNetworkPausedForQuota = false;
+  try {
+    await enableNetwork(db);
+  } catch {
+    // Ignore if already enabled
+  }
+}
+
+if (isFirestoreQuotaPaused()) {
+  void pauseFirestoreNetworkForQuota();
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -211,6 +250,12 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreQuotaExceededError(error)) {
+    markFirestoreQuotaExceeded(
+      'Firestore free daily write quota reached. Local saving continues and cloud sync will resume after midnight Pacific.'
+    );
+    void pauseFirestoreNetworkForQuota();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -228,7 +273,11 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (isFirestoreQuotaExceededError(error)) {
+    console.warn('Firestore Quota Paused: ', JSON.stringify(errInfo));
+  } else {
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -482,6 +531,7 @@ export function formatFirebaseAuthError(error: unknown): {
 
 async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (isFirestoreQuotaPaused()) return;
   try {
     const timeoutPromise = new Promise<never>((_, reject) => {
       const timer = setTimeout(() => reject(new Error('the client is offline')), 2500);
@@ -494,6 +544,11 @@ async function testConnection(): Promise<void> {
       timeoutPromise,
     ]);
   } catch (error) {
+    if (isFirestoreQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+      void pauseFirestoreNetworkForQuota();
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firestore currently in offline cache mode.');
     }

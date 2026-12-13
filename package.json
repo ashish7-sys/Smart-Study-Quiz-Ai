@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^9.0.2",
     "@capacitor/cli": "^8.6.3",
     "@capacitor/core": "^8.6.3",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

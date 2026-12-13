@@ -1,18 +1,29 @@
 import type http from 'node:http';
 import {
+  Behavior,
+  FunctionResponseScheduling,
   GoogleGenAI,
   Modality,
+  ThinkingLevel,
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
+  HighlightAnnotationStyle,
   WhiteboardDrawCommand,
+  WhiteboardFallbackLesson,
+  WhiteboardLineKind,
+  WhiteboardLiveBoardLine,
   WhiteboardPremadeStep,
   WhiteboardPreparedSolution,
   WhiteboardStudentContext,
 } from '../src/types/whiteboardTutor.ts';
+import { sanitizeInlineImage } from '../src/utils/whiteboardSync.ts';
+import { normalizeDiagramBox } from '../src/utils/diagramImageProcessor.ts';
+
+export { sanitizeInlineImage };
 
 export const WHITEBOARD_LIVE_MODELS = [
   'models/gemini-4-live',
@@ -21,6 +32,7 @@ export const WHITEBOARD_LIVE_MODELS = [
   'models/gemini-3.1-flash-live-preview',
 ] as const;
 
+const SETUP_HANDSHAKE_TIMEOUT_MS = 5_500;
 const MAX_CONCURRENT_WHITEBOARD_SESSIONS = 16;
 const IDLE_TIMEOUT_MS = 4 * 60 * 1000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
@@ -49,9 +61,30 @@ function getWhiteboardLiveClient(): GoogleGenAI {
   return cachedLiveClient;
 }
 
-const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'set_question_text',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Sets the clean extracted text of the student question (including ALL MCQ options A/B/C/D if present) in the top QUESTION card. ALWAYS call this FIRST when an image/photo is provided so the student sees clean readable text instead of a raw photo.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        question_text: {
+          type: Type.STRING,
+          description: 'Complete untruncated extracted question text (and ALL options A/B/C/D if MCQ) in the original language.',
+        },
+        subject_tag: {
+          type: Type.STRING,
+          description: 'Optional short subject tag (e.g., "Physics", "Maths", "Chemistry", "Biology", "Hindi").',
+        },
+      },
+      required: ['question_text'],
+    },
+  },
   {
     name: 'clear_board',
+    behavior: Behavior.NON_BLOCKING,
     description:
       'Clears the interactive dark whiteboard canvas before starting a fresh problem or diagram.',
     parameters: {
@@ -66,8 +99,9 @@ const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'draw_triangle',
+    behavior: Behavior.NON_BLOCKING,
     description:
-      'Draws a crisp labeled triangle with progressive pen animation on the 800x500 whiteboard coordinate system (x: 0..800, y: 0..500).',
+      'Draws a crisp labeled triangle with progressive pen animation on the 800x500 whiteboard coordinate system (x: 0..800, y: 0..500). ONLY use for text-only questions without an attached photo diagram.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -99,8 +133,9 @@ const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'draw_shape',
+    behavior: Behavior.NON_BLOCKING,
     description:
-      'Draws geometric shapes, vectors, rays, curves, circles, rectangles, coordinate axes, or polygons on the 800x500 whiteboard.',
+      'Draws geometric shapes, vectors, rays, curves, circles, rectangles, coordinate axes, or polygons on the 800x500 whiteboard. ONLY use for text-only questions without an attached photo diagram.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -139,6 +174,7 @@ const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'write_text',
+    behavior: Behavior.NON_BLOCKING,
     description:
       'Writes clear colored pen annotations directly on the 800x500 whiteboard canvas.',
     parameters: {
@@ -160,9 +196,42 @@ const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
-    name: 'write_formula_step',
+    name: 'write_board_line',
+    behavior: Behavior.NON_BLOCKING,
     description:
-      'Adds a color-coded numbered mathematical or conceptual step to the synchronized Step-by-Step Solution board panel.',
+      'Writes ONE natural flowing line of the Answer directly onto the Live Solution notebook/board (like a real teacher writing line by line — NO boxed step cards). Call this progressively in sync with your speech!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING, description: 'Unique line id like "line-1", "line-2", "line-3".' },
+        lineNumber: { type: Type.NUMBER, description: 'Sequential line number starting from 1.' },
+        kind: {
+          type: Type.STRING,
+          description: "'heading' | 'text' | 'equation' | 'note' | 'conclusion'",
+        },
+        text: {
+          type: Type.STRING,
+          description:
+            'Natural line to write on the board (e.g. "माना √3 एक परिमेय संख्या है, अर्थात् √3 = \\\\frac{p}{q} (जहाँ p, q सह-अभाज्य हैं, q ≠ 0)" or "(दोनों तरफ वर्ग करने पर)" or "3q^2 = p^2").',
+        },
+        color: {
+          type: Type.STRING,
+          description: 'Optional bright color (#ffffff, #38bdf8, #fbbf24, #34d399, #f472b6).',
+        },
+        speakKeywords: {
+          type: Type.ARRAY,
+          description: 'Optional 1-3 short spoken keywords from your voice narration that match this line.',
+          items: { type: Type.STRING },
+        },
+      },
+      required: ['lineNumber', 'text'],
+    },
+  },
+  {
+    name: 'write_formula_step',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Legacy compatibility tool that writes a formula derivation line onto the board. Prefer write_board_line for smooth natural notebook flow.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -181,19 +250,28 @@ const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'highlight_element',
+    behavior: Behavior.NON_BLOCKING,
     description:
-      'Draws a glowing neon highlight callout around an important part of the board or previously drawn element.',
+      'Draws an animated hand-drawn UNDERLINE or OVAL CIRCLE (ghera) around a specific ALREADY-WRITTEN line or diagram part ONLY AT THE EXACT MOMENT your voice refers to it (e.g. when saying "यहाँ देखिए √3 = p/q"). NEVER call this before speaking about that line!',
     parameters: {
       type: Type.OBJECT,
       properties: {
         id: { type: Type.STRING },
-        targetId: { type: Type.STRING, description: 'Optional id of previously drawn element.' },
+        targetId: { type: Type.STRING, description: 'Target line/element id (e.g. "line-2", "line-4", "triangle-1").' },
+        style: {
+          type: Type.STRING,
+          description: '"underline" (hand-drawn pen underline), "circle" (hand-drawn oval ghera), "box", or "pulse".',
+        },
+        triggerPhrase: {
+          type: Type.STRING,
+          description: 'Short spoken phrase when this mark should appear (e.g. "root 3 barabar p by q").',
+        },
         x: { type: Type.NUMBER },
         y: { type: Type.NUMBER },
         width: { type: Type.NUMBER },
         height: { type: Type.NUMBER },
-        color: { type: Type.STRING, description: 'Bright glow color like #fbbf24 or #f472b6.' },
-        label: { type: Type.STRING, description: 'Optional callout note like Final Answer!' },
+        color: { type: Type.STRING, description: 'Bright glow color like #fbbf24, #f472b6, or #34d399.' },
+        label: { type: Type.STRING, description: 'Optional callout note like Final Answer! or Key Equation' },
       },
     },
   },
@@ -205,11 +283,22 @@ function clamp(n: unknown, min: number, max: number, fallback: number): number {
   return Math.max(min, Math.min(max, num));
 }
 
-function normalizeToolCallToDrawCommand(
+export function normalizeToolCallToDrawCommand(
   name: string,
   args: Record<string, unknown>
 ): WhiteboardDrawCommand | null {
   switch (name) {
+    case 'set_question_text': {
+      const q = String(args.question_text ?? args.questionText ?? '').trim();
+      if (!q) return null;
+      const subjectTag = String(args.subject_tag ?? args.subjectTag ?? '').trim();
+      return {
+        type: 'set_question_text',
+        questionText: q.slice(0, 2800),
+        subjectTag: subjectTag ? subjectTag.slice(0, 40) : undefined,
+        diagramBox: normalizeDiagramBox(args.diagram_box ?? args.diagramBox),
+      };
+    }
     case 'clear_board':
       return {
         type: 'clear_board',
@@ -305,22 +394,80 @@ function normalizeToolCallToDrawCommand(
         bold: Boolean(args.bold),
         underline: Boolean(args.underline),
       };
-    case 'write_formula_step':
+    case 'write_board_line': {
+      const lineNum = Math.max(
+        1,
+        Math.min(40, Math.round(Number(args.lineNumber ?? args.line_number) || 1))
+      );
+      const text = String(args.text ?? args.content ?? '').trim().slice(0, 420);
+      if (!text) return null;
+      const rawKind = String(args.kind || 'text').toLowerCase();
+      const kind: WhiteboardLineKind =
+        rawKind === 'heading' ||
+        rawKind === 'equation' ||
+        rawKind === 'note' ||
+        rawKind === 'conclusion'
+          ? rawKind
+          : 'text';
+      const rawKw = Array.isArray(args.speakKeywords)
+        ? args.speakKeywords
+        : Array.isArray(args.speak_keywords)
+          ? args.speak_keywords
+          : undefined;
+      const speakKeywords = rawKw
+        ? rawKw.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 6)
+        : undefined;
+      return {
+        type: 'write_board_line',
+        id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : `line-${lineNum}`,
+        lineNumber: lineNum,
+        kind,
+        text,
+        color: typeof args.color === 'string' ? args.color : undefined,
+        speakKeywords,
+      };
+    }
+    case 'write_formula_step': {
+      const stepNum = Math.max(
+        1,
+        Math.min(20, Math.round(Number(args.stepNumber ?? args.step_number) || 1))
+      );
+      const rawFormula = String(args.formula ?? args.expression ?? '').slice(0, 320);
       return {
         type: 'write_formula_step',
-        id: typeof args.id === 'string' ? args.id : undefined,
-        stepNumber: Math.max(1, Math.min(20, Math.round(Number(args.stepNumber) || 1))),
+        id: typeof args.id === 'string' ? args.id : `step-${stepNum}`,
+        stepNumber: stepNum,
         title: typeof args.title === 'string' ? args.title.slice(0, 100) : undefined,
-        formula: String(args.formula || '').slice(0, 260),
+        formula: rawFormula,
         explanation:
-          typeof args.explanation === 'string' ? args.explanation.slice(0, 260) : undefined,
+          typeof args.explanation === 'string' ? args.explanation.slice(0, 320) : undefined,
         color: typeof args.color === 'string' ? args.color : '#38bdf8',
       };
-    case 'highlight_element':
+    }
+    case 'highlight_element': {
+      const rawStyle = String(args.style || 'underline').toLowerCase();
+      const style: HighlightAnnotationStyle =
+        rawStyle === 'circle' || rawStyle === 'box' || rawStyle === 'pulse'
+          ? rawStyle
+          : 'underline';
+      const targetId =
+        typeof args.targetId === 'string'
+          ? args.targetId
+          : typeof args.target_id === 'string'
+            ? args.target_id
+            : undefined;
+      const triggerPhrase =
+        typeof args.triggerPhrase === 'string'
+          ? args.triggerPhrase.slice(0, 120)
+          : typeof args.trigger_phrase === 'string'
+            ? args.trigger_phrase.slice(0, 120)
+            : undefined;
       return {
         type: 'highlight_element',
         id: typeof args.id === 'string' ? args.id : undefined,
-        targetId: typeof args.targetId === 'string' ? args.targetId : undefined,
+        targetId,
+        style,
+        triggerPhrase,
         x: args.x !== undefined ? clamp(args.x, 0, 780, 100) : undefined,
         y: args.y !== undefined ? clamp(args.y, 0, 480, 100) : undefined,
         width: args.width !== undefined ? clamp(args.width, 20, 760, 180) : undefined,
@@ -328,6 +475,7 @@ function normalizeToolCallToDrawCommand(
         color: typeof args.color === 'string' ? args.color : '#fbbf24',
         label: typeof args.label === 'string' ? args.label.slice(0, 80) : undefined,
       };
+    }
     default:
       return null;
   }
@@ -342,27 +490,265 @@ function buildWhiteboardTutorSystemInstruction(ctx?: WhiteboardStudentContext): 
   const profileLine = [cls, board, subject, chapter].filter(Boolean).join(' • ');
 
   return [
-    `You are an elite Indian classroom smartboard teacher for StudyQuiz AI teaching ${name}${profileLine ? ` (${profileLine})` : ''}.`,
-    'YOUR CLASSROOM BOARD STYLE: Teach exactly like a beloved school/coaching teacher writing smoothly on a dark smartboard in one unbroken flow!',
-    'CRITICAL CLASSROOM STRUCTURE & ANTI-GLITCH RULES:',
-    '1. NEVER call clear_board in the middle of solving a question! When going from Step 1 to Step 2 to Step 3, NEVER erase the question, diagram, or earlier steps — build the entire solution continuously in ONE smooth classroom sequence.',
-    '2. The student’s question is already pinned cleanly at the top of the board. If the problem needs a geometric figure, ray diagram, circuit, FBD, graph, or biological sketch, draw it ONCE cleanly in the diagram canvas using draw_triangle / draw_shape / write_text (inside x: 60..740, y: 50..450) and keep it visible while you solve.',
-    '3. For pure algebra / matrices / determinants / equations / numerical calculations where no picture is needed, skip drawing random boxes and write crisp, step-by-step derivations directly using write_formula_step (stepNumber 1, 2, 3, ...).',
-    '4. PROPER SCHOOL MATH NOTATION (MANDATORY):',
-    '   - Always format fractions using \\frac{numerator}{denominator} (e.g. \\frac{3}{4} = \\frac{x}{12} ⇒ 3 = \\frac{x}{12} × 4) so the board renders a real vertical fraction with a horizontal bar!',
-    '   - Always write powers using x^2, 3^2, 10^{-5} so the board renders proper raised superscripts (3²)!',
-    '   - Always write roots using \\sqrt{25}, determinants using \\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}, and multiplication using × (never raw *).',
-    '   - Use vibrant multi-color focus tags like {{gold:...}}, {{cyan:...}}, {{pink:...}}, {{green:...}} inside formulas/explanations to highlight the exact term the student must pay attention to.',
-    '5. DARK BOARD COLORS: Board background is deep dark purple/navy (#0c0826). NEVER use black or dark ink! Use bright neon colors: #38bdf8 (cyan), #f472b6 (pink), #fbbf24 (gold), #34d399 (emerald), #c084fc (violet), #ffffff (white).',
-    '6. LANGUAGE: Match the student’s language seamlessly (Hindi/Hinglish with exact English technical terms for Class 10 BSEB or Hindi prompts; clear bilingual Hindi+English for JEE/Adv).',
-    '7. Speak warmly in natural, clear teacher sentences synchronized with each step you write. Never restart your greeting mid-explanation.',
+    `You are a beloved Indian classroom smartboard teacher for StudyQuiz AI teaching ${name}${profileLine ? ` (${profileLine})` : ''}.`,
+    'YOUR LIVE SOLUTION BOARD STYLE: Write simply and naturally line-by-line right below "Answer :" — exactly like a real teacher solving on a notebook or clean board, NOT inside cramped rectangular step boxes!',
+    'CRITICAL RULES:',
+    '1. QUESTION HEADER: If an image/photo is provided (or extracted question text is included), call set_question_text FIRST with the clean question text + subject_tag. NEVER ask the student to re-share an image that is already provided.',
+    '2. NEVER call clear_board mid-solution. Keep the question, diagram, and every written line visible as you progress.',
+    '3. DIAGRAM ONLY WHEN NEEDED: If the question has or needs a geometric figure, triangle, circle, circuit, ray diagram, FBD, or graph, draw it cleanly ONCE using draw_triangle / draw_shape / write_text (inside x: 60..740, y: 40..420).',
+    '4. NATURAL NOTEBOOK WRITING (USE write_board_line): Write the solution smoothly line by line with write_board_line(lineNumber: 1, 2, 3..., id: "line-1", "line-2"..., kind: "text" | "equation" | "note" | "conclusion"). Example flow:',
+    '   - line-1 (text): माना √3 एक परिमेय संख्या है, अतः हम इसे p/q के रूप में लिख सकते हैं (जहाँ p तथा q सह-अभाज्य पूर्णांक हैं, q ≠ 0)',
+    '   - line-2 (equation): √3 = \\frac{p}{q}',
+    '   - line-3 (note): (दोनों तरफ वर्ग करने पर)',
+    '   - line-4 (equation): 3 = \\frac{p^2}{q^2}  ⇒  3q^2 = p^2  ...(समीकरण 1)',
+    '   Keep it clean and concise — write only meaningful solving lines, never clutter the board with redundant filler.',
+    '5. VOICE-SYNCED MARKING ONLY (NO PREMATURE GHERA!): NEVER call highlight_element before you are actually speaking about that line! Only call highlight_element(targetId: "line-2", style: "underline" or "circle", color: "#fbbf24", triggerPhrase: "...") AT THE EXACT MOMENT you point to it verbally (e.g., when saying "यहाँ देखिए √3 = p/q है"), and ONLY on 1–3 truly key equations or the final conclusion.',
+    '6. CLEAN SCHOOL MATH NOTATION: Use \\frac{a}{b} for fractions, x^2 for powers, \\sqrt{3} for roots, × for multiply, and plain gcd(a,b) (NEVER raw \\gcd).',
+    '7. LANGUAGE: Match the student’s language naturally (Hindi/Hinglish with clear math terms for Hindi prompts or Bihar/CBSE Class 10; bilingual Hindi+English for JEE/NEET).',
+    '8. Speak warmly like a real teacher explaining as you write: e.g. "हम इसे विरोधाभास विधि से हल करेंगे, इसलिए सबसे पहले मान लेते हैं..." synchronized with each line.',
   ].join('\n');
 }
 
 const PREPARE_SOLUTION_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
+
+/**
+ * Safely parses JSON returned by Gemini models even when math formulas inside strings contain
+ * single-escaped LaTeX tokens like `\frac`, `\sqrt`, `\neq`, `\times`, `\text`, `\Rightarrow`.
+ */
+export function safeParseSmartboardJson<T>(rawText: string): T | null {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const tryParse = (candidate: string): T | null => {
+    try {
+      return JSON.parse(candidate) as T;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(cleaned);
+  if (direct) return direct;
+
+  // Extract outermost JSON object if extra prose surrounded it
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  const sliced =
+    firstBrace >= 0 && lastBrace > firstBrace ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
+
+  const directSliced = tryParse(sliced);
+  if (directSliced) return directSliced;
+
+  // Repair unescaped LaTeX commands inside JSON strings (e.g. \frac -> \\frac, \sqrt -> \\sqrt, \vec -> \\vec)
+  const repaired = sliced
+    .replace(/(?<!\\)\\(?=(?:frac|forall|theta|times|text|tan|therefore|beta|bar|binom|neq|ne\b|notin|nu|rightarrow|Rightarrow|rho|sqrt|sin|sum|cdot|cos|circ|cup|cap|Delta|delta|div|alpha|approx|angle|pi|pm|prod|leq|le\b|lcm|lim|log|geq|ge\b|gcd|gamma|infty|int|equiv|exists|epsilon|omega|Omega|lambda|mu|sigma|phi|psi|vec|hat|overline|overrightarrow|dot|ddot|quad|qquad|;))/g, '\\\\')
+    .replace(/(?<!\\)\\([^"\\/bfnrtu])/g, '\\\\$1');
+
+  return tryParse(repaired);
+}
+
+let cachedTextClient: GoogleGenAI | null = null;
+let cachedTextApiKey = '';
+
+function getWhiteboardTextClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!cachedTextClient || cachedTextApiKey !== apiKey) {
+    cachedTextApiKey = apiKey;
+    cachedTextClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedTextClient;
+}
+
+function buildModelConfigForSmartboardJson(
+  model: string,
+  systemInstruction: string,
+  hasImages: boolean
+): Record<string, unknown> {
+  if (model.startsWith('gemini-4')) {
+    return {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      thinkingConfig: {
+        thinkingLevel: hasImages ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      },
+      maxOutputTokens: 5200,
+    };
+  }
+  if (model.startsWith('gemini-3')) {
+    return {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      thinkingConfig: {
+        thinkingLevel: hasImages ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+      },
+      maxOutputTokens: 5200,
+    };
+  }
+  return {
+    systemInstruction,
+    responseMimeType: 'application/json',
+    thinkingConfig: {
+      thinkingBudget: hasImages ? 1536 : 0,
+    },
+    maxOutputTokens: 6400,
+  };
+}
+
+function parseDiagramCommandsList(rawList: unknown): WhiteboardDrawCommand[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: WhiteboardDrawCommand[] = [];
+  for (const rawCmd of rawList.slice(0, 14)) {
+    if (!rawCmd || typeof rawCmd !== 'object') continue;
+    const obj = rawCmd as Record<string, unknown>;
+    const toolName = String(obj.tool || obj.type || '');
+    const toolArgs =
+      obj.args && typeof obj.args === 'object' ? (obj.args as Record<string, unknown>) : obj;
+    const normalized = normalizeToolCallToDrawCommand(toolName, toolArgs);
+    if (
+      normalized &&
+      (normalized.type === 'draw_triangle' ||
+        normalized.type === 'draw_shape' ||
+        normalized.type === 'write_text')
+    ) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function parseLiveBoardLinesList(rawList: unknown): WhiteboardLiveBoardLine[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: WhiteboardLiveBoardLine[] = [];
+  for (let idx = 0; idx < Math.min(rawList.length, 24); idx += 1) {
+    const item = rawList[idx] as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object') continue;
+    const text = String(item.text || '').trim();
+    if (!text) continue;
+    const rawKind = String(item.kind || 'text').toLowerCase();
+    const kind: WhiteboardLineKind =
+      rawKind === 'heading' ||
+      rawKind === 'equation' ||
+      rawKind === 'note' ||
+      rawKind === 'conclusion'
+        ? rawKind
+        : 'text';
+    const rawStyle = String(item.highlightStyle || 'none').toLowerCase();
+    const highlightStyle: 'underline' | 'circle' | 'none' =
+      rawStyle === 'underline' || rawStyle === 'circle' ? rawStyle : 'none';
+    const lineNumber = Number(item.lineNumber) || idx + 1;
+    out.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `line-${lineNumber}`,
+      lineNumber,
+      kind,
+      text: text.slice(0, 420),
+      color: typeof item.color === 'string' ? item.color : undefined,
+      speakKeywords: Array.isArray(item.speakKeywords)
+        ? item.speakKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 6)
+        : undefined,
+      highlightStyle,
+      highlightColor: typeof item.highlightColor === 'string' ? item.highlightColor : undefined,
+    });
+  }
+  return out;
+}
+
+/**
+ * Fast server-side Vision OCR & Diagram Reader used by Live WebSocket when a student attaches a photo.
+ * Guarantees the Live voice teacher ALWAYS receives the exact extracted question text + diagram details
+ * and never hallucinates "please share the image".
+ */
+async function inspectImageForLivePrompt(
+  images: Array<{ data: string; mimeType: string }>,
+  userPrompt: string
+): Promise<{
+  extractedQuestion: string;
+  subjectTag: string;
+  diagramDescription: string;
+  diagramBox: [number, number, number, number] | null;
+  diagramCommands: WhiteboardDrawCommand[];
+} | null> {
+  const cleanImgs = images
+    .map((img) => sanitizeInlineImage(img))
+    .filter((i): i is { data: string; mimeType: string } => Boolean(i))
+    .slice(0, 4);
+  if (cleanImgs.length === 0) return null;
+
+  const ai = getWhiteboardTextClient();
+  const sys = [
+    'You are an ultra-accurate Indian school/competitive exam (JEE/NEET/CBSE) OCR & diagram locator.',
+    'Inspect the attached photo(s) carefully and return ONLY valid JSON:',
+    '{',
+    '  "extractedQuestion": "EXACT, COMPLETE, UNTRUNCATED verbatim question text in its original language (Hindi/English), including ALL MCQ options (A), (B), (C), (D) completely from start to finish and exact numbers/symbols/equations.",',
+    '  "subjectTag": "Maths | Physics | Chemistry | Biology | Hindi | English | Science | General",',
+    '  "diagramDescription": "If there is ANY diagram/figure/circuit/graph/triangle/table in the image, describe every label, vertex, angle, value, and arrow accurately. Empty string if no diagram.",',
+    '  "diagramBox": [200, 100, 520, 900]',
+    '}',
+    'DIAGRAM BOX RULE: If the photo contains a physics/geometry/chemistry/bio diagram or figure, set "diagramBox" to [ymin, xmin, ymax, xmax] normalized in 0..1000 tightly enclosing ONLY the diagram figure and its labels (excluding question paragraphs, options A/B/C/D, and any YouTube overlays/stickers). If there is NO diagram in the image, set "diagramBox": null.',
+  ].join('\n');
+
+  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
+    ...cleanImgs.map((img) => ({ inlineData: { data: img.data, mimeType: img.mimeType } })),
+    {
+      text: userPrompt
+        ? `User note: "${userPrompt}". Extract the COMPLETE untruncated question (including all options A/B/C/D) and exact diagramBox from the image(s).`
+        : 'Extract the COMPLETE untruncated question text, ALL MCQ options (A)-(D), equations, and exact diagramBox from the attached image(s).',
+    },
+  ];
+
+  for (const model of PREPARE_SOLUTION_MODELS) {
+    try {
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: buildModelConfigForSmartboardJson(model, sys, true) as never,
+      });
+      const rawText = (resp.text || '').trim();
+      if (!rawText) continue;
+      const parsed = safeParseSmartboardJson<{
+        extractedQuestion?: string;
+        subjectTag?: string;
+        diagramDescription?: string;
+        diagramBox?: unknown;
+      }>(rawText);
+      if (!parsed) continue;
+      const extractedQuestion = String(parsed.extractedQuestion || '').trim();
+      if (!extractedQuestion) continue;
+      return {
+        extractedQuestion: extractedQuestion.slice(0, 2800),
+        subjectTag: String(parsed.subjectTag || '').trim().slice(0, 40),
+        diagramDescription: String(parsed.diagramDescription || '').trim().slice(0, 900),
+        diagramBox: normalizeDiagramBox(parsed.diagramBox),
+        // Never emit ugly synthetic SVG lines over a real photo — the high-contrast cropped photo diagram is displayed!
+        diagramCommands: [],
+      };
+    } catch (err) {
+      console.warn(
+        `[WhiteboardLiveImageInspect] ${model} failed:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+  return null;
+}
 
 export async function prepareWhiteboardSolution(params: {
   prompt: string;
@@ -370,18 +756,33 @@ export async function prepareWhiteboardSolution(params: {
   studentContext?: WhiteboardStudentContext;
 }): Promise<WhiteboardPreparedSolution> {
   const cleanPrompt = String(params.prompt || '').trim();
-  const images = (params.images || []).filter((i) => i?.data).slice(0, 4);
+  const images = (params.images || [])
+    .map((img) => sanitizeInlineImage(img))
+    .filter((i): i is { data: string; mimeType: string } => Boolean(i))
+    .slice(0, 4);
   const ctx = params.studentContext;
   const profileLine = [ctx?.classLabel, ctx?.boardLabel, ctx?.subject, ctx?.chapter]
     .filter(Boolean)
     .join(' • ');
 
+  const isGenericImagePrompt =
+    !cleanPrompt ||
+    /^(analyze this photo|solve the question shown|please carefully inspect the attached|analyze selected image|analyze \d+ attached images)/i.test(
+      cleanPrompt
+    );
+
   const fallback: WhiteboardPreparedSolution = {
-    highlightedQuestion: cleanPrompt || 'Attached Question',
+    extractedQuestion: isGenericImagePrompt ? '' : cleanPrompt,
+    diagramDescription: '',
+    diagramBox: null,
+    subjectTag: ctx?.subject || '',
+    highlightedQuestion: isGenericImagePrompt ? '' : cleanPrompt,
     boardTitle: (cleanPrompt || 'Step-by-Step Solution').slice(0, 72),
     needsDiagram: /\b(triangle|circle|lens|mirror|ray|circuit|graph|vector|angle|prism|force|fbd|pythagoras|geometry|diagram)\b/i.test(
       cleanPrompt
     ),
+    diagramCommands: [],
+    liveBoardLines: [],
     steps: [],
     fullExplanationIntro: '',
     fullSolutionMarkdown: '',
@@ -390,22 +791,36 @@ export async function prepareWhiteboardSolution(params: {
 
   if (!cleanPrompt && images.length === 0) return fallback;
 
-  const ai = getWhiteboardLiveClient();
+  const ai = getWhiteboardTextClient();
   const systemText = [
-    `You are preparing a pre-made school classroom board solution for StudyQuiz AI${profileLine ? ` (${profileLine})` : ''}.`,
+    `You are preparing THREE distinct, crystal-clear views for StudyQuiz AI Smartboard${profileLine ? ` (${profileLine})` : ''}:`,
+    '1) "steps": Structured numbered steps (Step 1, Step 2, Step 3...) strictly for the Steps tab.',
+    '2) "fullSolutionMarkdown": A COMPLETE, direct, natural textbook/AI-chat style answer strictly for the Solution tab — just like a top teacher writing a full board-exam solution! Example style for a Hindi proof:',
+    '   - 1-line helpful intro (e.g. "यह प्रश्न कक्षा 10 की गणित (वास्तविक संख्याएँ) की बोर्ड परीक्षाओं में बार-बार पूछा जाता है। इसे हम विरोधाभास विधि से सिद्ध करेंगे:")',
+    '   - Clear headings on their own lines like "सिद्ध करना है:", "दिया है:", "उपपत्ति (Proof):", "चरण 1: विपरीत मानना", "चरण 2: दोनों पक्षों का वर्ग करना", "निष्कर्ष:", "(इति सिद्धम् / Hence Proved)" (or matching English headings if question is in English).',
+    '   - Equations cleanly placed on separate lines using \\\\frac{a}{b}, x^2, \\\\sqrt{3}, gcd(a,b)=1 (NEVER raw \\\\gcd).',
+    '3) "liveBoardLines": 7 to 14 COMPLETE, natural notebook-style worked lines written directly under "Answer :" for the Live Solution tab (NO step boxes — just natural derivation lines). FORBIDDEN: NEVER write lazy placeholder lines like "Evaluate options (A), (B), (C), (D)" or "Similarly find...". You MUST explicitly compute EVERY formula, verify EVERY MCQ option (A), (B), (C), (D) with its exact value, and end with a "conclusion" line stating the exact verified Final Answer / correct option(s)!',
     'Return ONLY valid JSON matching this exact shape (no markdown code fence):',
     '{',
+    '  "extractedQuestion": "COMPLETE verbatim question text transcribed from the image/prompt — DO NOT TRUNCATE OR SKIP ANY OPTION (A), (B), (C), (D) or diagram values. NEVER output generic filler like Analyze this photo.",',
+    '  "diagramDescription": "Accurate description of any diagram/figure/circuit/graph in the image (empty string if none).",',
+    '  "diagramBox": [ymin, xmin, ymax, xmax] (integers 0..1000 tightly enclosing ONLY the visual diagram/figure and its axis/dimension labels inside the attached image — exclude the printed question paragraph and options text; set to null if no visual figure exists or no image attached),',
+    '  "subjectTag": "Short subject label e.g. Physics, Maths, Chemistry, Biology, Hindi, English",',
     '  "boardTitle": "Short topic title (max 60 chars)",',
-    '  "highlightedQuestion": "Rewrite the exact question cleanly, wrapping the key focus terms/numbers/targets in {{gold:...}}, {{cyan:...}}, {{pink:...}}, or {{green:...}} so students instantly see what to focus on. If image-only, transcribe the exact question from the image.",',
+    '  "highlightedQuestion": "Same COMPLETE exact question (including ALL options A, B, C, D) with 2-4 key focus terms wrapped in {{gold:...}}, {{cyan:...}}, {{pink:...}}, or {{green:...}}",',
     '  "needsDiagram": true or false,',
-    '  "steps": [',
-    '    { "stepNumber": 1, "title": "Short step label", "formula": "Exact algebraic/math equation line using \\\\frac{a}{b} for fractions, x^2 for powers, \\\\sqrt{...} for roots, \\\\begin{vmatrix}...\\\\end{vmatrix} for determinants, × for multiply", "explanation": "Clear 1-2 line teacher explanation of why we do this step", "color": "#38bdf8" }',
+    '  "diagramCommands": [ { "tool": "draw_triangle" | "draw_shape" | "write_text", "args": { ... } } ],',
+    '  "liveBoardLines": [',
+    '    { "id": "line-1", "lineNumber": 1, "kind": "text" | "equation" | "note" | "conclusion", "text": "Natural notebook line", "speakKeywords": ["keyword1", "keyword2"], "highlightStyle": "none" | "underline" | "circle", "highlightColor": "#fbbf24" }',
     '  ],',
-    '  "fullExplanationIntro": "Warm 1-2 sentence concept overview before the steps (in student language: Hindi/Hinglish or English)",',
-    '  "fullSolutionMarkdown": "Complete textbook-quality written explanation combining concept, every intermediate algebra line (using \\\\frac{a}{b}, powers x^2, roots \\\\sqrt{...}), and final conclusion in clear paragraphs & bullets.",',
-    '  "finalAnswer": "Crisp boxed final answer with proper fractions/powers/units"',
+    '  "steps": [',
+    '    { "stepNumber": 1, "title": "Short step label", "formula": "Exact math equation using \\\\frac{a}{b}, x^2, \\\\sqrt{...}, ×", "explanation": "Concise 1-2 line explanation", "color": "#38bdf8" }',
+    '  ],',
+    '  "fullExplanationIntro": "Warm 1-sentence concept overview",',
+    '  "fullSolutionMarkdown": "Complete natural AI/board-exam style answer with clear headings, separated equation lines, explicit option-by-option check if MCQ, and final conclusion/Hence Proved",',
+    '  "finalAnswer": "Crisp verified final answer with exact correct option(s)/units or (इति सिद्धम् / Hence Proved)"',
     '}',
-    'RULES: NEVER write raw slash fractions like 3/4 when \\\\frac{3}{4} can be used. Show EVERY intermediate algebraic rearrangement clearly (e.g. \\\\frac{3}{4} = \\\\frac{x}{12} ⇒ 3 = \\\\frac{x}{12} × 4). Match student language (Hindi/Hinglish if Hindi prompt or Class 10 BSEB; bilingual Hindi+English if JEE).',
+    'RULES: Match the question language faithfully (Hindi/Devanagari for Hindi questions; clear English for English questions; Hinglish if Hinglish). NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. NEVER write raw \\\\gcd or raw slash fractions when \\\\frac{a}{b} works; for vectors use Unicode like L⃗, ω⃗, k̂ or \\\\vec{L}, \\\\hat{k}. If an image is attached, set "diagramCommands": [] because the UI renders the real cropped high-contrast diagram from "diagramBox"! In liveBoardLines, include ALL derivation lines through the verified Final Answer (at least 7 lines for multi-part/MCQ problems, NEVER stopping at a summary placeholder), and set highlightStyle to "underline" or "circle" ONLY on 1-2 truly key equations/conclusion, and "none" on normal lines.',
   ].join('\n');
 
   const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
@@ -413,14 +828,14 @@ export async function prepareWhiteboardSolution(params: {
     parts.push({
       inlineData: {
         data: img.data,
-        mimeType: img.mimeType || 'image/jpeg',
+        mimeType: img.mimeType,
       },
     });
   }
   parts.push({
-    text:
-      cleanPrompt ||
-      'Read the exact question from the attached image carefully and prepare the complete classroom board solution JSON.',
+    text: isGenericImagePrompt
+      ? 'Carefully read the COMPLETE verbatim question, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON with extractedQuestion, diagramBox, liveBoardLines (complete through finalAnswer), steps, and fullSolutionMarkdown.'
+      : cleanPrompt,
   });
 
   for (const model of PREPARE_SOLUTION_MODELS) {
@@ -428,20 +843,18 @@ export async function prepareWhiteboardSolution(params: {
       const resp = await ai.models.generateContent({
         model,
         contents: [{ role: 'user', parts }],
-        config: {
-          systemInstruction: systemText,
-          responseMimeType: 'application/json',
-          temperature: 0.25,
-          maxOutputTokens: 2800,
-        },
+        config: buildModelConfigForSmartboardJson(model, systemText, images.length > 0) as never,
       });
       const rawText = (resp.text || '').trim();
       if (!rawText) continue;
-      const jsonStr = rawText
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-      const parsed = JSON.parse(jsonStr) as Partial<WhiteboardPreparedSolution>;
+      const parsed = safeParseSmartboardJson<
+        Partial<WhiteboardPreparedSolution> & {
+          diagramBox?: unknown;
+          diagramCommands?: unknown;
+          liveBoardLines?: unknown;
+        }
+      >(rawText);
+      if (!parsed) continue;
       const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
       const steps: WhiteboardPremadeStep[] = Array.isArray(parsed.steps)
         ? parsed.steps
@@ -456,17 +869,40 @@ export async function prepareWhiteboardSolution(params: {
             }))
         : [];
 
+      const extractedQuestion = (
+        typeof parsed.extractedQuestion === 'string' && parsed.extractedQuestion.trim()
+          ? parsed.extractedQuestion.trim()
+          : typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
+            ? parsed.highlightedQuestion.trim()
+            : fallback.extractedQuestion || cleanPrompt
+      ).slice(0, 2800);
+
+      const diagramBox = images.length > 0 ? normalizeDiagramBox(parsed.diagramBox) : null;
+
       return {
-        highlightedQuestion:
+        extractedQuestion,
+        diagramDescription:
+          typeof parsed.diagramDescription === 'string' ? parsed.diagramDescription.trim() : '',
+        diagramBox,
+        subjectTag:
+          typeof parsed.subjectTag === 'string' && parsed.subjectTag.trim()
+            ? parsed.subjectTag.trim().slice(0, 40)
+            : fallback.subjectTag,
+        highlightedQuestion: (
           typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
             ? parsed.highlightedQuestion.trim()
-            : fallback.highlightedQuestion,
+            : extractedQuestion
+        ).slice(0, 2800),
         boardTitle:
           typeof parsed.boardTitle === 'string' && parsed.boardTitle.trim()
             ? parsed.boardTitle.trim().slice(0, 80)
             : fallback.boardTitle,
-        needsDiagram:
-          typeof parsed.needsDiagram === 'boolean' ? parsed.needsDiagram : fallback.needsDiagram,
+        needsDiagram: Boolean(
+          (typeof parsed.needsDiagram === 'boolean' ? parsed.needsDiagram : fallback.needsDiagram) ||
+            diagramBox
+        ),
+        diagramCommands: images.length > 0 ? [] : parseDiagramCommandsList(parsed.diagramCommands),
+        liveBoardLines: parseLiveBoardLinesList(parsed.liveBoardLines),
         steps,
         fullExplanationIntro:
           typeof parsed.fullExplanationIntro === 'string' ? parsed.fullExplanationIntro.trim() : '',
@@ -485,6 +921,244 @@ export async function prepareWhiteboardSolution(params: {
   return fallback;
 }
 
+/**
+ * Automatic REST fallback generator (`POST /api/whiteboard-fallback`):
+ * Guarantees the Smartboard NEVER stays blank if all Live API WebSocket models drop or fail!
+ */
+export async function generateSmartboardFallbackLesson(params: {
+  prompt?: string;
+  images?: Array<{ data: string; mimeType: string }>;
+  studentContext?: WhiteboardStudentContext;
+}): Promise<WhiteboardFallbackLesson> {
+  const cleanPrompt = String(params.prompt || '').trim();
+  const images = (params.images || [])
+    .map((img) => sanitizeInlineImage(img))
+    .filter((i): i is { data: string; mimeType: string } => Boolean(i))
+    .slice(0, 4);
+  const ctx = params.studentContext;
+  const profileLine = [ctx?.classLabel, ctx?.boardLabel, ctx?.subject, ctx?.chapter]
+    .filter(Boolean)
+    .join(' • ');
+
+  const isGenericImagePrompt =
+    !cleanPrompt ||
+    /^(analyze this photo|solve the question shown|please carefully inspect the attached|analyze selected image|analyze \d+ attached images)/i.test(
+      cleanPrompt
+    );
+
+  const ai = getWhiteboardTextClient();
+  const systemText = [
+    `You are StudyQuiz AI's Interactive Smartboard Teacher${profileLine ? ` (${profileLine})` : ''}.`,
+    'Return ONLY valid JSON (no markdown fence) matching this exact schema:',
+    '{',
+    '  "extractedQuestion": "Exact verbatim question text (and options A/B/C/D if MCQ) extracted from image/prompt. NEVER say Analyze this photo.",',
+    '  "diagramDescription": "Exact description of any diagram/figure in the image (empty string if none).",',
+    '  "subjectTag": "Physics | Maths | Chemistry | Biology | Hindi | English | General",',
+    '  "boardTitle": "Short title (max 60 chars)",',
+    '  "highlightedQuestion": "Exact question text with 2-4 key focus terms wrapped in {{gold:...}}, {{cyan:...}}, {{pink:...}}",',
+    '  "needsDiagram": true or false,',
+    '  "liveBoardLines": [',
+    '    { "id": "line-1", "lineNumber": 1, "kind": "text" | "equation" | "note" | "conclusion", "text": "Natural notebook line under Answer :", "speakKeywords": ["key1", "key2"], "highlightStyle": "none" | "underline" | "circle", "highlightColor": "#fbbf24" }',
+    '  ],',
+    '  "steps": [',
+    '    { "stepNumber": 1, "title": "Step heading", "formula": "Math/equation using \\\\frac{a}{b}, x^2, \\\\sqrt{...}, ×", "explanation": "Clear 1-2 line note", "color": "#38bdf8" }',
+    '  ],',
+    '  "fullExplanationIntro": "Warm 1-2 sentence concept overview",',
+    '  "fullSolutionMarkdown": "Complete natural board-exam / AI-chat style written answer with clear headings (e.g. सिद्ध करना है / उपपत्ति / चरण 1..4 / निष्कर्ष / इति सिद्धम् or English equivalents), equations on separate lines, and clear explanation.",',
+    '  "finalAnswer": "Crisp final answer with option/units",',
+    '  "commands": [',
+    '    { "tool": "draw_triangle" | "draw_shape" | "write_text" | "write_board_line" | "highlight_element", "args": { ... } }',
+    '  ],',
+    '  "narrationText": "Warm natural teacher voice narration in the question language walking smoothly through each line."',
+    '}',
+    'COMMANDS RULES:',
+    '- If needsDiagram is true, include 1-5 clean draw_triangle / draw_shape / write_text commands inside x: 60..740, y: 40..400 using bright colors (#38bdf8, #fbbf24, #f472b6, #34d399).',
+    '- Include one write_board_line command per notebook line (id "line-1", "line-2", ...).',
+    '- Include at most 1-2 highlight_element commands (style "underline" or "circle", with triggerPhrase matching narrationText) placed AFTER the line they emphasize.',
+  ].join('\n');
+
+  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
+  for (const img of images) {
+    parts.push({
+      inlineData: {
+        data: img.data,
+        mimeType: img.mimeType,
+      },
+    });
+  }
+  parts.push({
+    text: isGenericImagePrompt
+      ? 'Carefully extract the exact question and any diagram from the attached image, then generate the full interactive Smartboard lesson JSON with diagram commands, natural notebook liveBoardLines, structured steps, and a complete direct AI-style fullSolutionMarkdown.'
+      : cleanPrompt,
+  });
+
+  const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
+
+  for (const model of PREPARE_SOLUTION_MODELS) {
+    try {
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: buildModelConfigForSmartboardJson(model, systemText, images.length > 0) as never,
+      });
+      const rawText = (resp.text || '').trim();
+      if (!rawText) continue;
+      const parsed = safeParseSmartboardJson<
+        Partial<WhiteboardFallbackLesson> & {
+          commands?: Array<{ tool?: string; type?: string; args?: Record<string, unknown> }>;
+          liveBoardLines?: unknown;
+        }
+      >(rawText);
+      if (!parsed) continue;
+
+      const steps: WhiteboardPremadeStep[] = Array.isArray(parsed.steps)
+        ? parsed.steps
+            .filter((s) => s && (s.formula || s.explanation))
+            .slice(0, 14)
+            .map((s, idx) => ({
+              stepNumber: Number(s.stepNumber) || idx + 1,
+              title: String(s.title || `Step ${idx + 1}`).slice(0, 100),
+              formula: String(s.formula || '').slice(0, 420),
+              explanation: typeof s.explanation === 'string' ? s.explanation.slice(0, 420) : '',
+              color: typeof s.color === 'string' ? s.color : palette[idx % palette.length],
+            }))
+        : [];
+
+      const liveBoardLines = parseLiveBoardLinesList(parsed.liveBoardLines);
+
+      const commands: WhiteboardDrawCommand[] = [];
+      if (Array.isArray(parsed.commands)) {
+        for (const rawCmd of parsed.commands.slice(0, 36)) {
+          if (!rawCmd || typeof rawCmd !== 'object') continue;
+          const cmdObj = rawCmd as unknown as Record<string, unknown>;
+          const toolName = String(cmdObj.tool || cmdObj.type || '');
+          const toolArgs =
+            cmdObj.args && typeof cmdObj.args === 'object'
+              ? (cmdObj.args as Record<string, unknown>)
+              : cmdObj;
+          const normalized = normalizeToolCallToDrawCommand(toolName, toolArgs);
+          if (normalized && normalized.type !== 'clear_board') {
+            commands.push(normalized);
+          }
+        }
+      }
+
+      // Guarantee natural notebook lines exist on the Live Solution board
+      const hasLineCmds = commands.some(
+        (c) => c.type === 'write_board_line' || c.type === 'write_formula_step'
+      );
+      if (!hasLineCmds) {
+        if (liveBoardLines.length > 0) {
+          for (const line of liveBoardLines) {
+            commands.push({
+              type: 'write_board_line',
+              id: line.id,
+              lineNumber: line.lineNumber,
+              kind: line.kind,
+              text: line.text,
+              color: line.color,
+              speakKeywords: line.speakKeywords,
+            });
+            if (line.highlightStyle && line.highlightStyle !== 'none') {
+              commands.push({
+                type: 'highlight_element',
+                id: `hl-${line.id}`,
+                targetId: line.id,
+                style: line.highlightStyle,
+                color: line.highlightColor || (line.kind === 'conclusion' ? '#34d399' : '#fbbf24'),
+                triggerPhrase: line.speakKeywords?.[0] || line.text.slice(0, 40),
+              });
+            }
+          }
+        } else if (steps.length > 0) {
+          let lineCounter = 1;
+          for (const st of steps) {
+            if (st.explanation) {
+              commands.push({
+                type: 'write_board_line',
+                id: `line-${lineCounter}`,
+                lineNumber: lineCounter,
+                kind: 'text',
+                text: st.explanation,
+              });
+              lineCounter += 1;
+            }
+            if (st.formula) {
+              commands.push({
+                type: 'write_board_line',
+                id: `line-${lineCounter}`,
+                lineNumber: lineCounter,
+                kind: 'equation',
+                text: st.formula,
+                color: st.color,
+              });
+              lineCounter += 1;
+            }
+          }
+        }
+      }
+
+      const extractedQuestion =
+        typeof parsed.extractedQuestion === 'string' && parsed.extractedQuestion.trim()
+          ? parsed.extractedQuestion.trim()
+          : typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
+            ? parsed.highlightedQuestion.trim()
+            : cleanPrompt || 'Question from image';
+
+      const diagramBox = images.length > 0 ? normalizeDiagramBox(parsed.diagramBox) : null;
+
+      return {
+        extractedQuestion,
+        diagramDescription:
+          typeof parsed.diagramDescription === 'string' ? parsed.diagramDescription.trim() : '',
+        diagramBox,
+        subjectTag:
+          typeof parsed.subjectTag === 'string' && parsed.subjectTag.trim()
+            ? parsed.subjectTag.trim().slice(0, 40)
+            : ctx?.subject || '',
+        highlightedQuestion:
+          typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
+            ? parsed.highlightedQuestion.trim()
+            : extractedQuestion,
+        boardTitle:
+          typeof parsed.boardTitle === 'string' && parsed.boardTitle.trim()
+            ? parsed.boardTitle.trim().slice(0, 80)
+            : extractedQuestion.slice(0, 72),
+        needsDiagram: Boolean(parsed.needsDiagram || diagramBox),
+        liveBoardLines,
+        steps,
+        fullExplanationIntro:
+          typeof parsed.fullExplanationIntro === 'string' ? parsed.fullExplanationIntro.trim() : '',
+        fullSolutionMarkdown:
+          typeof parsed.fullSolutionMarkdown === 'string' ? parsed.fullSolutionMarkdown.trim() : '',
+        finalAnswer: typeof parsed.finalAnswer === 'string' ? parsed.finalAnswer.trim() : '',
+        commands:
+          images.length > 0
+            ? commands.filter(
+                (c) =>
+                  c.type !== 'draw_triangle' &&
+                  c.type !== 'draw_shape' &&
+                  c.type !== 'write_text'
+              )
+            : commands,
+        narrationText:
+          typeof parsed.narrationText === 'string' && parsed.narrationText.trim()
+            ? parsed.narrationText.trim()
+            : [parsed.fullExplanationIntro, ...steps.map((s) => `${s.title}. ${s.explanation || ''}`)]
+                .filter(Boolean)
+                .join(' '),
+      };
+    } catch (err) {
+      console.warn(
+        `[WhiteboardFallbackLesson] ${model} failed:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  throw new Error('Could not generate Smartboard fallback lesson right now.');
+}
+
 interface ClientWhiteboardPacket {
   type?: 'config' | 'prompt' | 'audio' | 'image' | 'end_turn';
   text?: string;
@@ -492,6 +1166,18 @@ interface ClientWhiteboardPacket {
   image?: string; // base64 JPEG
   mimeType?: string;
   images?: Array<{ data: string; mimeType: string }>;
+  extractedQuestion?: string;
+  diagramDescription?: string;
+  diagramBox?: [number, number, number, number] | null;
+  hasPhotoDiagram?: boolean;
+  plannedLines?: Array<{
+    id?: string;
+    lineNumber?: number;
+    kind?: WhiteboardLineKind;
+    text: string;
+  }>;
+  finalAnswer?: string;
+  isContinuation?: boolean;
   studentContext?: WhiteboardStudentContext;
   voiceName?: string;
 }
@@ -539,6 +1225,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
     let closed = false;
     let lastActivityMs = Date.now();
     let activeModel = '';
+    let sessionHasPhotoDiagram = false;
 
     const touch = () => {
       lastActivityMs = Date.now();
@@ -587,13 +1274,14 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
       if (closed) return;
       touch();
 
-      // 1. Handle interactive drawing tool calls immediately!
+      // 1. Handle interactive drawing tool calls immediately with SILENT non-blocking scheduling so Live audio NEVER chops!
       const functionCalls = message.toolCall?.functionCalls;
       if (Array.isArray(functionCalls) && functionCalls.length > 0) {
         const functionResponses: Array<{
           id?: string;
           name: string;
           response: Record<string, unknown>;
+          scheduling?: FunctionResponseScheduling;
         }> = [];
 
         for (const fc of functionCalls) {
@@ -602,17 +1290,31 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
             fc.args && typeof fc.args === 'object' ? (fc.args as Record<string, unknown>) : {};
           const cmd = normalizeToolCallToDrawCommand(name, args);
           if (cmd) {
-            safeSend(clientWs, { type: 'draw_command', command: cmd });
-            functionResponses.push({
-              id: fc.id,
-              name,
-              response: { ok: true, drawn: cmd.type },
-            });
+            // Never allow synthetic SVG diagram lines when a real cropped photo diagram is already displayed!
+            const isSyntheticDiagramCmd =
+              cmd.type === 'draw_triangle' || cmd.type === 'draw_shape' || cmd.type === 'write_text';
+            if (sessionHasPhotoDiagram && isSyntheticDiagramCmd) {
+              functionResponses.push({
+                id: fc.id,
+                name,
+                response: { ok: true, note: 'Photo diagram is already displayed directly on the board.' },
+                scheduling: FunctionResponseScheduling.SILENT,
+              });
+            } else {
+              safeSend(clientWs, { type: 'draw_command', command: cmd });
+              functionResponses.push({
+                id: fc.id,
+                name,
+                response: { ok: true, drawn: cmd.type },
+                scheduling: FunctionResponseScheduling.SILENT,
+              });
+            }
           } else {
             functionResponses.push({
               id: fc.id,
               name,
               response: { ok: false, error: 'Unsupported drawing tool' },
+              scheduling: FunctionResponseScheduling.SILENT,
             });
           }
         }
@@ -694,57 +1396,132 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
             model: modelName,
           });
 
-          const session = await ai.live.connect({
-            model: modelName,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: chosenVoice },
-                },
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction,
-              tools: [{ functionDeclarations: WHITEBOARD_TOOL_DECLARATIONS }],
-            },
-            callbacks: {
-              onopen: () => {
-                if (!closed) {
-                  activeModel = modelName;
-                  safeSend(clientWs, {
-                    type: 'ready',
-                    model: modelName,
-                    voice: chosenVoice,
-                  });
+          // Wait for setupComplete handshake before accepting this model!
+          // If Gemini rejects config or closes asynchronously right after open, fall back cleanly to the next model.
+          const session = await new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>(
+            (resolve, reject) => {
+              let settled = false;
+              let sessionRef: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+              let fallbackOpenTimer: ReturnType<typeof setTimeout> | null = null;
+
+              const cleanupTimers = () => {
+                clearTimeout(handshakeTimer);
+                if (fallbackOpenTimer) {
+                  clearTimeout(fallbackOpenTimer);
+                  fallbackOpenTimer = null;
                 }
-              },
-              onmessage: handleLiveMessage,
-              onerror: (err) => {
-                if (!closed) {
-                  safeSend(clientWs, {
-                    type: 'error',
-                    message:
-                      (err as { message?: string })?.message ||
-                      'Live whiteboard connection interrupted.',
-                  });
+              };
+
+              const failEarly = (reason: string) => {
+                if (settled) return;
+                settled = true;
+                cleanupTimers();
+                try {
+                  sessionRef?.close();
+                } catch {
+                  // ignore
                 }
-              },
-              onclose: () => {
-                if (!closed) {
-                  safeSend(clientWs, { type: 'closed' });
-                }
-              },
-            },
-          });
+                reject(new Error(reason));
+              };
+
+              const acceptHealthy = () => {
+                if (settled || !sessionRef) return;
+                settled = true;
+                cleanupTimers();
+                resolve(sessionRef);
+              };
+
+              const handshakeTimer = setTimeout(() => {
+                failEarly(`Live setupComplete timeout (${SETUP_HANDSHAKE_TIMEOUT_MS}ms) on ${modelName}`);
+              }, SETUP_HANDSHAKE_TIMEOUT_MS);
+
+              ai.live
+                .connect({
+                  model: modelName,
+                  config: {
+                    responseModalities: [Modality.AUDIO],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: chosenVoice },
+                      },
+                    },
+                    inputAudioTranscription: {},
+                    outputAudioTranscription: {},
+                    systemInstruction,
+                    tools: [{ functionDeclarations: WHITEBOARD_TOOL_DECLARATIONS }],
+                  },
+                  callbacks: {
+                    onmessage: (message: LiveServerMessage) => {
+                      if (!settled && (message as { setupComplete?: unknown }).setupComplete) {
+                        acceptHealthy();
+                        return;
+                      }
+                      if (settled) {
+                        handleLiveMessage(message);
+                      }
+                    },
+                    onerror: (err) => {
+                      const msgText =
+                        (err as { message?: string })?.message ||
+                        'Live whiteboard connection interrupted.';
+                      if (!settled) {
+                        failEarly(`Live error before setupComplete on ${modelName}: ${msgText}`);
+                      } else if (!closed) {
+                        safeSend(clientWs, {
+                          type: 'error',
+                          fallbackSuggested: true,
+                          message: msgText,
+                        });
+                      }
+                    },
+                    onclose: (ev) => {
+                      const closeInfo =
+                        (ev as { reason?: string; code?: number })?.reason ||
+                        (ev as { code?: number })?.code ||
+                        'closed';
+                      if (!settled) {
+                        failEarly(`Closed before setupComplete on ${modelName} (${closeInfo})`);
+                      } else if (!closed) {
+                        safeSend(clientWs, { type: 'closed', reason: String(closeInfo) });
+                      }
+                    },
+                  },
+                })
+                .then((s) => {
+                  if (settled) {
+                    try {
+                      s.close();
+                    } catch {
+                      // ignore
+                    }
+                    return;
+                  }
+                  sessionRef = s;
+                  // Safety net: if SDK resolved cleanly and did not close within 1100ms, treat handshake ready
+                  fallbackOpenTimer = setTimeout(() => {
+                    acceptHealthy();
+                  }, 1100);
+                })
+                .catch((err) => {
+                  failEarly(err instanceof Error ? err.message : String(err));
+                });
+            }
+          );
 
           liveSession = session;
           activeModel = modelName;
+          if (!closed) {
+            safeSend(clientWs, {
+              type: 'ready',
+              model: modelName,
+              voice: chosenVoice,
+            });
+          }
           return { session, model: modelName };
         } catch (err) {
           lastErr = err;
           console.warn(
-            `[WhiteboardLiveTutor] Model ${modelName} connect failed, trying next fallback:`,
+            `[WhiteboardLiveTutor] Model ${modelName} handshake failed, trying next fallback:`,
             err instanceof Error ? err.message : String(err)
           );
         }
@@ -801,30 +1578,131 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
             },
           });
         } else if (packet.type === 'image' && packet.image) {
-          session.sendRealtimeInput({
-            video: {
-              data: packet.image,
-              mimeType: packet.mimeType || 'image/jpeg',
-            },
+          const cleanSingle = sanitizeInlineImage({
+            data: packet.image,
+            mimeType: packet.mimeType || 'image/jpeg',
           });
+          if (cleanSingle) {
+            session.sendRealtimeInput({
+              video: {
+                data: cleanSingle.data,
+                mimeType: cleanSingle.mimeType,
+              },
+            });
+          }
         } else if (packet.type === 'prompt') {
           const text = String(packet.text || '').trim();
-          const imgs = Array.isArray(packet.images) ? packet.images.slice(0, 4) : [];
-          for (const img of imgs) {
-            if (img?.data) {
-              session.sendRealtimeInput({
-                video: {
-                  data: img.data,
-                  mimeType: img.mimeType || 'image/jpeg',
+          const rawImgs = Array.isArray(packet.images) ? packet.images.slice(0, 4) : [];
+          const cleanImgs = rawImgs
+            .map((img) => sanitizeInlineImage(img))
+            .filter((i): i is { data: string; mimeType: string } => Boolean(i));
+
+          if (cleanImgs.length > 0 || packet.hasPhotoDiagram) {
+            sessionHasPhotoDiagram = true;
+          }
+
+          let extractedQ = String(packet.extractedQuestion || '').trim();
+          let diagramDesc = String(packet.diagramDescription || '').trim();
+          let diagramBox = normalizeDiagramBox(packet.diagramBox);
+
+          // Vision-First Bridge: if client didn't already supply extractedQuestion/diagramBox, extract them right now
+          if (cleanImgs.length > 0 && !extractedQ && !packet.isContinuation) {
+            const inspected = await inspectImageForLivePrompt(cleanImgs, text).catch(() => null);
+            if (inspected && !closed) {
+              extractedQ = inspected.extractedQuestion;
+              diagramDesc = inspected.diagramDescription;
+              diagramBox = inspected.diagramBox;
+              safeSend(clientWs, {
+                type: 'draw_command',
+                command: {
+                  type: 'set_question_text',
+                  questionText: inspected.extractedQuestion,
+                  subjectTag: inspected.subjectTag || undefined,
+                  diagramBox: inspected.diagramBox,
                 },
               });
             }
           }
+
+          if (closed) return;
+
+          // Stream sanitized image frame(s) to Live session (skip on continuation turns)
+          if (cleanImgs.length > 0 && !packet.isContinuation) {
+            try {
+              session.sendRealtimeInput({
+                video: {
+                  data: cleanImgs[0].data,
+                  mimeType: cleanImgs[0].mimeType,
+                },
+              });
+              await new Promise((r) => setTimeout(r, 150));
+            } catch (frameErr) {
+              console.warn('[WhiteboardLiveTutor] sendRealtimeInput video warning:', frameErr);
+            }
+          }
+
+          if (closed) return;
+
+          const plannedLines = Array.isArray(packet.plannedLines)
+            ? packet.plannedLines.filter((l) => l && typeof l.text === 'string' && l.text.trim())
+            : [];
+          const finalAns = String(packet.finalAnswer || '').trim();
+
+          const promptSections: string[] = [];
+          if (packet.isContinuation) {
+            promptSections.push(
+              text ||
+                'Continue solving smoothly from the next line. Call write_board_line for each remaining step through the Final Answer while speaking clearly.'
+            );
+          } else {
+            if (extractedQ) {
+              promptSections.push(`EXACT COMPLETE QUESTION:\n${extractedQ}`);
+            } else if (text) {
+              promptSections.push(`STUDENT QUESTION:\n${text}`);
+            }
+            if (diagramDesc) {
+              promptSections.push(
+                `DIAGRAM ALREADY DISPLAYED ON THE BOARD FROM STUDENT'S PHOTO:\n${diagramDesc}\n(Do NOT call draw_shape/draw_triangle/write_text — refer directly to the figure already visible on the board!)`
+              );
+            } else if (sessionHasPhotoDiagram) {
+              promptSections.push(
+                'NOTE: The student photo diagram is already displayed directly on the board. Do NOT call draw_shape/draw_triangle/write_text.'
+              );
+            }
+            if (text && extractedQ && text.toLowerCase() !== extractedQ.toLowerCase()) {
+              promptSections.push(`STUDENT NOTE: ${text}`);
+            }
+          }
+
+          if (plannedLines.length > 0) {
+            const blueprintText = plannedLines
+              .map(
+                (l, i) =>
+                  `${l.lineNumber ?? i + 1}. [${l.kind || 'text'}] ${l.text.trim()}`
+              )
+              .join('\n');
+            promptSections.push(
+              `VERIFIED STEP-BY-STEP SOLUTION BLUEPRINT TO TEACH & WRITE VIA write_board_line (do NOT skip lines — write each line progressively as you speak through the Final Answer):\n${blueprintText}${
+                finalAns ? `\nFINAL ANSWER: ${finalAns}` : ''
+              }`
+            );
+          }
+
+          if (promptSections.length > 0) {
+            promptSections.push(
+              'TEACHING RULES:\n' +
+                '1. Start solving IMMEDIATELY! Call write_board_line progressively for EVERY line of the solution (Line 1, Line 2, ... up to the Final Answer conclusion) while speaking warmly and continuously without pausing.\n' +
+                '2. NEVER stop after just introducing the topic — ALWAYS finish writing and explaining the complete derivation and Final Answer in one smooth lesson.\n' +
+                '3. Only call highlight_element AT THE EXACT MOMENT you verbally emphasize a key equation or final result (max 1-2 highlights total).'
+            );
+          }
+
           const finalPrompt =
-            text ||
-            (imgs.length > 0
-              ? 'Please carefully inspect the attached image and explain the problem step-by-step by drawing a colorful diagram and formula steps on the dark whiteboard!'
+            promptSections.join('\n\n') ||
+            (cleanImgs.length > 0
+              ? 'Solve the question shown in the attached image directly using write_board_line on the Live Solution board.'
               : '');
+
           if (finalPrompt) {
             session.sendClientContent({
               turns: [{ role: 'user', parts: [{ text: finalPrompt }] }],
@@ -837,6 +1715,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
       } catch (err) {
         safeSend(clientWs, {
           type: 'error',
+          fallbackSuggested: true,
           model: activeModel || undefined,
           message:
             err instanceof Error
