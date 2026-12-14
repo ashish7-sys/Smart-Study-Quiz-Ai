@@ -1,7 +1,6 @@
 import type http from 'node:http';
 import {
   Behavior,
-  FunctionResponseScheduling,
   GoogleGenAI,
   Modality,
   ThinkingLevel,
@@ -1274,14 +1273,13 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
       if (closed) return;
       touch();
 
-      // 1. Handle interactive drawing tool calls immediately with SILENT non-blocking scheduling so Live audio NEVER chops!
+      // 1. Handle interactive drawing tool calls immediately WITHOUT SILENT scheduling so Gemini 4 Live continues speaking and drawing all steps smoothly!
       const functionCalls = message.toolCall?.functionCalls;
       if (Array.isArray(functionCalls) && functionCalls.length > 0) {
         const functionResponses: Array<{
           id?: string;
           name: string;
           response: Record<string, unknown>;
-          scheduling?: FunctionResponseScheduling;
         }> = [];
 
         for (const fc of functionCalls) {
@@ -1298,7 +1296,6 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                 id: fc.id,
                 name,
                 response: { ok: true, note: 'Photo diagram is already displayed directly on the board.' },
-                scheduling: FunctionResponseScheduling.SILENT,
               });
             } else {
               safeSend(clientWs, { type: 'draw_command', command: cmd });
@@ -1306,7 +1303,6 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                 id: fc.id,
                 name,
                 response: { ok: true, drawn: cmd.type },
-                scheduling: FunctionResponseScheduling.SILENT,
               });
             }
           } else {
@@ -1314,7 +1310,6 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
               id: fc.id,
               name,
               response: { ok: false, error: 'Unsupported drawing tool' },
-              scheduling: FunctionResponseScheduling.SILENT,
             });
           }
         }
@@ -1369,7 +1364,10 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
       }
 
       if (sc.turnComplete) {
-        safeSend(clientWs, { type: 'turn_complete' });
+        safeSend(clientWs, {
+          type: 'turn_complete',
+          interactionStatus: (sc as { interactionStatus?: string }).interactionStatus,
+        });
       }
     };
 
@@ -1401,6 +1399,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           const session = await new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>(
             (resolve, reject) => {
               let settled = false;
+              let setupCompleteSeen = false;
               let sessionRef: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
               let fallbackOpenTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1453,6 +1452,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                   callbacks: {
                     onmessage: (message: LiveServerMessage) => {
                       if (!settled && (message as { setupComplete?: unknown }).setupComplete) {
+                        setupCompleteSeen = true;
                         acceptHealthy();
                         return;
                       }
@@ -1497,6 +1497,10 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                     return;
                   }
                   sessionRef = s;
+                  if (setupCompleteSeen) {
+                    acceptHealthy();
+                    return;
+                  }
                   // Safety net: if SDK resolved cleanly and did not close within 1100ms, treat handshake ready
                   fallbackOpenTimer = setTimeout(() => {
                     acceptHealthy();

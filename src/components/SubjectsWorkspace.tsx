@@ -702,8 +702,8 @@ export function SubjectsWorkspace({
           void refreshSyllabus();
         }
         void syncLatestSnapshot();
-      } else if (latestSnapshotSections.length > 0) {
-        // Steadily continue uploading remaining unsynced chapters (Social Science, Hindi, etc.) within 50% daily budget
+      } else {
+        // Steadily continue uploading remaining unsynced chapters (Science, Social Science, Hindi, etc.) within 50% daily budget
         void dripSyncUnsyncedSectionsToCloud();
       }
       lastAutopilotCompletedRef.current = status.completedSections;

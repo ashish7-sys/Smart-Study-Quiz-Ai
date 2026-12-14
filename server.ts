@@ -4086,6 +4086,44 @@ async function startServer() {
     next();
   });
 
+  // Serve /subjects-seed.json with dynamic HTTP gzip compression (no duplicate .json.gz file in public/ that breaks Android mergeReleaseAssets)
+  let cachedSeedMtimeMs = 0;
+  let cachedSeedRaw: Buffer | null = null;
+  let cachedSeedGz: Buffer | null = null;
+  app.get('/subjects-seed.json', (req, res, next) => {
+    const publicSeed = path.resolve(process.cwd(), 'public', 'subjects-seed.json');
+    const distSeed = path.resolve(process.cwd(), 'dist', 'subjects-seed.json');
+    const seedPath = fs.existsSync(publicSeed)
+      ? publicSeed
+      : fs.existsSync(distSeed)
+        ? distSeed
+        : null;
+    if (!seedPath) {
+      next();
+      return;
+    }
+    try {
+      const stat = fs.statSync(seedPath);
+      if (!cachedSeedRaw || cachedSeedMtimeMs !== stat.mtimeMs) {
+        cachedSeedRaw = fs.readFileSync(seedPath);
+        cachedSeedGz = zlib.gzipSync(cachedSeedRaw);
+        cachedSeedMtimeMs = stat.mtimeMs;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Vary', 'Accept-Encoding');
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (acceptEnc.includes('gzip') && cachedSeedGz) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(cachedSeedGz);
+        return;
+      }
+      res.send(cachedSeedRaw);
+    } catch {
+      next();
+    }
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(

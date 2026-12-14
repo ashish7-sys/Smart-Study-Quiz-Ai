@@ -384,3 +384,23 @@ test('buildFocusAnnotationPath produces valid SVG paths for hand-drawn underline
   assert.equal(circlePath.includes('NaN'), false, `Circle path must not contain NaN: ${circlePath}`);
 });
 
+test('WhiteboardLiveTutor does not silence Gemini Live tool responses with FunctionResponseScheduling.SILENT', () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), 'server', 'whiteboardLiveTutor.ts'), 'utf8');
+  assert.equal(
+    src.includes('FunctionResponseScheduling.SILENT'),
+    false,
+    'FunctionResponseScheduling.SILENT causes Gemini Live 4 to swallow speech & stop drawing after 1 line'
+  );
+});
+
+test('WhiteboardTutorModal defers explanation recording until first explanation event and handles upstream closed events', () => {
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'components', 'WhiteboardTutorModal.tsx'),
+    'utf8'
+  );
+  assert.ok(src.includes('startExplanationRecordingIfNeeded'), 'Must defer recording start via helper');
+  assert.ok(src.includes('recordingStartedRef'), 'Must track whether explanation recording has begun');
+  assert.ok(src.includes("msg.type === 'closed'"), 'Must handle upstream Gemini Live closed messages cleanly');
+});
+
+

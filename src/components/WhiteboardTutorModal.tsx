@@ -294,6 +294,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const [replaySeed, setReplaySeed] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isDrawingTurn, setIsDrawingTurn] = useState(false);
+  const [isRecordingStarted, setIsRecordingStarted] = useState(false);
   const [usingFallbackLesson, setUsingFallbackLesson] = useState(false);
   const [followUpInput, setFollowUpInput] = useState('');
   const [micActive, setMicActive] = useState(false);
@@ -322,6 +323,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
 
   const sessionIdRef = useRef<string>('');
+  const recordingStartedRef = useRef<boolean>(false);
   const recordStartPerfRef = useRef<number>(0);
   const recordedElapsedMsRef = useRef<number>(0);
   const eventsRef = useRef<WhiteboardTimelineEvent[]>([]);
@@ -335,6 +337,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const fallbackTriggeredRef = useRef(false);
   const fallbackTimersRef = useRef<number[]>([]);
   const completionTimersRef = useRef<number[]>([]);
+  const turnIdleTimerRef = useRef<number | null>(null);
+  const firstResponseWatchdogRef = useRef<number | null>(null);
   const completionTriggeredRef = useRef(false);
   const autoContinueCountRef = useRef(0);
   const initialPromptSpecRef = useRef<{ text: string; images: WhiteboardInitialImage[] } | null>(
@@ -386,9 +390,20 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     questionImageUrlRef.current = questionImageUrl;
   }, [questionImageUrl]);
 
+  const startExplanationRecordingIfNeeded = useCallback(() => {
+    if (recordingStartedRef.current) return;
+    recordingStartedRef.current = true;
+    recordStartPerfRef.current = performance.now();
+    recordedElapsedMsRef.current = 0;
+    setIsRecordingStarted(true);
+    setIsDrawingTurn(true);
+    setIsPreparingSolution(false);
+  }, []);
+
   const getCurrentRecordTimestamp = useCallback((): number => {
-    if (recordStartPerfRef.current <= 0) {
-      recordStartPerfRef.current = performance.now();
+    // Do NOT start the recording clock while question is still being extracted or AI teacher is preparing!
+    if (!recordingStartedRef.current || recordStartPerfRef.current <= 0) {
+      return recordedElapsedMsRef.current;
     }
     const nowElapsed = Math.max(
       recordedElapsedMsRef.current,
@@ -396,6 +411,17 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     );
     recordedElapsedMsRef.current = nowElapsed;
     return nowElapsed;
+  }, []);
+
+  const cancelTurnWatchdogs = useCallback(() => {
+    if (turnIdleTimerRef.current !== null) {
+      window.clearTimeout(turnIdleTimerRef.current);
+      turnIdleTimerRef.current = null;
+    }
+    if (firstResponseWatchdogRef.current !== null) {
+      window.clearTimeout(firstResponseWatchdogRef.current);
+      firstResponseWatchdogRef.current = null;
+    }
   }, []);
 
   const stopAudioPlayback = useCallback(() => {
@@ -421,6 +447,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   }, []);
 
   const clearFallbackTimers = useCallback(() => {
+    cancelTurnWatchdogs();
     for (const t of fallbackTimersRef.current) {
       window.clearTimeout(t);
     }
@@ -429,7 +456,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       window.clearTimeout(t);
     }
     completionTimersRef.current = [];
-  }, []);
+  }, [cancelTurnWatchdogs]);
 
   const ensurePlaybackCtx = useCallback((): AudioContext | null => {
     try {
@@ -570,61 +597,102 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     }
   }, []);
 
-  const completeRemainingLinesFromPrepared = useCallback((): boolean => {
-    const planned = getPlannedLinesFromPrepared(preparedSolutionRef.current);
-    if (planned.length === 0) return false;
+  const completeRemainingLinesFromPrepared = useCallback(
+    (speakIfSilent = false): boolean => {
+      const sol = preparedSolutionRef.current;
+      const planned = getPlannedLinesFromPrepared(sol);
+      if (planned.length === 0) return false;
 
-    const alreadyWritten = countWrittenSolutionLines(eventsRef.current);
-    const remaining = planned.slice(alreadyWritten);
-    if (remaining.length === 0) {
-      setIsDrawingTurn(false);
-      window.setTimeout(() => persistCurrentSolution(true), 250);
-      return false;
-    }
+      const alreadyWritten = countWrittenSolutionLines(eventsRef.current);
+      const remaining = planned.slice(alreadyWritten);
+      if (remaining.length === 0) {
+        setIsDrawingTurn(false);
+        window.setTimeout(() => persistCurrentSolution(true), 250);
+        return false;
+      }
 
-    if (completionTriggeredRef.current) return true;
-    completionTriggeredRef.current = true;
-    setIsDrawingTurn(true);
-    setStatusError(null);
-    setConnectionState((prev) => (prev === 'error' ? 'ready' : prev));
+      if (completionTriggeredRef.current) return true;
+      completionTriggeredRef.current = true;
+      cancelTurnWatchdogs();
+      startExplanationRecordingIfNeeded();
+      setIsDrawingTurn(true);
+      setStatusError(null);
+      setConnectionState((prev) => (prev === 'error' ? 'ready' : prev));
 
-    for (const t of completionTimersRef.current) {
-      window.clearTimeout(t);
-    }
-    completionTimersRef.current = [];
+      for (const t of completionTimersRef.current) {
+        window.clearTimeout(t);
+      }
+      completionTimersRef.current = [];
 
-    remaining.forEach((line, idx) => {
-      const tid = window.setTimeout(() => {
-        const tMs = getCurrentRecordTimestamp();
-        const lineEvt: WhiteboardTimelineEvent = {
-          id: `comp-${Date.now()}-${idx}`,
-          tMs,
-          kind: 'draw_command',
-          command: {
-            type: 'write_board_line',
-            id: line.id,
-            lineNumber: alreadyWritten + idx + 1,
-            kind: line.kind,
-            text: line.text,
-            color: line.color,
-            speakKeywords: line.speakKeywords,
-          },
-        };
-        setEvents((prev) => [...prev, lineEvt]);
-        setDurationMs((d) => Math.max(d, tMs + 500));
-        if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
-          setPlayheadMs(tMs);
+      // If Live voice never arrived, speak a warm narration alongside progressive line writing
+      if (
+        speakIfSilent &&
+        audioChunksRef.current.length === 0 &&
+        !speakerMutedRef.current &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window
+      ) {
+        const narration = [
+          sol?.fullExplanationIntro,
+          ...remaining.map((l) => l.text.replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 upon $2')),
+        ]
+          .filter(Boolean)
+          .join('. ')
+          .slice(0, 1400);
+        if (narration) {
+          try {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(narration);
+            utter.lang = /[\u0900-\u097F]/.test(narration) ? 'hi-IN' : 'en-IN';
+            utter.rate = 1.0;
+            utter.onstart = () => setIsSpeaking(true);
+            utter.onend = () => setIsSpeaking(false);
+            utter.onerror = () => setIsSpeaking(false);
+            window.speechSynthesis.speak(utter);
+          } catch {
+            // ignore speech synthesis restrictions
+          }
         }
-        if (idx === remaining.length - 1) {
-          setIsDrawingTurn(false);
-          window.setTimeout(() => persistCurrentSolution(true), 250);
-        }
-      }, idx * 360);
-      completionTimersRef.current.push(tid);
-    });
+      }
 
-    return true;
-  }, [getCurrentRecordTimestamp, persistCurrentSolution]);
+      remaining.forEach((line, idx) => {
+        const tid = window.setTimeout(() => {
+          const tMs = getCurrentRecordTimestamp();
+          const lineEvt: WhiteboardTimelineEvent = {
+            id: `comp-${Date.now()}-${idx}`,
+            tMs,
+            kind: 'draw_command',
+            command: {
+              type: 'write_board_line',
+              id: line.id,
+              lineNumber: alreadyWritten + idx + 1,
+              kind: line.kind,
+              text: line.text,
+              color: line.color,
+              speakKeywords: line.speakKeywords,
+            },
+          };
+          setEvents((prev) => [...prev, lineEvt]);
+          setDurationMs((d) => Math.max(d, tMs + 500));
+          if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+            setPlayheadMs(tMs);
+          }
+          if (idx === remaining.length - 1) {
+            setIsDrawingTurn(false);
+            window.setTimeout(() => persistCurrentSolution(true), 250);
+          }
+        }, idx * 520);
+        completionTimersRef.current.push(tid);
+      });
+
+      return true;
+    },
+    [cancelTurnWatchdogs, getCurrentRecordTimestamp, persistCurrentSolution, startExplanationRecordingIfNeeded]
+  );
+
+  const runRestFallbackLessonRef = useRef<
+    ((promptText: string, images?: WhiteboardInitialImage[]) => Promise<void>) | null
+  >(null);
 
   const sendPromptOverSocket = useCallback(
     async (
@@ -648,9 +716,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         stopAudioPlayback();
         pendingLiveAudioRef.current = [];
       }
-      setIsDrawingTurn(true);
+      // Only mark isDrawingTurn true once explanation recording has started (never start timeline clock while preparing!)
+      if (recordingStartedRef.current) {
+        setIsDrawingTurn(true);
+      }
       if (trimmed && !blueprint?.isContinuation) {
-        const tMs = getCurrentRecordTimestamp();
+        const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
         const capEvt: WhiteboardTimelineEvent = {
           id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           tMs,
@@ -659,9 +730,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           text: trimmed,
         };
         setEvents((prev) => [...prev, capEvt]);
-        setDurationMs((d) => Math.max(d, tMs));
-        if (isAtLiveEdgeRef.current && !isPausedRef.current) {
-          setPlayheadMs(tMs);
+        if (recordingStartedRef.current) {
+          setDurationMs((d) => Math.max(d, tMs));
+          if (isAtLiveEdgeRef.current && !isPausedRef.current) {
+            setPlayheadMs(tMs);
+          }
         }
       }
       ws.send(
@@ -679,8 +752,26 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           studentContext: studentContextRef.current,
         })
       );
+
+      // Watchdog: if Live AI does not begin explaining (audio or draw_command) within 13s, auto-complete cleanly
+      if (!blueprint?.isContinuation && !recordingStartedRef.current) {
+        if (firstResponseWatchdogRef.current !== null) {
+          window.clearTimeout(firstResponseWatchdogRef.current);
+        }
+        firstResponseWatchdogRef.current = window.setTimeout(() => {
+          firstResponseWatchdogRef.current = null;
+          if (!recordingStartedRef.current && countWrittenSolutionLines(eventsRef.current) === 0) {
+            if (!completeRemainingLinesFromPrepared(true)) {
+              const spec = initialPromptSpecRef.current;
+              if (spec && !fallbackTriggeredRef.current) {
+                void runRestFallbackLessonRef.current?.(spec.text, spec.images);
+              }
+            }
+          }
+        }, 13_000);
+      }
     },
-    [getCurrentRecordTimestamp, stopAudioPlayback]
+    [completeRemainingLinesFromPrepared, getCurrentRecordTimestamp, stopAudioPlayback]
   );
 
   const runRestFallbackLesson = useCallback(
@@ -690,7 +781,6 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       if (countWrittenSolutionLines(eventsRef.current) > 0) return;
       fallbackTriggeredRef.current = true;
       setUsingFallbackLesson(true);
-      setIsDrawingTurn(true);
       setStatusError(null);
 
       try {
@@ -749,6 +839,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         // Animate commands progressively onto the Smartboard so it feels live & smooth!
         clearFallbackTimers();
         const cmds = lesson.commands || [];
+        if (cmds.length > 0 || lesson.narrationText) {
+          startExplanationRecordingIfNeeded();
+        }
         cmds.forEach((cmd, idx) => {
           const tid = window.setTimeout(() => {
             const tMs = getCurrentRecordTimestamp();
@@ -820,8 +913,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       completeRemainingLinesFromPrepared,
       getCurrentRecordTimestamp,
       persistCurrentSolution,
+      startExplanationRecordingIfNeeded,
     ]
   );
+  runRestFallbackLessonRef.current = runRestFallbackLesson;
 
   const connectLiveSocket = useCallback(
     (
@@ -907,9 +1002,22 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             }
             setStatusError(null);
             if (cmd.type === 'set_question_text') {
+              // Extracting/setting the question header must NOT start the explanation recording clock!
               if (cmd.questionText) setActiveQuestion(cmd.questionText);
               if (cmd.subjectTag) setSubjectTag(cmd.subjectTag);
+              const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
+              const drawEvt: WhiteboardTimelineEvent = {
+                id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                tMs,
+                kind: 'draw_command',
+                command: cmd,
+              };
+              setEvents((prev) => [...prev, drawEvt]);
+              return;
             }
+            // Real explanation drawing/writing started — begin recording clock from 00:00 if not started yet!
+            cancelTurnWatchdogs();
+            startExplanationRecordingIfNeeded();
             const tMs = getCurrentRecordTimestamp();
             const drawEvt: WhiteboardTimelineEvent = {
               id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -924,6 +1032,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             }
           } else if (msg.type === 'audio' && msg.data) {
             setStatusError(null);
+            cancelTurnWatchdogs();
+            startExplanationRecordingIfNeeded();
             const tMs = getCurrentRecordTimestamp();
             // Estimate duration of 24kHz PCM16 mono chunk
             const approxBytes = Math.floor((msg.data.length * 3) / 4);
@@ -954,7 +1064,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           } else if (msg.type === 'transcript' && msg.text) {
             const role = msg.role === 'user' ? 'user' : 'assistant';
             const chunk = msg.text;
-            const tMs = getCurrentRecordTimestamp();
+            if (role === 'assistant') {
+              cancelTurnWatchdogs();
+              startExplanationRecordingIfNeeded();
+            }
+            const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
             setEvents((prev) => {
               const last = prev[prev.length - 1];
               if (last && last.kind === 'caption' && last.role === role && tMs - last.tMs < 2400) {
@@ -974,66 +1088,107 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                 },
               ];
             });
-            setDurationMs((d) => Math.max(d, tMs + 400));
-            if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
-              setPlayheadMs(tMs);
+            if (recordingStartedRef.current) {
+              setDurationMs((d) => Math.max(d, tMs + 400));
+              if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+                setPlayheadMs(tMs);
+              }
             }
           } else if (msg.type === 'turn_complete') {
-            const finalT = getCurrentRecordTimestamp();
-            setDurationMs((d) => Math.max(d, finalT));
-            if (isAtLiveEdgeRef.current && !isPausedRef.current) {
-              setPlayheadMs(finalT);
+            // IMPORTANT: Gemini 4 Live with NON_BLOCKING tools emits intermediate turn_complete
+            // packets after each tool call BEFORE speaking or moving to the next step!
+            // Debounce turn completion until audio finishes + 3.8s of genuine silence so we NEVER
+            // interrupt the teacher mid-explanation!
+            if (turnIdleTimerRef.current !== null) {
+              window.clearTimeout(turnIdleTimerRef.current);
             }
+            const audioTailMs =
+              playbackCtxRef.current && playbackCtxRef.current.state !== 'closed'
+                ? Math.max(
+                    0,
+                    Math.round((nextPlayTimeRef.current - playbackCtxRef.current.currentTime) * 1000)
+                  )
+                : 0;
+            const waitMs = Math.min(9000, audioTailMs + 3800);
 
-            const writtenLines = countWrittenSolutionLines(eventsRef.current);
-            const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
+            turnIdleTimerRef.current = window.setTimeout(() => {
+              turnIdleTimerRef.current = null;
+              if (wsRef.current !== ws) return;
 
-            // If Live teacher stopped before writing all planned solution lines, auto-continue seamlessly in voice (up to 2 times),
-            // then guarantee 100% completion from our verified preparedSolution so the board is NEVER stuck empty or unfinished!
-            if (plannedLines.length > 0 && writtenLines < plannedLines.length) {
-              if (
-                autoContinueCountRef.current < 2 &&
-                ws.readyState === WebSocket.OPEN &&
-                !completionTriggeredRef.current &&
-                !micActiveRef.current
-              ) {
-                autoContinueCountRef.current += 1;
-                const remainingPlanned = plannedLines.slice(writtenLines);
-                const nextLineNum = writtenLines + 1;
-                void sendPromptOverSocket(
-                  ws,
-                  `Continue solving immediately from line ${nextLineNum}. Call write_board_line for each remaining step through the final answer while speaking smoothly.`,
-                  [],
-                  {
-                    isContinuation: true,
-                    hasPhotoDiagram: Boolean(questionImageUrlRef.current),
-                    plannedLines: remainingPlanned.map((l, i) => ({
-                      id: l.id,
-                      lineNumber: nextLineNum + i,
-                      kind: l.kind,
-                      text: l.text,
-                    })),
-                    finalAnswer: preparedSolutionRef.current?.finalAnswer,
-                  }
-                );
+              if (recordingStartedRef.current) {
+                const finalT = getCurrentRecordTimestamp();
+                setDurationMs((d) => Math.max(d, finalT));
+                if (isAtLiveEdgeRef.current && !isPausedRef.current) {
+                  setPlayheadMs(finalT);
+                }
+              }
+
+              const writtenLines = countWrittenSolutionLines(eventsRef.current);
+              const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
+
+              if (plannedLines.length > 0 && writtenLines < plannedLines.length) {
+                if (
+                  autoContinueCountRef.current < 2 &&
+                  ws.readyState === WebSocket.OPEN &&
+                  !completionTriggeredRef.current &&
+                  !micActiveRef.current
+                ) {
+                  autoContinueCountRef.current += 1;
+                  const remainingPlanned = plannedLines.slice(writtenLines);
+                  const nextLineNum = writtenLines + 1;
+                  void sendPromptOverSocket(
+                    ws,
+                    `Continue solving immediately from line ${nextLineNum}. Call write_board_line for each remaining step through the final answer while speaking smoothly.`,
+                    [],
+                    {
+                      isContinuation: true,
+                      hasPhotoDiagram: Boolean(questionImageUrlRef.current),
+                      plannedLines: remainingPlanned.map((l, i) => ({
+                        id: l.id,
+                        lineNumber: nextLineNum + i,
+                        kind: l.kind,
+                        text: l.text,
+                      })),
+                      finalAnswer: preparedSolutionRef.current?.finalAnswer,
+                    }
+                  );
+                  return;
+                }
+                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
                 return;
               }
-              completeRemainingLinesFromPrepared();
+
+              if (writtenLines === 0 && plannedLines.length === 0) {
+                const spec = promptOnReady || initialPromptSpecRef.current;
+                if (spec && !fallbackTriggeredRef.current) {
+                  void runRestFallbackLesson(spec.text, spec.images);
+                  return;
+                }
+              }
+
+              setIsDrawingTurn(false);
+              window.setTimeout(() => persistCurrentSolution(true), 250);
+            }, waitMs);
+          } else if (msg.type === 'closed') {
+            // Upstream Gemini Live session closed cleanly or unexpectedly — finish any remaining steps!
+            cancelTurnWatchdogs();
+            liveConnectedForSessionRef.current = false;
+            const completedFromPrep = completeRemainingLinesFromPrepared(
+              audioChunksRef.current.length === 0
+            );
+            if (completedFromPrep) return;
+            const writtenLines = countWrittenSolutionLines(eventsRef.current);
+            const spec = promptOnReady || initialPromptSpecRef.current;
+            if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+              void runRestFallbackLesson(spec.text, spec.images);
               return;
             }
-
-            if (writtenLines === 0 && plannedLines.length === 0) {
-              const spec = promptOnReady || initialPromptSpecRef.current;
-              if (spec && !fallbackTriggeredRef.current) {
-                void runRestFallbackLesson(spec.text, spec.images);
-                return;
-              }
-            }
-
             setIsDrawingTurn(false);
-            window.setTimeout(() => persistCurrentSolution(true), 250);
           } else if (msg.type === 'error') {
-            const completedFromPrep = completeRemainingLinesFromPrepared();
+            cancelTurnWatchdogs();
+            const completedFromPrep = completeRemainingLinesFromPrepared(
+              audioChunksRef.current.length === 0
+            );
             if (completedFromPrep) {
               return;
             }
@@ -1054,7 +1209,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       ws.onerror = () => {
         if (wsRef.current !== ws) return;
-        const completedFromPrep = completeRemainingLinesFromPrepared();
+        cancelTurnWatchdogs();
+        const completedFromPrep = completeRemainingLinesFromPrepared(
+          audioChunksRef.current.length === 0
+        );
         if (completedFromPrep) return;
         const writtenLines = countWrittenSolutionLines(eventsRef.current);
         const spec = promptOnReady || initialPromptSpecRef.current;
@@ -1069,8 +1227,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
+        cancelTurnWatchdogs();
         liveConnectedForSessionRef.current = false;
-        const completedFromPrep = completeRemainingLinesFromPrepared();
+        const completedFromPrep = completeRemainingLinesFromPrepared(
+          audioChunksRef.current.length === 0
+        );
         if (completedFromPrep) return;
         const writtenLines = countWrittenSolutionLines(eventsRef.current);
         const spec = promptOnReady || initialPromptSpecRef.current;
@@ -1082,6 +1243,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       };
     },
     [
+      cancelTurnWatchdogs,
       closeSocketOnly,
       completeRemainingLinesFromPrepared,
       getCurrentRecordTimestamp,
@@ -1089,6 +1251,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       playPcm24kNow,
       runRestFallbackLesson,
       sendPromptOverSocket,
+      startExplanationRecordingIfNeeded,
       stopAudioPlayback,
     ]
   );
@@ -1131,6 +1294,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       // SAVED VIDEO REPLAY MODE: load recording & play smoothly from 00:00 like a classroom video!
       sessionIdRef.current = saved.id;
       const totalDur = Math.max(saved.durationMs || 4000, 1000);
+      recordingStartedRef.current = true;
+      setIsRecordingStarted(true);
       recordStartPerfRef.current = performance.now() - totalDur;
       recordedElapsedMsRef.current = totalDur;
       setActiveQuestion(saved.question);
@@ -1146,9 +1311,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setIsDrawingTurn(false);
       setReplaySeed((s) => s + 1);
     } else {
-      // FRESH LIVE CLASSROOM SESSION
+      // FRESH LIVE CLASSROOM SESSION — recording stays at 00:00 until AI explanation actually begins!
       sessionIdRef.current = `wbsol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      recordStartPerfRef.current = performance.now();
+      recordingStartedRef.current = false;
+      setIsRecordingStarted(false);
+      recordStartPerfRef.current = 0;
       recordedElapsedMsRef.current = 0;
       const rawFirstImg = imgs[0];
       const imgUrl = rawFirstImg
@@ -1163,7 +1330,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setDurationMs(0);
       setPlayheadMs(0);
       setIsAtLiveEdge(true);
-      setIsDrawingTurn(Boolean(prompt || imgs.length > 0));
+      setIsDrawingTurn(false);
 
       // Compress attached photos ONCE at high crispness (1280px JPEG) for accurate OCR & diagram cropping
       const preparedImgsPromise =
@@ -1308,9 +1475,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   useEffect(() => {
     if (!isOpen || viewMode !== 'live' || isPaused || isScrubbing) return;
 
-    // When live-recording at the live edge, gently tick duration/playhead while drawing or speaking
+    // When live-recording at the live edge, tick duration/playhead ONLY AFTER explanation recording starts!
     if (isAtLiveEdge) {
-      if (!isDrawingTurn && !isSpeaking) return;
+      if (!isRecordingStarted || (!isDrawingTurn && !isSpeaking)) return;
       const timer = window.setInterval(() => {
         const nowT = getCurrentRecordTimestamp();
         setDurationMs((d) => Math.max(d, nowT));
@@ -1366,6 +1533,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     isPaused,
     isScrubbing,
     isAtLiveEdge,
+    isRecordingStarted,
     isDrawingTurn,
     isSpeaking,
     durationMs,
@@ -1860,7 +2028,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               questionImageUrl={questionImageUrl}
               preparedSolution={preparedSolution}
               isPreparingSolution={isPreparingSolution}
-              isLiveDrawing={connectionState === 'connecting' || isDrawingTurn || (usingFallbackLesson && isDrawingTurn)}
+              isLiveDrawing={
+                connectionState === 'connecting' ||
+                isPreparingSolution ||
+                isDrawingTurn ||
+                (usingFallbackLesson && isDrawingTurn)
+              }
               isSpeaking={isSpeaking}
               assistantSpeechText={assistantSpeechText}
               recentSpeechChunk={recentSpeechChunk}

@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import {
   buildChapterRecordKey,
   buildSectionRecordId,
@@ -910,17 +909,26 @@ export class SubjectsContentStore {
 
   /**
    * Exports all saved/verified global curriculum sections into public/subjects-seed.json
-   * (stripped of redundant V3 Markdown tails) AND a compact gzipped public/subjects-seed.json.gz
-   * (~94% smaller, ~3MB instead of 51MB!) so browsers and Android APKs sync the full library fast.
+   * (stripped of redundant V3 Markdown tails). Never writes a sibling .json.gz file inside
+   * public/ because Android's :app:mergeReleaseAssets treats foo.json and foo.json.gz as
+   * duplicate resources; HTTP gzip compression is handled dynamically by Express instead.
    */
   public exportPublicSeedSnapshot(outputPath?: string): { count: number; filePath: string } {
     const targetPath = outputPath
       ? path.resolve(outputPath)
       : path.resolve(process.cwd(), 'public', 'subjects-seed.json');
-    const gzTargetPath = `${targetPath}.gz`;
+    const staleGzPath = `${targetPath}.gz`;
     const dir = path.dirname(targetPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
+    }
+    // Remove any stale sibling .gz file so Android AssetMerger never sees a duplicate resource
+    if (fs.existsSync(staleGzPath)) {
+      try {
+        fs.unlinkSync(staleGzPath);
+      } catch {
+        // Non-fatal
+      }
     }
     const sections = this.listSavedSections().map((rec) => ({
       ...rec,
@@ -929,8 +937,7 @@ export class SubjectsContentStore {
     }));
 
     // When exporting to the default public/subjects-seed.json, avoid redundant disk writes if unchanged
-    // AND the compact .gz mirror already exists and the json file has already been stripped.
-    if (!outputPath && fs.existsSync(targetPath) && fs.existsSync(gzTargetPath)) {
+    if (!outputPath && fs.existsSync(targetPath)) {
       try {
         const existingRaw = fs.readFileSync(targetPath, 'utf-8');
         const existingParsed = JSON.parse(existingRaw) as {
@@ -987,14 +994,6 @@ export class SubjectsContentStore {
     const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, serialized, 'utf-8');
     fs.renameSync(tmpPath, targetPath);
-
-    try {
-      const gzTmpPath = `${gzTargetPath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(gzTmpPath, zlib.gzipSync(Buffer.from(serialized, 'utf-8')));
-      fs.renameSync(gzTmpPath, gzTargetPath);
-    } catch {
-      // Non-fatal if gzip mirror cannot be written
-    }
 
     return { count: sections.length, filePath: targetPath };
   }

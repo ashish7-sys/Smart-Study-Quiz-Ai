@@ -1271,33 +1271,7 @@ export const localOfflineStore = {
       return this.saveCachedChapterSections(sections);
     };
 
-    const fetchGzipOrJsonSeed = async (gzUrl: string, jsonUrl: string): Promise<boolean> => {
-      try {
-        const gzResp = await fetch(gzUrl, { cache: 'no-cache' });
-        if (gzResp.ok) {
-          const buf = await gzResp.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          const isGzipMagic = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-          let text = '';
-          if (isGzipMagic) {
-            if (typeof DecompressionStream !== 'undefined') {
-              const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-              text = await new Response(stream).text();
-            }
-          } else if (bytes.length > 0) {
-            // Server/CDN already set Content-Encoding: gzip so browser transparently decompressed it
-            text = new TextDecoder('utf-8').decode(bytes);
-          }
-          if (text) {
-            const parsed = JSON.parse(text);
-            if (mergeSeedPayload(parsed) > 0) {
-              return true;
-            }
-          }
-        }
-      } catch {
-        // Fall back to plain JSON seed if .gz isn't available yet
-      }
+    const fetchJsonSeed = async (jsonUrl: string): Promise<boolean> => {
       try {
         const resp = await fetch(jsonUrl, { cache: 'no-cache' });
         if (resp.ok) {
@@ -1312,7 +1286,7 @@ export const localOfflineStore = {
       return false;
     };
 
-    const localSeedLoaded = await fetchGzipOrJsonSeed('/subjects-seed.json.gz', '/subjects-seed.json');
+    const localSeedLoaded = await fetchJsonSeed('/subjects-seed.json');
 
     const isNativeCapacitor =
       typeof window !== 'undefined' &&
@@ -1321,10 +1295,10 @@ export const localOfflineStore = {
           (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()
         ));
 
-    // Only check GitHub raw compact seed if bundled seed wasn't found or when running in an installed APK
+    // Only check GitHub raw seed if bundled seed wasn't found or when running in an installed APK
+    // (GitHub CDN serves Content-Encoding: gzip automatically over HTTPS for plain .json)
     if ((!localSeedLoaded || isNativeCapacitor) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      void fetchGzipOrJsonSeed(
-        'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json.gz',
+      void fetchJsonSeed(
         'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json'
       ).catch(() => {
         // Non-blocking remote seed check

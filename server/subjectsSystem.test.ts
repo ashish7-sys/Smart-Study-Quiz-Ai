@@ -1197,5 +1197,27 @@ test('prepareV3ContentForFirestore preserves plain V3 JSON for sections <= 740k 
   assert.equal(emptyPrepared, null, 'Empty 130-byte Q&A placeholder must be skipped before Firestore writes');
 });
 
+test('exportPublicSeedSnapshot writes only subjects-seed.json, never emits duplicate .gz asset, and removes stale .gz siblings', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studyquiz-seed-nogz-'));
+  try {
+    const store = new SubjectsContentStore(tmpDir, 'test-nogz.db.json', null);
+    const seedPath = path.join(tmpDir, 'subjects-seed.json');
+    const staleGzPath = `${seedPath}.gz`;
+    fs.writeFileSync(staleGzPath, 'stale-gzip-bytes');
+    assert.equal(fs.existsSync(staleGzPath), true);
+
+    store.exportPublicSeedSnapshot(seedPath);
+    assert.equal(fs.existsSync(seedPath), true, 'subjects-seed.json must exist');
+    assert.equal(
+      fs.existsSync(staleGzPath),
+      false,
+      'subjects-seed.json.gz must NOT exist to prevent Android mergeReleaseAssets duplicate resource failure'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
