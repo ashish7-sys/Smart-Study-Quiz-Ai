@@ -301,23 +301,39 @@ test('autoHighlightQuestionForBoard applies focus color tags without altering al
   assert.equal(autoHighlightQuestionForBoard(alreadyTagged), alreadyTagged);
 });
 
-test('V3 Firestore gzip envelope round-trips oversized >170k section content losslessly', async () => {
+test('V3 Firestore envelope keeps <=740k sections plain for cross-version compatibility and gzips oversized >850k payloads losslessly', async () => {
   const { prepareV3ContentForFirestore, restoreV3ContentFromFirestore } = await import(
     '../src/services/firestoreSync.ts'
   );
-  // Build a realistic >200k V3 payload with redundant Markdown tail
-  const bigBlocks = Array.from({ length: 1200 }, (_, idx) => ({
-    heading: `Topic ${idx + 1}: Reflection and Refraction of Light`,
-    body: `Detailed BSEB Class 10 explanation paragraph #${idx + 1} with mirror formula 1/f = 1/v + 1/u and magnification m = -v/u.`,
+  // 1. Realistic ~210k V3 topic_blocks payload stays plain JSON (compatible with BOTH old and new APK/web versions)
+  const plainBlocks = Array.from({ length: 1100 }, (_, idx) => ({
+    titlePrimary: `Topic ${idx + 1}: Reflection and Refraction`,
+    explanation: `Detailed BSEB Class 10 explanation paragraph #${idx + 1} with mirror formula 1/f = 1/v + 1/u.`,
+    points: ['Point A'],
   }));
-  const rawJson = JSON.stringify({ schemaVersion: 3, sectionType: 'full_explanation', blocks: bigBlocks });
-  const original = `<!-- SQ_SCHEMA_V3_JSON:${rawJson}:SQ_SCHEMA_V3_END -->\n\n# Redundant Markdown Tail\n${'extra '.repeat(5000)}`;
+  const plainJson = JSON.stringify({ schemaVersion: 3, kind: 'topic_blocks', blocks: plainBlocks });
+  const plainOriginal = `<!-- SQ_SCHEMA_V3_JSON:${plainJson}:SQ_SCHEMA_V3_END -->\n\n# Redundant Markdown Tail\n${'extra '.repeat(3000)}`;
+  assert.ok(plainJson.length > 180_000 && plainJson.length < 740_000);
 
-  assert.ok(rawJson.length > 180_000, 'Raw JSON must exceed 180k chars to exercise gzip envelope');
+  const preparedPlain = await prepareV3ContentForFirestore(plainOriginal);
+  assert.ok(preparedPlain, 'prepareV3ContentForFirestore must return plain V3 payload');
+  assert.ok(!preparedPlain.includes('"kind":"gzip_b64"'), 'Must avoid gzip_b64 under 740k chars');
+  assert.ok(preparedPlain.length < 750_000);
+
+  // 2. Extra-large >850k V3 payload exercises gzip_b64 fallback and round-trips losslessly
+  const hugeBlocks = Array.from({ length: 5000 }, (_, idx) => ({
+    titlePrimary: `Topic ${idx + 1}: Electricity and Magnetism`,
+    explanation: `Comprehensive physics board exam explanation #${idx + 1} with Ohm Law V = IR and Joule Heating H = I^2 R t.`,
+    points: ['Point 1', 'Point 2'],
+  }));
+  const rawJson = JSON.stringify({ schemaVersion: 3, kind: 'topic_blocks', blocks: hugeBlocks });
+  const original = `<!-- SQ_SCHEMA_V3_JSON:${rawJson}:SQ_SCHEMA_V3_END -->`;
+
+  assert.ok(rawJson.length > 850_000, 'Raw JSON must exceed 850k chars to exercise gzip envelope fallback');
   const prepared = await prepareV3ContentForFirestore(original);
   assert.ok(prepared, 'prepareV3ContentForFirestore must return a valid compact string');
-  assert.ok(prepared.length < 179_000, `Expected <179k chars, got ${prepared.length}`);
-  assert.ok(prepared.includes('"kind":"gzip_b64"'), 'Expected gzip_b64 envelope for >170k JSON');
+  assert.ok(prepared.length < 750_000, `Expected <750k chars, got ${prepared.length}`);
+  assert.ok(prepared.includes('"kind":"gzip_b64"'), 'Expected gzip_b64 envelope only for >740k/850k JSON');
 
   const restored = await restoreV3ContentFromFirestore(prepared);
   assert.ok(restored, 'restoreV3ContentFromFirestore must inflate cleanly');

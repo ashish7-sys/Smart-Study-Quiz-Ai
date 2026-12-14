@@ -6,9 +6,14 @@ import {
   didChapterSectionChange,
   didQuizContentChange,
   didUserProfileChange,
+  getAutopilotStatusPresentation,
+  getBackgroundFirestoreSyncBudget,
+  isBackgroundFirestoreSyncBudgetExhausted,
   isFirestoreQuotaExceededError,
   isFirestoreQuotaPaused,
   markFirestoreQuotaExceeded,
+  recordBackgroundFirestoreWriteBytes,
+  resetBackgroundFirestoreSyncBudget,
   subscribeFirestoreQuotaStatus,
 } from './firestoreQuotaGuard.ts';
 
@@ -166,3 +171,61 @@ test('didChapterSectionChange skips unchanged 100KB chapter rewrites while allow
     true
   );
 });
+
+test('background Firestore write budget stops at 50% daily cap and resets on the next Pacific day', () => {
+  clearFirestoreQuotaPause();
+  resetBackgroundFirestoreSyncBudget();
+  const day1 = Date.UTC(2026, 11, 13, 18, 0, 0); // Dec 13 10:00 AM Pacific
+  const day2 = Date.UTC(2026, 11, 14, 18, 0, 0); // Dec 14 10:00 AM Pacific
+
+  assert.equal(isBackgroundFirestoreSyncBudgetExhausted(day1, 100), false);
+  recordBackgroundFirestoreWriteBytes(50 * 1024, day1, 100);
+  const mid = getBackgroundFirestoreSyncBudget(day1, 100);
+  assert.equal(mid.exhausted, false);
+  assert.ok(mid.usedKib >= 51);
+
+  recordBackgroundFirestoreWriteBytes(60 * 1024, day1, 100);
+  assert.equal(isBackgroundFirestoreSyncBudgetExhausted(day1, 100), true);
+
+  // Next Pacific day automatically resets budget back to 0!
+  const nextDayBudget = getBackgroundFirestoreSyncBudget(day2, 100);
+  assert.equal(nextDayBudget.usedKib, 0);
+  assert.equal(nextDayBudget.exhausted, false);
+  resetBackgroundFirestoreSyncBudget();
+});
+
+test('getAutopilotStatusPresentation accurately distinguishes generating, half-limit wait, error paused, idle, and completed', () => {
+  const running = getAutopilotStatusPresentation({
+    state: 'running',
+    currentTask: {
+      classLabel: 'Class 10',
+      subjectName: 'Hindi',
+      chapterNumber: 1,
+      chapterName: 'Shram Vibhajan',
+    },
+  });
+  assert.equal(running.label, 'AI IS GENERATING');
+  assert.equal(running.pulse, true);
+  assert.match(running.subtitle, /Hindi/);
+
+  const halfLimit = getAutopilotStatusPresentation({ state: 'limit_reached' });
+  assert.equal(halfLimit.label, 'WAITING FOR LIMIT TO REFRESH');
+  assert.equal(halfLimit.tone, 'amber');
+  assert.equal(halfLimit.pulse, false);
+
+  const errPaused = getAutopilotStatusPresentation({
+    state: 'error_paused',
+    lastMessage: 'Error when generating • paused (network reset)',
+  });
+  assert.equal(errPaused.label, 'ERROR WHEN GENERATING • PAUSED');
+  assert.equal(errPaused.tone, 'rose');
+  assert.equal(errPaused.pulse, false);
+
+  const idle = getAutopilotStatusPresentation({ state: 'idle' });
+  assert.notEqual(idle.label, 'AI IS GENERATING');
+  assert.equal(idle.pulse, false);
+
+  const done = getAutopilotStatusPresentation({ state: 'completed' });
+  assert.equal(done.label, 'ALL CHAPTERS READY');
+});
+

@@ -2318,6 +2318,14 @@ public class HinataAssistActivity extends Activity {
         smartboardWebView.setWebChromeClient(new WebChromeClient());
         smartboardWebView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                    view.evaluateJavascript("try{window.__HINATA_EMBED_SMARTBOARD__=true;}catch(e){}", null);
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 smartboardPageReady = true;
@@ -2389,7 +2397,7 @@ public class HinataAssistActivity extends Activity {
         if (apiBase == null || apiBase.trim().isEmpty()) {
             apiBase = HinataAssistantPlugin.DEFAULT_API_BASE_URL;
         }
-        String embedUrl = apiBase.replaceAll("/+$", "") + "/?embedSmartboard=1";
+        String embedUrl = apiBase.replaceAll("/+$", "") + "/?embedSmartboard=1#embedSmartboard=1";
 
         if (smartboardWebView != null) {
             if (smartboardPageReady && pendingSmartboardPayloadJson != null) {

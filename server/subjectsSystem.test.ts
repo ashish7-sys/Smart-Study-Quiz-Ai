@@ -1079,4 +1079,123 @@ test('glowing color tag parser repairs glowcyan/nested/unclosed tags without dou
   assert.ok(!/(^|[}\s,;])svg\s*\{/i.test(cleanedSvg), 'Must not contain unscoped global svg{} rule');
 });
 
+test('synthesizeCompleteChapterV3 is strictly idempotent across repeated boots and isMeaningfulV3SectionContent rejects empty 130-byte Q&A shells', async () => {
+  const {
+    encodeV3QuestionBankContent,
+    encodeV3TopicBlocksContent,
+    isMeaningfulV3SectionContent,
+    synthesizeCompleteChapterV3,
+  } = await import('../src/types/subjectsV3');
+  const { sanitizeInlineSvg } = await import('../src/utils/svgDiagramUtils');
+
+  const emptyBank = encodeV3QuestionBankContent({ subjective: [], objectiveQuiz: [] }, 'Empty');
+  assert.equal(isMeaningfulV3SectionContent(emptyBank), false, 'Empty V3 question_bank must be rejected');
+
+  const nonEmptyBank = encodeV3QuestionBankContent(
+    {
+      subjective: [{ id: 's1', q: 'प्रश्न 1', marks: 2, answer: 'सही उत्तर उदाहरण।' }],
+      objectiveQuiz: [],
+    },
+    'Real Q&A'
+  );
+  assert.equal(isMeaningfulV3SectionContent(nonEmptyBank), true);
+
+  const nonEmptyBlocks = encodeV3TopicBlocksContent([
+    {
+      titlePrimary: 'धातु एवं अधातु',
+      titleBracket: 'METALS AND NON-METALS',
+      explanation: 'धातुएँ विद्युत की सुचालक होती हैं।',
+      points: ['सोना और चाँदी सर्वोत्तम सुचालक हैं।'],
+      subTopics: [],
+    },
+  ]);
+  assert.equal(isMeaningfulV3SectionContent(nonEmptyBlocks), true);
+
+  const params = {
+    chapterName: 'धातु एवं अधातु',
+    syllabusTopics: [
+      'धातुओं के भौतिक गुण [Physical Properties of Metals]',
+      'धातुओं के रासायनिक गुण [Chemical Properties of Metals]',
+      'सक्रियता श्रेणी [Reactivity Series]',
+      'संक्षारण एवं सुरक्षा [Corrosion and Prevention]',
+    ],
+    fullExplanation: [
+      {
+        titlePrimary: 'धातुओं के भौतिक गुण',
+        titleBracket: 'PHYSICAL PROPERTIES OF METALS',
+        explanation: 'धातुएँ चमकदार, तन्य और आघातवर्ध्य होती हैं।',
+        points: ['ताँबा और एल्युमिनियम विद्युत तारों में प्रयुक्त होते हैं।'],
+        subTopics: [],
+      },
+    ],
+    keyPoints: [],
+    mainTopics: [],
+    lessImportantTopics: [],
+    importantQuestions: {
+      subjective: [{ id: 'q1', q: 'सक्रियता श्रेणी क्या है?', marks: 2, answer: 'धातुओं की क्रियाशीलता क्रम।' }],
+      objectiveQuiz: [],
+    },
+    predictedQuestions: {
+      subjective: [{ id: 'p1', q: 'यशदलेपन क्या है?', marks: 2, answer: 'लोहे पर जिंक की परत चढ़ाना।' }],
+      objectiveQuiz: [],
+    },
+    shortNotesQuickRevision: [
+      {
+        heading: 'धातुओं के भौतिक गुण [PHYSICAL PROPERTIES]',
+        microPoints: ['→ तन्यता, आघातवर्ध्यता, ऊष्मा एवं विद्युत चालकता'],
+      },
+    ],
+    svgNormalizer: sanitizeInlineSvg,
+  };
+
+  const pass1 = synthesizeCompleteChapterV3(params);
+  const pass2 = synthesizeCompleteChapterV3({
+    ...params,
+    ...pass1,
+  });
+  const pass3 = synthesizeCompleteChapterV3({
+    ...params,
+    ...pass2,
+  });
+
+  assert.equal(pass2.fullExplanation.length, pass1.fullExplanation.length, 'Pass 2 must not multiply fullExplanation blocks');
+  assert.equal(pass3.fullExplanation.length, pass1.fullExplanation.length, 'Pass 3 must not multiply fullExplanation blocks');
+  assert.equal(pass3.keyPoints.length, pass1.keyPoints.length, 'Pass 3 must not multiply keyPoints blocks');
+  assert.equal(pass3.mainTopics.length, pass1.mainTopics.length, 'Pass 3 must not multiply mainTopics blocks');
+  assert.equal(pass3.lessImportantTopics.length, pass1.lessImportantTopics.length, 'Pass 3 must not multiply lessImportantTopics');
+  assert.equal(pass3.shortNotesQuickRevision.length, pass1.shortNotesQuickRevision.length, 'Pass 3 must not multiply shortNotes');
+});
+
+test('prepareV3ContentForFirestore preserves plain V3 JSON for sections <= 740k chars so old and new app versions decode every section', async () => {
+  const { encodeV3TopicBlocksContent, encodeV3QuestionBankContent, decodeV3SectionPayload } = await import(
+    '../src/types/subjectsV3'
+  );
+  const { prepareV3ContentForFirestore } = await import('../src/services/firestoreSync');
+
+  const bigChapter = encodeV3TopicBlocksContent(
+    Array.from({ length: 12 }, (_, idx) => ({
+      titlePrimary: `अध्याय विषय ${idx + 1}`,
+      titleBracket: `TOPIC_${idx + 1}`,
+      explanation: `यह विस्तृत व्याख्या है जिसमें हिंदी और अंग्रेजी शब्दावली का प्रयोग किया गया है। `.repeat(18),
+      points: Array.from({ length: 6 }, (__, pIdx) => `मुख्य बिंदु ${pIdx + 1}: सूत्र एवं नियम।`),
+      subTopics: [],
+    })),
+    'Sample Huge Chapter'
+  );
+  assert.ok(bigChapter.length > 20_000, 'Test payload must exceed legacy 8KB gzip threshold');
+
+  const prepared = await prepareV3ContentForFirestore(bigChapter);
+  assert.ok(prepared, 'Prepared Firestore V3 content must not be null');
+  assert.ok(!prepared.includes('"kind":"gzip_b64"'), 'Must store plain V3 JSON for cross-version compatibility');
+  const decoded = decodeV3SectionPayload(prepared);
+  assert.ok(decoded && decoded.kind === 'topic_blocks');
+  assert.equal(decoded.blocks.length, 12);
+
+  const emptyPrepared = await prepareV3ContentForFirestore(
+    encodeV3QuestionBankContent({ subjective: [], objectiveQuiz: [] }, 'Empty')
+  );
+  assert.equal(emptyPrepared, null, 'Empty 130-byte Q&A placeholder must be skipped before Firestore writes');
+});
+
+
 

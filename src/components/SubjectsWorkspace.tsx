@@ -57,7 +57,11 @@ import {
   subscribeCloudChapterSections,
   syncCloudChapterSection,
 } from '../services/firestoreSync';
-import { isFirestoreQuotaPaused } from '../utils/firestoreQuotaGuard';
+import {
+  getAutopilotStatusPresentation,
+  isBackgroundFirestoreSyncBudgetExhausted,
+  isFirestoreQuotaPaused,
+} from '../utils/firestoreQuotaGuard';
 import { localOfflineStore } from '../services/localOfflineStore';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
 import type {
@@ -489,11 +493,9 @@ export function SubjectsWorkspace({
       setSubjects(res.subjects);
       setChapterProgressMap(res.chapterProgress ?? localSyllabus.chapterProgress);
 
-      // Universal cloud sync: fetch board sections from Firestore (/subjectChapterSections)
-      // Works for ANY Gmail account and even logged-out guests on installed Android APKs!
-      void fetchCloudBoardSections({ classId, boardId }).then((cloudSections) => {
-        if (cloudSections.length === 0) return;
-        localOfflineStore.saveCachedChapterSections(cloudSections);
+      const applySyncedSections = (incoming: ChapterSectionRecord[]) => {
+        if (!incoming || incoming.length === 0) return;
+        localOfflineStore.saveCachedChapterSections(incoming);
         const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
           classId,
           boardId,
@@ -514,6 +516,25 @@ export function SubjectsWorkspace({
           }
           return merged;
         });
+      };
+
+      // Primary full-library sync from gzipped Express backend snapshot (works even if Firestore daily quota is paused!)
+      void api
+        .getSubjectsLibrarySnapshot({ boardId, classId, limit: 2500 })
+        .then((snap) => {
+          if (snap?.sections?.length) {
+            applySyncedSections(snap.sections);
+          }
+        })
+        .catch(() => {
+          // Non-blocking fallback
+        });
+
+      // Secondary cloud sync: fetch board sections from Firestore (/subjectChapterSections) when available
+      void fetchCloudBoardSections({ classId, boardId }).then((cloudSections) => {
+        if (cloudSections.length > 0) {
+          applySyncedSections(cloudSections);
+        }
       });
     } catch {
       // Keep local syllabus gracefully if offline
@@ -564,10 +585,83 @@ export function SubjectsWorkspace({
   // Poll continuous autonomous generator & sync newly generated chapters live across all devices
   useEffect(() => {
     let cancelled = false;
+    let latestSnapshotSections: ChapterSectionRecord[] = [];
+    let cloudDripInFlight = false;
+
+    const dripSyncUnsyncedSectionsToCloud = async () => {
+      const cachedSections = localOfflineStore.listAllCachedChapterSections({ boardId, classId });
+      const combinedMap = new Map<string, ChapterSectionRecord>();
+      for (const s of cachedSections) {
+        if (s?.id && s?.content?.trim().length >= 40) combinedMap.set(s.id, s);
+      }
+      for (const s of latestSnapshotSections) {
+        if (s?.id && s?.content?.trim().length >= 40) combinedMap.set(s.id, s);
+      }
+      const candidates = Array.from(combinedMap.values());
+      if (
+        cancelled ||
+        cloudDripInFlight ||
+        !firebaseUser ||
+        isFirestoreQuotaPaused() ||
+        isBackgroundFirestoreSyncBudgetExhausted() ||
+        candidates.length === 0
+      ) {
+        return;
+      }
+      cloudDripInFlight = true;
+      try {
+        // Upload genuinely unsynced sections (re-verifying gzip_b64 -> plain V3 once via v4 stamp key)
+        // and stop automatically at 50% of Firestore's daily write quota (20,000 KiB/day)
+        // so normal app logins/quizzes always stay fast while ALL subjects reach every app version!
+        const SYNC_STAMP_KEY = 'studyquiz_subj_cloud_synced_v4_plain';
+        let syncedMap: Record<string, string> = {};
+        try {
+          syncedMap = JSON.parse(window.localStorage.getItem(SYNC_STAMP_KEY) || '{}') as Record<
+            string,
+            string
+          >;
+        } catch {
+          syncedMap = {};
+        }
+        const stampOf = (s: ChapterSectionRecord) =>
+          `${s.version || 1}:${s.updatedAt || ''}:${s.content.length}`;
+        const unsyncedBatch = candidates
+          .filter((sec) => sec?.content?.trim().length >= 40 && syncedMap[sec.id] !== stampOf(sec))
+          .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'))
+          .slice(0, 10);
+
+        let changed = false;
+        for (const sec of unsyncedBatch) {
+          if (
+            cancelled ||
+            isFirestoreQuotaPaused() ||
+            isBackgroundFirestoreSyncBudgetExhausted()
+          ) {
+            break;
+          }
+          const ok = await syncCloudChapterSection(firebaseUser, sec, { isBackgroundSync: true });
+          if (ok) {
+            syncedMap[sec.id] = stampOf(sec);
+            changed = true;
+          }
+        }
+        if (changed) {
+          try {
+            window.localStorage.setItem(SYNC_STAMP_KEY, JSON.stringify(syncedMap));
+          } catch {
+            // Ignore storage quota
+          }
+        }
+      } finally {
+        cloudDripInFlight = false;
+      }
+    };
+
     const syncLatestSnapshot = async () => {
       try {
         const snap = await api.getSubjectsLibrarySnapshot({ boardId, classId, limit: 2500 });
         if (cancelled || !snap?.sections?.length) return;
+        latestSnapshotSections = snap.sections;
         localOfflineStore.saveCachedChapterSections(snap.sections);
         const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
           classId,
@@ -589,39 +683,7 @@ export function SubjectsWorkspace({
           }
           return merged;
         });
-        if (firebaseUser && !isFirestoreQuotaPaused()) {
-          // Upload ONLY genuinely newly generated sections (deduped via localStorage stamps, max 4 per tick)
-          // to prevent redundant 100 KB rewrites against Firestore's daily write quota.
-          const SYNC_STAMP_KEY = 'studyquiz_subj_cloud_synced_v3';
-          let syncedMap: Record<string, string> = {};
-          try {
-            syncedMap = JSON.parse(window.localStorage.getItem(SYNC_STAMP_KEY) || '{}') as Record<string, string>;
-          } catch {
-            syncedMap = {};
-          }
-          const stampOf = (s: ChapterSectionRecord) => `${s.version || 1}:${s.updatedAt || ''}:${s.content.length}`;
-          const unsyncedNewest = [...snap.sections]
-            .filter((sec) => sec?.content?.trim().length >= 40 && syncedMap[sec.id] !== stampOf(sec))
-            .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'))
-            .slice(0, 4);
-
-          let changed = false;
-          for (const sec of unsyncedNewest) {
-            if (cancelled || isFirestoreQuotaPaused()) break;
-            const ok = await syncCloudChapterSection(firebaseUser, sec);
-            if (ok) {
-              syncedMap[sec.id] = stampOf(sec);
-              changed = true;
-            }
-          }
-          if (changed) {
-            try {
-              window.localStorage.setItem(SYNC_STAMP_KEY, JSON.stringify(syncedMap));
-            } catch {
-              // Ignore storage quota
-            }
-          }
-        }
+        void dripSyncUnsyncedSectionsToCloud();
       } catch {
         // Non-blocking
       }
@@ -640,13 +702,16 @@ export function SubjectsWorkspace({
           void refreshSyllabus();
         }
         void syncLatestSnapshot();
+      } else if (latestSnapshotSections.length > 0) {
+        // Steadily continue uploading remaining unsynced chapters (Social Science, Hindi, etc.) within 50% daily budget
+        void dripSyncUnsyncedSectionsToCloud();
       }
       lastAutopilotCompletedRef.current = status.completedSections;
     };
     void pollAutopilot();
     const timer = window.setInterval(() => {
       void pollAutopilot();
-    }, 5_000);
+    }, 6_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -1746,57 +1811,77 @@ export function SubjectsWorkspace({
                 )}
               </div>
 
-              {autopilotStatus && autopilotStatus.priorityBoardTotal > 0 && (
-                <div className="mt-3.5 rounded-2xl border border-cyan-400/45 bg-gradient-to-r from-[#081c36]/95 via-[#1c0c3b]/95 to-[#310a26]/95 px-4 py-3 shadow-[0_6px_24px_rgba(34,211,238,0.18)]">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold">
-                    <span className="inline-flex items-center gap-2">
-                      <span
-                        className={`h-2.5 w-2.5 rounded-full ${
-                          autopilotStatus.state === 'completed'
-                            ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
-                            : autopilotStatus.state === 'running'
-                              ? 'bg-cyan-400 animate-ping'
-                              : 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
-                        }`}
-                      />
-                      <span className="bg-gradient-to-r from-cyan-200 via-amber-200 to-pink-200 bg-clip-text font-display text-xs font-black tracking-widest text-transparent uppercase sm:text-sm">
-                        {autopilotStatus.state === 'completed'
-                          ? 'ALL CHAPTERS READY'
-                          : 'AI IS GENERATING'}
+              {autopilotStatus && autopilotStatus.priorityBoardTotal > 0 && (() => {
+                const presentation = getAutopilotStatusPresentation(autopilotStatus);
+                const dotClass =
+                  presentation.tone === 'emerald'
+                    ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]'
+                    : presentation.tone === 'cyan'
+                      ? 'bg-cyan-400 animate-ping'
+                      : presentation.tone === 'amber'
+                        ? 'bg-amber-400 shadow-[0_0_10px_#fbbf24]'
+                        : presentation.tone === 'rose'
+                          ? 'bg-rose-500 shadow-[0_0_10px_#f43f5e]'
+                          : 'bg-slate-400';
+                const titleClass =
+                  presentation.tone === 'rose'
+                    ? 'text-rose-300'
+                    : presentation.tone === 'amber'
+                      ? 'text-amber-200'
+                      : presentation.tone === 'emerald'
+                        ? 'text-emerald-200'
+                        : 'bg-gradient-to-r from-cyan-200 via-amber-200 to-pink-200 bg-clip-text text-transparent';
+                const borderClass =
+                  presentation.tone === 'rose'
+                    ? 'border-rose-400/50'
+                    : presentation.tone === 'amber'
+                      ? 'border-amber-400/50'
+                      : 'border-cyan-400/45';
+                return (
+                  <div className={`mt-3.5 rounded-2xl border ${borderClass} bg-gradient-to-r from-[#081c36]/95 via-[#1c0c3b]/95 to-[#310a26]/95 px-4 py-3 shadow-[0_6px_24px_rgba(34,211,238,0.18)]`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold">
+                      <span className="inline-flex items-center gap-2">
+                        <span className={`h-2.5 w-2.5 rounded-full ${dotClass}`} />
+                        <span className={`font-display text-xs font-black tracking-widest uppercase sm:text-sm ${titleClass}`}>
+                          {presentation.label}
+                        </span>
                       </span>
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                      <span className="rounded-lg border border-cyan-400/45 bg-cyan-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.2)]">
-                        10th BSEB: {autopilotStatus.priorityBoardCompleted}/{autopilotStatus.priorityBoardTotal}
-                      </span>
-                      <span className="rounded-lg border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-fuchsia-200 shadow-[0_0_12px_rgba(217,70,239,0.2)]">
-                        Total: {autopilotStatus.completedSections}/{autopilotStatus.totalQueuedSections}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                        <span className="rounded-lg border border-cyan-400/45 bg-cyan-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.2)]">
+                          10th BSEB: {autopilotStatus.priorityBoardCompleted}/{autopilotStatus.priorityBoardTotal}
+                        </span>
+                        <span className="rounded-lg border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 text-[11px] font-extrabold text-fuchsia-200 shadow-[0_0_12px_rgba(217,70,239,0.2)]">
+                          Total: {autopilotStatus.completedSections}/{autopilotStatus.totalQueuedSections}
+                        </span>
+                        {autopilotStatus.dailyBudget && (
+                          <span className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                            Daily 50% Cap: {autopilotStatus.dailyBudget.usedChapters}/{autopilotStatus.dailyBudget.halfLimitChapters} ch
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10 p-0.5">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-emerald-400 via-amber-400 to-rose-500 shadow-[0_0_14px_rgba(34,211,238,0.5)] transition-all duration-700"
-                      style={{
-                        width: `${Math.max(
-                          autopilotStatus.completedSections > 0 ? 4 : 2,
-                          autopilotStatus.completionPercent
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                  <p className="mt-2 truncate text-[11px] font-medium text-cyan-100/85">
-                    {autopilotStatus.currentTask
-                      ? `Now preparing: ${autopilotStatus.currentTask.classLabel} · ${autopilotStatus.currentTask.subjectName} · Ch ${autopilotStatus.currentTask.chapterNumber}: ${autopilotStatus.currentTask.chapterName}`
-                      : autopilotStatus.lastMessage}
-                  </p>
-                  {boardId !== 'bseb' && (
-                    <p className="mt-1 text-[10px] font-semibold text-amber-300/95">
-                      On-Demand Mode ({boardDef.shortName}): Click &quot;Generate&quot; on any chapter to build it with AI and sync immediately across all devices.
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10 p-0.5">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-emerald-400 via-amber-400 to-rose-500 shadow-[0_0_14px_rgba(34,211,238,0.5)] transition-all duration-700"
+                        style={{
+                          width: `${Math.max(
+                            autopilotStatus.completedSections > 0 ? 4 : 2,
+                            autopilotStatus.completionPercent
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="mt-2 truncate text-[11px] font-medium text-cyan-100/85">
+                      {presentation.subtitle}
                     </p>
-                  )}
-                </div>
-              )}
+                    {boardId !== 'bseb' && (
+                      <p className="mt-1 text-[10px] font-semibold text-amber-300/95">
+                        On-Demand Mode ({boardDef.shortName}): Click &quot;Generate&quot; on any chapter to build it with AI and sync immediately across all devices.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

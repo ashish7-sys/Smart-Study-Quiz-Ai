@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { initializeApp } from 'firebase/app';
+import { initializeApp, onLog } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   getAuth,
@@ -21,6 +21,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
   setLogLevel,
@@ -33,13 +34,83 @@ import {
   isFirestoreQuotaPaused,
   markFirestoreQuotaExceeded,
 } from './utils/firestoreQuotaGuard';
-
-// Silence non-fatal Firestore network timeout warnings in offline-first/sandboxed environments
-setLogLevel('error');
 import {
   isNativeAndroidGoogleAuthAvailable,
   nativeGoogleAuth,
 } from './services/nativeGoogleAuth';
+
+const STALE_FIRESTORE_QUEUE_FLAG_KEY = 'sq_firestore_clear_queue_v1';
+
+function hasStaleFirestoreQueueFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(STALE_FIRESTORE_QUEUE_FLAG_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markStaleFirestoreWriteQueue(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(STALE_FIRESTORE_QUEUE_FLAG_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function purgeStaleFirestoreIndexedDbAsync(): void {
+  if (typeof window === 'undefined' || typeof indexedDB === 'undefined') return;
+  const dbName = `firestore/[DEFAULT]/${firebaseConfig.projectId}.${firebaseConfig.firestoreDatabaseId}/main`;
+  try {
+    indexedDB.deleteDatabase(dbName);
+    window.localStorage.removeItem(STALE_FIRESTORE_QUEUE_FLAG_KEY);
+  } catch {
+    // Non-fatal if browser denies IndexedDB deletion
+  }
+}
+
+// Silence non-fatal Firestore network timeout warnings in offline-first/sandboxed environments
+setLogLevel(isFirestoreQuotaPaused() ? 'silent' : 'error');
+
+let firestoreNetworkPausedForQuota = false;
+let loggedQuotaPauseNoticeThisSession = false;
+
+// Register Firebase SDK log interceptor BEFORE initializing Firestore so even the very first
+// orphaned IndexedDB mutation-queue replay hitting resource-exhausted immediately trips the
+// circuit breaker and disables Firestore network retries without spamming console.error.
+onLog(
+  ({ level, message, args }) => {
+    const fullText = [message, ...args.map((a) => (typeof a === 'string' ? a : ''))].join(' ');
+    const isQuotaMsg = isFirestoreQuotaExceededError(fullText);
+    const isBackoffAfterQuota =
+      (isFirestoreQuotaPaused() || firestoreNetworkPausedForQuota) &&
+      fullText.toLowerCase().includes('maximum backoff delay');
+
+    if (isQuotaMsg || isBackoffAfterQuota) {
+      if (isQuotaMsg) {
+        markFirestoreQuotaExceeded(
+          'Firestore free daily write quota reached. Local saving continues and cloud sync will resume after midnight Pacific.'
+        );
+      }
+      queueMicrotask(() => {
+        void pauseFirestoreNetworkForQuota();
+      });
+      if (!loggedQuotaPauseNoticeThisSession) {
+        loggedQuotaPauseNoticeThisSession = true;
+        console.warn(
+          '[StudyQuiz AI] Firestore daily free-tier write quota reached; cloud sync paused locally until midnight Pacific.'
+        );
+      }
+      return;
+    }
+
+    if (level === 'error') {
+      console.error(message, ...args);
+    }
+  },
+  { level: 'error' }
+);
 
 const app = initializeApp(firebaseConfig);
 const MOBILE_GOOGLE_STATE_KEY = 'sq_mobile_google_auth_state';
@@ -165,15 +236,27 @@ export function isNativeCapacitorApp(): boolean {
   }
 }
 
-// Enable offline persistent local cache so Firestore works offline and on any connection (mobile data, Wi-Fi, Bluetooth tethering)
+// Enable offline persistent local cache when quota is healthy; fall back to memoryLocalCache
+// whenever quota is paused or recovering from a stuck IndexedDB write queue so orphaned mutations
+// from prior sessions NEVER replay and spam resource-exhausted / backoff console errors.
 function initOfflineCapableFirestore(): Firestore {
+  const quotaPaused = isFirestoreQuotaPaused();
+  const hadStaleQueue = hasStaleFirestoreQueueFlag();
+
+  if (hadStaleQueue && !quotaPaused) {
+    purgeStaleFirestoreIndexedDbAsync();
+  }
+
   try {
     return initializeFirestore(
       app,
       {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+        localCache:
+          quotaPaused || hadStaleQueue
+            ? memoryLocalCache()
+            : persistentLocalCache({
+                tabManager: persistentMultipleTabManager(),
+              }),
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -188,14 +271,14 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-let firestoreNetworkPausedForQuota = false;
-
 /**
  * Stops Firestore's background write stream & backoff retries immediately when the free-tier
- * daily write quota is exhausted. Offline persistentLocalCache remains readable and local
- * storage keeps working seamlessly until quota resets at midnight Pacific.
+ * daily write quota is exhausted. Local offline storage keeps working seamlessly until
+ * quota resets at midnight Pacific.
  */
 export async function pauseFirestoreNetworkForQuota(): Promise<void> {
+  markStaleFirestoreWriteQueue();
+  setLogLevel('silent');
   if (firestoreNetworkPausedForQuota) return;
   firestoreNetworkPausedForQuota = true;
   try {
@@ -208,6 +291,7 @@ export async function pauseFirestoreNetworkForQuota(): Promise<void> {
 export async function resumeFirestoreNetworkAfterQuota(): Promise<void> {
   clearFirestoreQuotaPause();
   firestoreNetworkPausedForQuota = false;
+  setLogLevel('error');
   try {
     await enableNetwork(db);
   } catch {

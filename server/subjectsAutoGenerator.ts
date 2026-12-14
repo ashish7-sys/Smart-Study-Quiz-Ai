@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   buildSectionRecordId,
   getSubjectsForClassAndBoard,
@@ -5,7 +7,15 @@ import {
   LEARNING_SECTIONS_ORDER,
   PRIORITY_GENERATION_SEQUENCE,
 } from '../src/data/subjectsSyllabus.ts';
-import type { BoardId, LearningSectionType } from '../src/types.ts';
+import type {
+  BoardId,
+  LearningSectionType,
+  SubjectsAutopilotDailyBudget,
+} from '../src/types.ts';
+import {
+  computeNextPacificMidnightMs,
+  getPacificDayKey,
+} from '../src/utils/firestoreQuotaGuard.ts';
 import {
   AllModelsCoolingDownError,
   generateAndSaveChapterSection,
@@ -13,6 +23,7 @@ import {
   hasInteractiveGenerationActive,
 } from './subjectsAi.ts';
 import { containsAsciiDiagram } from '../src/utils/svgDiagramUtils.ts';
+import { isMeaningfulV3SectionContent } from '../src/types/subjectsV3.ts';
 import { subjectsStore } from './subjectsStore.ts';
 
 export interface AutopilotQueueItem {
@@ -33,7 +44,15 @@ export interface AutopilotQueueItem {
 
 export interface SubjectsAutopilotStatus {
   enabled: boolean;
-  state: 'idle' | 'running' | 'cooling_down' | 'completed' | 'paused' | 'no_api_key';
+  state:
+    | 'idle'
+    | 'running'
+    | 'cooling_down'
+    | 'limit_reached'
+    | 'error_paused'
+    | 'completed'
+    | 'paused'
+    | 'no_api_key';
   priorityBoardId: BoardId;
   priorityClassId: string;
   totalQueuedSections: number;
@@ -64,7 +83,27 @@ export interface SubjectsAutopilotStatus {
   lastMessage: string;
   seedExportedCount: number;
   seedExportedAt: string | null;
+  dailyBudget: SubjectsAutopilotDailyBudget;
   modelsHealth: ReturnType<typeof getModelFallbackHealth>;
+}
+
+const DAILY_FULL_CHAPTER_LIMIT = Math.max(
+  4,
+  Number(process.env.SUBJECTS_DAILY_CHAPTER_LIMIT || 50) || 50
+);
+const DAILY_FULL_REQUEST_LIMIT = Math.max(
+  10,
+  Number(process.env.SUBJECTS_DAILY_REQUEST_LIMIT || 160) || 160
+);
+// Stop background autopilot at 50% of daily limit so the other 50% is ALWAYS reserved
+// for interactive quizzes, Smartboard, chat, and normal Firestore operations.
+const HALF_DAILY_CHAPTER_LIMIT = Math.max(2, Math.floor(DAILY_FULL_CHAPTER_LIMIT / 2));
+const HALF_DAILY_REQUEST_LIMIT = Math.max(4, Math.floor(DAILY_FULL_REQUEST_LIMIT / 2));
+
+interface PersistedDailyBudgetFile {
+  dayKey: string;
+  usedChapters: number;
+  usedRequests: number;
 }
 
 export const PRIORITY_QUEUE_PLAN: Array<{ classId: string; classLabel: string; boardId: BoardId }> =
@@ -124,17 +163,106 @@ export function buildGlobalAutopilotQueue(): AutopilotQueueItem[] {
 
 class SubjectsAutonomousGenerator {
   private readonly queue: AutopilotQueueItem[] = buildGlobalAutopilotQueue();
+  private readonly budgetFilePath = path.resolve(
+    process.cwd(),
+    'data',
+    'autopilot-daily-budget.json'
+  );
   private running = false;
   private paused = false;
   private state: SubjectsAutopilotStatus['state'] = 'idle';
   private currentTask: SubjectsAutopilotStatus['currentTask'] = null;
   private lastCompletedTask: SubjectsAutopilotStatus['lastCompletedTask'] = null;
   private cooldownUntil: string | null = null;
-  private lastMessage = 'Ready to continuously generate & sync all Bihar Board Class 10 chapters.';
+  private lastMessage = 'Ready to generate & sync syllabus chapters within 50% daily budget.';
   private seedExportedCount = 0;
   private seedExportedAt: string | null = null;
   private seedExportTimer: NodeJS.Timeout | null = null;
   private readonly asciiUpgradedIds = new Set<string>();
+  private consecutiveErrors = 0;
+  private consecutiveQuotaCooldowns = 0;
+  private dailyUsage: PersistedDailyBudgetFile = {
+    dayKey: getPacificDayKey(),
+    usedChapters: 0,
+    usedRequests: 0,
+  };
+
+  constructor() {
+    this.loadDailyUsage();
+  }
+
+  private loadDailyUsage(): void {
+    const today = getPacificDayKey();
+    try {
+      if (fs.existsSync(this.budgetFilePath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.budgetFilePath, 'utf-8')
+        ) as Partial<PersistedDailyBudgetFile>;
+        if (parsed && parsed.dayKey === today) {
+          this.dailyUsage = {
+            dayKey: today,
+            usedChapters: Math.max(0, Number(parsed.usedChapters) || 0),
+            usedRequests: Math.max(0, Number(parsed.usedRequests) || 0),
+          };
+          return;
+        }
+      }
+    } catch {
+      // Ignore corrupt/missing budget file and reset cleanly for today
+    }
+    this.dailyUsage = {
+      dayKey: today,
+      usedChapters: 0,
+      usedRequests: 0,
+    };
+  }
+
+  private persistDailyUsage(): void {
+    try {
+      const dir = path.dirname(this.budgetFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const tmp = `${this.budgetFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.dailyUsage), 'utf-8');
+      fs.renameSync(tmp, this.budgetFilePath);
+    } catch {
+      // Non-fatal if container filesystem is read-only
+    }
+  }
+
+  private ensureTodayBudgetFresh(): void {
+    const today = getPacificDayKey();
+    if (this.dailyUsage.dayKey !== today) {
+      this.dailyUsage = {
+        dayKey: today,
+        usedChapters: 0,
+        usedRequests: 0,
+      };
+      this.consecutiveQuotaCooldowns = 0;
+      this.persistDailyUsage();
+    }
+  }
+
+  private isHalfDailyLimitReached(): boolean {
+    this.ensureTodayBudgetFresh();
+    return (
+      this.dailyUsage.usedChapters >= HALF_DAILY_CHAPTER_LIMIT ||
+      this.dailyUsage.usedRequests >= HALF_DAILY_REQUEST_LIMIT
+    );
+  }
+
+  private getDailyBudgetSnapshot(): SubjectsAutopilotDailyBudget {
+    this.ensureTodayBudgetFresh();
+    return {
+      dayKey: this.dailyUsage.dayKey,
+      usedChapters: this.dailyUsage.usedChapters,
+      halfLimitChapters: HALF_DAILY_CHAPTER_LIMIT,
+      usedRequests: this.dailyUsage.usedRequests,
+      halfLimitRequests: HALF_DAILY_REQUEST_LIMIT,
+      nextRefreshAt: new Date(computeNextPacificMidnightMs()).toISOString(),
+    };
+  }
 
   public scheduleSeedExport(): void {
     if (this.seedExportTimer) return;
@@ -167,7 +295,7 @@ class SubjectsAutonomousGenerator {
 
   private isSectionAlreadyComplete(sectionId: string): boolean {
     const rec = subjectsStore.getSectionById(sectionId);
-    if (!rec || !rec.content || rec.content.trim().length < 40) return false;
+    if (!rec || !isMeaningfulV3SectionContent(rec.content)) return false;
     const isSaved =
       rec.status === 'SAVED' || rec.status === 'VERIFIED' || rec.status === 'NEEDS_REVIEW';
     if (!isSaved) return false;
@@ -192,13 +320,19 @@ class SubjectsAutonomousGenerator {
     if (this.running) return;
     if (!process.env.GEMINI_API_KEY?.trim()) {
       this.state = 'no_api_key';
-      this.lastMessage = 'Waiting for AI API key configuration to begin autonomous generation.';
+      this.lastMessage = 'Error when generating • paused: GEMINI_API_KEY is not configured.';
       return;
     }
 
     this.running = true;
-    this.state = 'running';
-    this.lastMessage = 'AI IS GENERATING';
+    if (this.isHalfDailyLimitReached()) {
+      this.state = 'limit_reached';
+      this.cooldownUntil = new Date(computeNextPacificMidnightMs()).toISOString();
+      this.lastMessage = `Half daily limit used (${this.dailyUsage.usedChapters}/${HALF_DAILY_CHAPTER_LIMIT} chapters · 50% reserved for normal app use). Waiting for daily limit to refresh.`;
+    } else {
+      this.state = 'running';
+      this.lastMessage = 'Starting chapter generation within 50% daily budget...';
+    }
 
     void this.loop();
   }
@@ -220,6 +354,19 @@ class SubjectsAutonomousGenerator {
         // Yield politely if a user just clicked Generate interactively so their chapter finishes first
         if (hasInteractiveGenerationActive()) {
           await this.sleepInterruptible(1500);
+          continue;
+        }
+
+        // Enforce 50% daily budget cap: stop making background AI requests once half daily budget
+        // is used, wait cleanly until midnight Pacific, then resume automatically next day.
+        if (this.isHalfDailyLimitReached()) {
+          const nextResetMs = computeNextPacificMidnightMs();
+          this.state = 'limit_reached';
+          this.currentTask = null;
+          this.cooldownUntil = new Date(nextResetMs).toISOString();
+          this.lastMessage = `50% daily generation budget used (${this.dailyUsage.usedChapters}/${HALF_DAILY_CHAPTER_LIMIT} chapters, ${this.dailyUsage.usedRequests}/${HALF_DAILY_REQUEST_LIMIT} requests) — reserving 50% for normal app usage. Auto-resumes on daily refresh.`;
+          // Poll every 60s without issuing ANY AI requests until the new Pacific day begins
+          await this.sleepInterruptible(60_000);
           continue;
         }
 
@@ -263,6 +410,10 @@ class SubjectsAutonomousGenerator {
           nextItem.classId === 'class-10' ? 'Hindi + [ENG]' : 'Bilingual Hindi + English IIT-JEE';
         this.lastMessage = `${needsAsciiUpgrade ? 'Upgrading SVG diagram in' : 'Generating'} ${nextItem.classLabel} (${trackModeTag}) · ${nextItem.subjectName} Ch ${nextItem.chapterNumber}: ${nextItem.chapterName}`;
 
+        this.ensureTodayBudgetFresh();
+        this.dailyUsage.usedRequests += 1;
+        this.persistDailyUsage();
+
         try {
           // Run generation + save atomically; V3 pipeline generates all 7 sections of the chapter at once!
           const saved = await generateAndSaveChapterSection({
@@ -278,7 +429,12 @@ class SubjectsAutonomousGenerator {
             rethrowCooldown: true,
           });
 
+          this.consecutiveErrors = 0;
+          this.consecutiveQuotaCooldowns = 0;
+
           if (saved.content && saved.content.trim().length >= 40) {
+            this.dailyUsage.usedChapters += 1;
+            this.persistDailyUsage();
             this.lastCompletedTask = {
               chapterName: `${nextItem.classLabel} · ${nextItem.chapterName}`,
               sectionTitle: 'Full 7-Section Chapter V3',
@@ -289,31 +445,53 @@ class SubjectsAutonomousGenerator {
           }
 
           // Gentle pacing pause between chapters
-          await this.sleepInterruptible(900);
+          await this.sleepInterruptible(1200);
         } catch (err) {
           if (err instanceof AllModelsCoolingDownError) {
-            const waitMs = Math.min(90_000, Math.max(10_000, err.retryAfterMs));
+            this.consecutiveQuotaCooldowns += 1;
+            this.currentTask = null;
+            if (this.consecutiveQuotaCooldowns >= 2) {
+              // Stop hammering models when daily quota is tight; wait for refresh cleanly
+              const nextResetMs = computeNextPacificMidnightMs();
+              this.state = 'limit_reached';
+              this.cooldownUntil = new Date(nextResetMs).toISOString();
+              this.lastMessage =
+                'AI models reached quota cooldown — waiting for limit to refresh so normal app features stay fast.';
+              await this.sleepInterruptible(5 * 60_000);
+              continue;
+            }
+            const waitMs = Math.min(120_000, Math.max(20_000, err.retryAfterMs));
             this.state = 'cooling_down';
             this.cooldownUntil = new Date(Date.now() + waitMs).toISOString();
-            this.lastMessage = `All models cooling down after quota limits — automatically resuming in ${Math.ceil(waitMs / 1000)}s.`;
+            this.lastMessage = `Waiting for AI rate limit to refresh (${Math.ceil(waitMs / 1000)}s)...`;
             await this.sleepInterruptible(waitMs);
             continue;
           }
 
           const msg = err instanceof Error ? err.message : String(err);
           const low = msg.toLowerCase();
+          this.currentTask = null;
           if (
             low.includes('api_key_invalid') ||
             low.includes('permission_denied') ||
             low.includes('gemini_api_key is not configured')
           ) {
             this.state = 'no_api_key';
-            this.lastMessage = 'Stopped autonomous generation due to invalid/missing API key.';
+            this.lastMessage = 'Error when generating • paused: Invalid or missing AI API key.';
             break;
           }
 
-          this.lastMessage = `Retrying with fallback models after transient issue: ${msg.slice(0, 120)}`;
-          await this.sleepInterruptible(5000);
+          this.consecutiveErrors += 1;
+          const retryDelayMs =
+            this.consecutiveErrors === 1
+              ? 45_000
+              : this.consecutiveErrors === 2
+                ? 180_000
+                : 600_000;
+          this.state = 'error_paused';
+          this.cooldownUntil = new Date(Date.now() + retryDelayMs).toISOString();
+          this.lastMessage = `Error when generating • paused (${msg.slice(0, 100)}). Auto-retrying in ${Math.ceil(retryDelayMs / 1000)}s.`;
+          await this.sleepInterruptible(retryDelayMs);
         }
       }
     } finally {
@@ -338,8 +516,7 @@ class SubjectsAutonomousGenerator {
       const rec = subjectsStore.getSectionById(item.sectionId);
       const hasContent = Boolean(
         rec &&
-          rec.content &&
-          rec.content.trim().length >= 40 &&
+          isMeaningfulV3SectionContent(rec.content) &&
           (rec.status === 'SAVED' || rec.status === 'VERIFIED' || rec.status === 'NEEDS_REVIEW')
       );
       if (hasContent) {
@@ -371,15 +548,17 @@ class SubjectsAutonomousGenerator {
       priorityBoardTotal,
       priorityBoardCompleted,
       priorityBoardPercent,
-      currentTask: this.currentTask,
+      currentTask: this.state === 'running' ? this.currentTask : null,
       lastCompletedTask: this.lastCompletedTask,
       cooldownUntil: this.cooldownUntil,
       lastMessage: this.lastMessage,
       seedExportedCount: this.seedExportedCount,
       seedExportedAt: this.seedExportedAt,
+      dailyBudget: this.getDailyBudgetSnapshot(),
       modelsHealth: getModelFallbackHealth(),
     };
   }
 }
 
 export const subjectsAutopilot = new SubjectsAutonomousGenerator();
+

@@ -473,7 +473,7 @@
         "content": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 180000
+          "maxLength": 750000
         },
         "sourceReferences": {
           "type": "array",

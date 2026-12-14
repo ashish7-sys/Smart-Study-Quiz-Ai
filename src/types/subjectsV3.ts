@@ -97,6 +97,53 @@ export function isV3SectionRecord(
   return isV3SectionContent(rec.content);
 }
 
+/**
+ * Checks whether a section's stored content actually contains real educational material
+ * rather than an empty 130-byte V3 skeleton (`subjective: []`, `objectiveQuiz: []`, etc.).
+ */
+export function isMeaningfulV3SectionContent(content: string | null | undefined): boolean {
+  if (typeof content !== 'string') return false;
+  const trimmed = content.trim();
+  if (trimmed.length < 40) return false;
+  if (!isV3SectionContent(trimmed)) {
+    return trimmed.length >= 40;
+  }
+  const decoded = decodeV3SectionPayload(trimmed);
+  if (decoded) {
+    if (decoded.kind === 'question_bank') {
+      const subjCount = Array.isArray(decoded.bank?.subjective)
+        ? decoded.bank.subjective.length
+        : 0;
+      const objCount = Array.isArray(decoded.bank?.objectiveQuiz)
+        ? decoded.bank.objectiveQuiz.length
+        : 0;
+      return subjCount > 0 || objCount > 0;
+    }
+    if (decoded.kind === 'topic_blocks') {
+      return Array.isArray(decoded.blocks) && decoded.blocks.length > 0;
+    }
+    if (decoded.kind === 'short_notes') {
+      return Array.isArray(decoded.notes) && decoded.notes.length > 0;
+    }
+    return false;
+  }
+  const startIdx = trimmed.indexOf(SQ_V3_COMMENT_START);
+  const endIdx = trimmed.indexOf(SQ_V3_COMMENT_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    try {
+      const parsed = JSON.parse(
+        trimmed.slice(startIdx + SQ_V3_COMMENT_START.length, endIdx).trim()
+      ) as Record<string, unknown>;
+      if (Array.isArray(parsed.blocks)) return parsed.blocks.length > 0;
+      if (typeof parsed.gz === 'string' && parsed.gz.length > 0) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  return false;
+}
+
 export function stripV3MetadataComment(content: string | null | undefined): string {
   if (typeof content !== 'string') return '';
   const startIdx = content.indexOf(SQ_V3_COMMENT_START);
@@ -1114,43 +1161,176 @@ export function synthesizeCompleteChapterV3(params: {
   const cleanSvgFn = params.svgNormalizer ?? ((s: string) => s);
   const syllabusTopics = (params.syllabusTopics ?? []).filter(Boolean);
 
-  // 1. Repair all incoming topic block arrays
-  const baseFull = (params.fullExplanation ?? []).map((b, i) =>
-    repairTopicBlockStructure(b, i, syllabusTopics[i], cleanSvgFn)
+  const isSyntheticDigestBlock = (title?: string, bracket?: string): boolean => {
+    const cleanT = stripColorTags(title || '').trim();
+    const cleanB = stripColorTags(bracket || '').trim().toUpperCase();
+    return (
+      cleanT.startsWith('पूरक एवं पहचान योग्य पाठ्यपुस्तक विषय') ||
+      cleanT.startsWith('संपूर्ण अध्याय त्वरित रिवीजन सार') ||
+      cleanT.startsWith('बोर्ड परीक्षा महत्वपूर्ण एवं संभावित प्रश्नोत्तर सार') ||
+      cleanB === 'COMPLETE TEXTBOOK CORNER FACTS & EXCEPTIONS' ||
+      cleanB === 'MASTER QUICK REVISION & FORMULA COMPENDIUM' ||
+      cleanB === 'COMPLETE EXAM Q&A & NUMERICAL MASTERY'
+    );
+  };
+
+  const stripSyntheticSuffixes = (title: string): string =>
+    stripColorTags(title || '')
+      .replace(
+        /(?:\s*[—-]\s*(?:मुख्य बिंदु एवं सूत्र|विशेष शर्तें,\s*अपवाद एवं व्यावहारिक तथ्य))+$/gi,
+        ''
+      )
+      .trim();
+
+  const rawNorm = (title: string): string =>
+    stripColorTags(title || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+
+  const rootNorm = (title: string): string =>
+    stripSyntheticSuffixes(title)
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+
+  const isSimilarNorm = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const minLen = Math.min(a.length, b.length);
+    const maxLen = Math.max(a.length, b.length);
+    return minLen >= 10 && minLen / maxLen >= 0.8 && (a.startsWith(b) || b.startsWith(a));
+  };
+
+  const hasSimilarBlock = (
+    list: SubjectMainTopicBlock[],
+    title: string,
+    useRoot = false
+  ): boolean => {
+    const norm = useRoot ? rootNorm(title) : rawNorm(title);
+    if (!norm) return false;
+    return list.some((item) => {
+      const t = useRoot ? rootNorm(item.titlePrimary) : rawNorm(item.titlePrimary);
+      return isSimilarNorm(t, norm);
+    });
+  };
+
+  const dedupeStrings = (arr: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of arr) {
+      const clean = stripColorTags(s || '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase().slice(0, 60);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+    }
+    return out;
+  };
+
+  const dedupeTopicBlocks = (
+    list: SubjectMainTopicBlock[],
+    options?: { stripDigests?: boolean; useRootKey?: boolean; cleanSyntheticDerivatives?: boolean }
+  ): SubjectMainTopicBlock[] => {
+    const out: SubjectMainTopicBlock[] = [];
+    for (const block of list) {
+      if (!block) continue;
+      if (options?.stripDigests && isSyntheticDigestBlock(block.titlePrimary, block.titleBracket)) {
+        continue;
+      }
+      if (options?.cleanSyntheticDerivatives) {
+        const cleanTitle = stripColorTags(block.titlePrimary || '');
+        if (
+          /—\s*(?:विशेष शर्तें,\s*अपवाद एवं व्यावहारिक तथ्य|मुख्य बिंदु एवं सूत्र)/i.test(cleanTitle) &&
+          hasSimilarBlock(out, cleanTitle, true)
+        ) {
+          continue;
+        }
+      }
+      const normalizedTitle = options?.useRootKey
+        ? stripSyntheticSuffixes(block.titlePrimary)
+        : block.titlePrimary;
+      const candidate: SubjectMainTopicBlock = {
+        ...block,
+        titlePrimary: normalizedTitle || block.titlePrimary,
+        points: dedupeStrings(block.points ?? []),
+        subTopics: (block.subTopics ?? []).map((st) => ({
+          ...st,
+          points: dedupeStrings(st.points ?? []),
+        })),
+      };
+      if (!hasSimilarBlock(out, candidate.titlePrimary, Boolean(options?.useRootKey))) {
+        out.push(candidate);
+      }
+    }
+    return out;
+  };
+
+  // 1. Repair & clean-deduplicate all incoming topic block arrays so repeated synthesis is strictly idempotent
+  const baseFull = dedupeTopicBlocks(
+    (params.fullExplanation ?? []).map((b, i) =>
+      repairTopicBlockStructure(b, i, syllabusTopics[i], cleanSvgFn)
+    ),
+    { stripDigests: true, useRootKey: false, cleanSyntheticDerivatives: true }
   );
-  let keyPoints = (params.keyPoints ?? []).map((b, i) =>
-    repairTopicBlockStructure(b, i + 2, syllabusTopics[i], cleanSvgFn)
+  let keyPoints = dedupeTopicBlocks(
+    (params.keyPoints ?? []).map((b, i) =>
+      repairTopicBlockStructure(b, i + 2, syllabusTopics[i], cleanSvgFn)
+    ),
+    { stripDigests: true, useRootKey: true }
+  ).map((b) => {
+    const cleanBase = stripSyntheticSuffixes(b.titlePrimary);
+    return {
+      ...b,
+      titlePrimary: cleanBase.endsWith('— मुख्य बिंदु एवं सूत्र')
+        ? cleanBase
+        : `${cleanBase} — मुख्य बिंदु एवं सूत्र`,
+    };
+  });
+  let mainTopics = dedupeTopicBlocks(
+    (params.mainTopics ?? []).map((b, i) =>
+      repairTopicBlockStructure(b, i + 4, syllabusTopics[i], cleanSvgFn)
+    ),
+    { stripDigests: true, useRootKey: true }
   );
-  let mainTopics = (params.mainTopics ?? []).map((b, i) =>
-    repairTopicBlockStructure(b, i + 4, syllabusTopics[i], cleanSvgFn)
+  let lessImportantTopics = dedupeTopicBlocks(
+    (params.lessImportantTopics ?? []).map((b, i) =>
+      repairTopicBlockStructure(b, i + 6, undefined, cleanSvgFn)
+    ),
+    { stripDigests: true, useRootKey: false }
   );
-  let lessImportantTopics = (params.lessImportantTopics ?? []).map((b, i) =>
-    repairTopicBlockStructure(b, i + 6, undefined, cleanSvgFn)
-  );
-  let shortNotes = [...(params.shortNotesQuickRevision ?? [])];
+
+  const shortHeadingKey = (heading: string): string => {
+    const withoutBracket = stripColorTags(heading || '')
+      .replace(/\s*\[[^[\]]+\]\s*$/, '')
+      .trim();
+    return rootNorm(withoutBracket) || rawNorm(heading);
+  };
+
+  // Deduplicate shortNotes and drop any accidental compendium notes
+  let shortNotes: ShortNotesItem[] = [];
+  const seenShortKeys = new Set<string>();
+  for (const n of params.shortNotesQuickRevision ?? []) {
+    if (!n || !n.heading || isSyntheticDigestBlock(n.heading)) continue;
+    const key = shortHeadingKey(n.heading);
+    if (!key) continue;
+    if (seenShortKeys.has(key)) continue;
+    seenShortKeys.add(key);
+    shortNotes.push({
+      ...n,
+      microPoints: dedupeStrings(n.microPoints ?? []),
+    });
+  }
+
   const impQ = params.importantQuestions ?? { subjective: [], objectiveQuiz: [] };
   const predQ = params.predictedQuestions ?? { subjective: [], objectiveQuiz: [] };
 
-  // Collect all unique core topic blocks across baseFull, mainTopics, and keyPoints
+  // Collect all unique core topic blocks cleanly from baseFull
   const masterCoreBlocks: SubjectMainTopicBlock[] = [...baseFull];
-  const hasSimilarBlock = (list: SubjectMainTopicBlock[], title: string) => {
-    const norm = stripColorTags(title).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
-    if (!norm) return false;
-    return list.some((item) => {
-      const t = stripColorTags(item.titlePrimary).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
-      if (!t) return false;
-      if (t === norm) return true;
-      const minLen = Math.min(t.length, norm.length);
-      const maxLen = Math.max(t.length, norm.length);
-      return minLen >= 10 && minLen / maxLen >= 0.8 && (t.startsWith(norm) || norm.startsWith(t));
-    });
-  };
 
   // Ensure every official syllabusTopic has a dedicated block in masterCoreBlocks
   syllabusTopics.forEach((rawTopic, sIdx) => {
     const parsedTitle = splitTitleAndBracket(rawTopic);
-    if (!hasSimilarBlock(masterCoreBlocks, parsedTitle.titlePrimary)) {
-      // Find matching content in keyPoints, mainTopics, or Q&A
+    if (!hasSimilarBlock(masterCoreBlocks, parsedTitle.titlePrimary, true)) {
       const matchingQA = [...(impQ.subjective ?? []), ...(predQ.subjective ?? [])].filter((qa) =>
         stripColorTags(`${qa.q} ${qa.answer}`)
           .toLowerCase()
@@ -1192,7 +1372,8 @@ export function synthesizeCompleteChapterV3(params: {
   if (keyPoints.length < Math.max(4, masterCoreBlocks.length)) {
     const existingKp = [...keyPoints];
     masterCoreBlocks.forEach((coreBlock, idx) => {
-      if (!hasSimilarBlock(existingKp, coreBlock.titlePrimary)) {
+      if (!hasSimilarBlock(existingKp, coreBlock.titlePrimary, true)) {
+        const cleanRootTitle = stripSyntheticSuffixes(coreBlock.titlePrimary);
         const kpPoints =
           coreBlock.points.length > 0
             ? coreBlock.points
@@ -1203,7 +1384,7 @@ export function synthesizeCompleteChapterV3(params: {
                 ),
               ];
         existingKp.push({
-          titlePrimary: `${coreBlock.titlePrimary} — मुख्य बिंदु एवं सूत्र`,
+          titlePrimary: `${cleanRootTitle} — मुख्य बिंदु एवं सूत्र`,
           titleBracket: coreBlock.titleBracket || 'KEY POINTS & FORMULAS',
           explanation: enrichV3TextWithGlowingColors(
             stripColorTags(coreBlock.explanation).split(/[।.\n]/).slice(0, 2).join('। '),
@@ -1225,11 +1406,12 @@ export function synthesizeCompleteChapterV3(params: {
   if (mainTopics.length < Math.max(4, Math.ceil(masterCoreBlocks.length * 0.85))) {
     const existingMt = [...mainTopics];
     masterCoreBlocks.forEach((coreBlock, idx) => {
-      if (!hasSimilarBlock(existingMt, coreBlock.titlePrimary)) {
+      if (!hasSimilarBlock(existingMt, coreBlock.titlePrimary, true)) {
         existingMt.push({
-          titlePrimary: coreBlock.titlePrimary,
+          titlePrimary: stripSyntheticSuffixes(coreBlock.titlePrimary),
           titleBracket: coreBlock.titleBracket || 'HIGH-WEIGHTAGE EXAM TOPIC',
-          examWeightage: coreBlock.examWeightage || (idx % 2 === 0 ? '5 Marks VVI + Diagram' : '3-5 Marks Board VVI'),
+          examWeightage:
+            coreBlock.examWeightage || (idx % 2 === 0 ? '5 Marks VVI + Diagram' : '3-5 Marks Board VVI'),
           explanation: coreBlock.explanation,
           points: coreBlock.points,
           svgDiagram: coreBlock.svgDiagram ?? null,
@@ -1243,11 +1425,10 @@ export function synthesizeCompleteChapterV3(params: {
   // 4. Ensure `lessImportantTopics` has at least 4 rich secondary/edge-case blocks
   if (lessImportantTopics.length < 4) {
     const existingLi = [...lessImportantTopics];
-    // Extract subTopics or secondary points from masterCoreBlocks and Q&A
-    masterCoreBlocks.forEach((coreBlock, idx) => {
+    masterCoreBlocks.forEach((coreBlock) => {
       if (existingLi.length >= 5) return;
       for (const st of coreBlock.subTopics ?? []) {
-        if (!hasSimilarBlock(existingLi, st.titlePrimary)) {
+        if (!hasSimilarBlock(existingLi, st.titlePrimary, false)) {
           existingLi.push({
             titlePrimary: st.titlePrimary,
             titleBracket: st.titleBracket || 'SUPPLEMENTARY TEXTBOOK CONCEPT',
@@ -1260,10 +1441,10 @@ export function synthesizeCompleteChapterV3(params: {
       }
     });
     if (existingLi.length < 4) {
-      masterCoreBlocks.forEach((coreBlock, idx) => {
+      masterCoreBlocks.forEach((coreBlock) => {
         if (existingLi.length >= 4) return;
-        const secTitle = `${coreBlock.titlePrimary} — विशेष शर्तें, अपवाद एवं व्यावहारिक तथ्य`;
-        if (!hasSimilarBlock(existingLi, secTitle)) {
+        const secTitle = `${stripSyntheticSuffixes(coreBlock.titlePrimary)} — विशेष शर्तें, अपवाद एवं व्यावहारिक तथ्य`;
+        if (!hasSimilarBlock(existingLi, secTitle, false)) {
           existingLi.push({
             titlePrimary: secTitle,
             titleBracket: 'SPECIAL CASES & TEXTBOOK FACTS',
@@ -1280,13 +1461,11 @@ export function synthesizeCompleteChapterV3(params: {
 
   // 5. Ensure `shortNotesQuickRevision` covers every topic (at least 5-7 cards)
   if (shortNotes.length < Math.max(5, masterCoreBlocks.length)) {
-    const existingHeadings = new Set(
-      shortNotes.map((n) => stripColorTags(n.heading).toLowerCase().slice(0, 14))
-    );
+    const existingHeadings = shortNotes.map((n) => shortHeadingKey(n.heading)).filter(Boolean);
     masterCoreBlocks.forEach((coreBlock, idx) => {
-      const key = stripColorTags(coreBlock.titlePrimary).toLowerCase().slice(0, 14);
-      if (!existingHeadings.has(key)) {
-        existingHeadings.add(key);
+      const key = shortHeadingKey(coreBlock.titlePrimary);
+      if (key && !existingHeadings.some((existingKey) => isSimilarNorm(existingKey, key))) {
+        existingHeadings.push(key);
         const microPts =
           coreBlock.points.length > 0
             ? coreBlock.points.map((p, pIdx) =>
@@ -1300,29 +1479,26 @@ export function synthesizeCompleteChapterV3(params: {
               ];
         shortNotes.push({
           heading: coreBlock.titleBracket
-            ? `${coreBlock.titlePrimary} [${coreBlock.titleBracket}]`
-            : coreBlock.titlePrimary,
-          microPoints: microPts,
+            ? `${stripSyntheticSuffixes(coreBlock.titlePrimary)} [${coreBlock.titleBracket}]`
+            : stripSyntheticSuffixes(coreBlock.titlePrimary),
+          microPoints: dedupeStrings(microPts),
           miniSvg: coreBlock.svgDiagram ?? null,
         });
       }
     });
   }
 
-  // 6. Build the COMPLETE ARRANGED `Full Explanation` Master Compendium:
-  //    Merges deep topic-by-topic explanations with all unique points, subTopics, and diagrams
-  //    from Main Topics, Key Points, Less Important Topics, Short Notes, and Important/Predicted Q&A!
+  // 6. Build the COMPLETE ARRANGED `Full Explanation` Master Compendium (strictly idempotent):
   const arrangedFullExplanation: SubjectMainTopicBlock[] = masterCoreBlocks.map((core, idx) => {
-    // Merge any matching block from mainTopics and keyPoints into this core topic block so its explanation & points are ultra-deep
-    const matchingMt = mainTopics.find((m) => hasSimilarBlock([core], m.titlePrimary));
-    const matchingKp = keyPoints.find((k) => hasSimilarBlock([core], k.titlePrimary));
+    const matchingMt = mainTopics.find((m) => hasSimilarBlock([core], m.titlePrimary, true));
+    const matchingKp = keyPoints.find((k) => hasSimilarBlock([core], k.titlePrimary, true));
 
     const mergedPoints: string[] = [...core.points];
     const addUniquePoint = (pt: string) => {
       const clean = stripColorTags(pt).trim();
       if (!clean) return;
       const already = mergedPoints.some(
-        (existing) => stripColorTags(existing).trim().slice(0, 35) === clean.slice(0, 35)
+        (existing) => stripColorTags(existing).trim().slice(0, 45) === clean.slice(0, 45)
       );
       if (!already) mergedPoints.push(pt);
     };
@@ -1331,19 +1507,19 @@ export function synthesizeCompleteChapterV3(params: {
     (matchingKp?.points ?? []).forEach(addUniquePoint);
 
     let mergedExplanation = core.explanation;
-    if (
-      matchingMt?.explanation &&
-      stripColorTags(matchingMt.explanation).slice(0, 45) !==
-        stripColorTags(core.explanation).slice(0, 45)
-    ) {
-      mergedExplanation = `${mergedExplanation}\n\n${matchingMt.explanation}`;
+    const mtClean = stripColorTags(matchingMt?.explanation || '').trim();
+    const coreClean = stripColorTags(core.explanation || '').trim();
+    if (mtClean && mtClean.length >= 25 && !coreClean.includes(mtClean.slice(0, 50))) {
+      mergedExplanation = `${mergedExplanation}\n\n${matchingMt!.explanation}`;
     }
 
     return {
       ...core,
       examWeightage: core.examWeightage || matchingMt?.examWeightage || 'Complete Syllabus Topic',
       explanation: enrichV3TextWithGlowingColors(mergedExplanation, idx * 3),
-      points: mergedPoints.map((p, pIdx) => enrichV3TextWithGlowingColors(p, idx * 5 + pIdx)),
+      points: dedupeStrings(mergedPoints).map((p, pIdx) =>
+        enrichV3TextWithGlowingColors(p, idx * 5 + pIdx)
+      ),
       svgDiagram: core.svgDiagram || matchingMt?.svgDiagram || matchingKp?.svgDiagram || null,
       subTopics:
         (core.subTopics?.length ?? 0) > 0
@@ -1352,22 +1528,31 @@ export function synthesizeCompleteChapterV3(params: {
     };
   });
 
-  // Append arranged blocks from `mainTopics` or `keyPoints` that weren't in `masterCoreBlocks`
+  // Append genuinely separate core topics from `mainTopics` or `keyPoints` not covered by root topic
   for (const extraBlock of [...mainTopics, ...keyPoints]) {
-    if (!hasSimilarBlock(arrangedFullExplanation, extraBlock.titlePrimary)) {
+    if (isSyntheticDigestBlock(extraBlock.titlePrimary, extraBlock.titleBracket)) continue;
+    if (!hasSimilarBlock(arrangedFullExplanation, extraBlock.titlePrimary, true)) {
       arrangedFullExplanation.push({
         ...extraBlock,
+        titlePrimary: stripSyntheticSuffixes(extraBlock.titlePrimary),
         examWeightage: extraBlock.examWeightage || 'मुख्य परीक्षा बिंदु (Key Exam Topic)',
       });
     }
   }
 
-  // Append arranged block for Section 6 (`Less Important But Recognisable`) inside Full Explanation
+  // Append arranged block for Section 6 (`Less Important But Recognisable`) once
   if (lessImportantTopics.length > 0) {
     const nonDuplicateLessImp = lessImportantTopics.filter(
-      (b) => !hasSimilarBlock(arrangedFullExplanation, b.titlePrimary)
+      (b) =>
+        !isSyntheticDigestBlock(b.titlePrimary, b.titleBracket) &&
+        !hasSimilarBlock(arrangedFullExplanation, b.titlePrimary, false)
     );
-    if (nonDuplicateLessImp.length > 0) {
+    if (
+      nonDuplicateLessImp.length > 0 &&
+      !arrangedFullExplanation.some((b) =>
+        stripColorTags(b.titlePrimary).startsWith('पूरक एवं पहचान योग्य पाठ्यपुस्तक विषय')
+      )
+    ) {
       arrangedFullExplanation.push({
         titlePrimary: 'पूरक एवं पहचान योग्य पाठ्यपुस्तक विषय (अध्याय के सूक्ष्म तथ्य)',
         titleBracket: 'COMPLETE TEXTBOOK CORNER FACTS & EXCEPTIONS',
@@ -1376,7 +1561,7 @@ export function synthesizeCompleteChapterV3(params: {
           'इस खंड में अध्याय के वे सभी सूक्ष्म तथ्य, अपवाद, प्रयोग और पूरक बिंदु व्यवस्थित किए गए हैं जिनसे बोर्ड एवं प्रतियोगी परीक्षाओं में सीधे वस्तुनिष्ठ (MCQ) या 2-अंक के प्रश्न पूछे जाते हैं:',
           20
         ),
-        points: nonDuplicateLessImp.flatMap((b) => b.points).slice(0, 12),
+        points: dedupeStrings(nonDuplicateLessImp.flatMap((b) => b.points)).slice(0, 12),
         svgDiagram: nonDuplicateLessImp.find((b) => b.svgDiagram)?.svgDiagram ?? null,
         subTopics: nonDuplicateLessImp.map((b) => ({
           titlePrimary: b.titlePrimary,
@@ -1389,8 +1574,13 @@ export function synthesizeCompleteChapterV3(params: {
     }
   }
 
-  // Append arranged block for Section 7 (`Short Notes & Quick Revision Summary`) inside Full Explanation
-  if (shortNotes.length > 0) {
+  // Append arranged block for Section 7 (`Short Notes & Quick Revision Summary`) once
+  if (
+    shortNotes.length > 0 &&
+    !arrangedFullExplanation.some((b) =>
+      stripColorTags(b.titlePrimary).startsWith('संपूर्ण अध्याय त्वरित रिवीजन सार')
+    )
+  ) {
     arrangedFullExplanation.push({
       titlePrimary: 'संपूर्ण अध्याय त्वरित रिवीजन सार एवं सूत्र-संकलन',
       titleBracket: 'MASTER QUICK REVISION & FORMULA COMPENDIUM',
@@ -1399,8 +1589,10 @@ export function synthesizeCompleteChapterV3(params: {
         'पूरे अध्याय के सभी नियमों, सूत्रों, मात्रकों और मुख्य निष्कर्षों का एकीकृत त्वरित रिवीजन संकलन नीचे क्रमबद्ध है ताकि एक भी बिंदु परीक्षा में न छूटे:',
         25
       ),
-      points: shortNotes.flatMap((n) =>
-        (n.microPoints ?? []).slice(0, 2).map((mp) => `${n.heading}: ${stripColorTags(mp)}`)
+      points: dedupeStrings(
+        shortNotes.flatMap((n) =>
+          (n.microPoints ?? []).slice(0, 2).map((mp) => `${n.heading}: ${stripColorTags(mp)}`)
+        )
       ).map((pt, idx) => enrichV3TextWithGlowingColors(pt, 26 + idx)),
       svgDiagram: shortNotes.find((n) => n.miniSvg)?.miniSvg ?? null,
       subTopics: shortNotes.map((n, nIdx) => ({
@@ -1413,10 +1605,15 @@ export function synthesizeCompleteChapterV3(params: {
     });
   }
 
-  // Append arranged block for Sections 4 & 5 (`Important & Predicted Questions Concept Mastery`) inside Full Explanation
+  // Append arranged block for Sections 4 & 5 (`Important & Predicted Questions Concept Mastery`) once
   const allSubjectiveQA = [...(impQ.subjective ?? []), ...(predQ.subjective ?? [])];
   const allObjectiveMcqs = [...(impQ.objectiveQuiz ?? []), ...(predQ.objectiveQuiz ?? [])];
-  if (allSubjectiveQA.length > 0 || allObjectiveMcqs.length > 0) {
+  if (
+    (allSubjectiveQA.length > 0 || allObjectiveMcqs.length > 0) &&
+    !arrangedFullExplanation.some((b) =>
+      stripColorTags(b.titlePrimary).startsWith('बोर्ड परीक्षा महत्वपूर्ण एवं संभावित प्रश्नोत्तर सार')
+    )
+  ) {
     const mcqFactPoints = allObjectiveMcqs.slice(0, 14).map((mcq, mIdx) => {
       const rightOpt = (mcq.options ?? []).find((o) => o.isCorrect) ?? mcq.options?.[0];
       return enrichV3TextWithGlowingColors(

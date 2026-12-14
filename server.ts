@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   normalizeLeaderboardEntry,
   sortChallengeLeaderboard,
@@ -3797,19 +3798,42 @@ async function startServer() {
       4000,
       Math.max(1, Number(req.query.limit) || 1200)
     );
-    const sections = subjectsStore.listSavedSections({
+    const rawSections = subjectsStore.listSavedSections({
       boardId: boardIdRaw ? normalizeBoardId(boardIdRaw) : undefined,
       classId,
       sinceUpdatedAt,
       limit: limitNum,
     });
-    res.json({
+    const V3_START = '<!-- SQ_SCHEMA_V3_JSON:';
+    const V3_END = ':SQ_SCHEMA_V3_END -->';
+    const sections = rawSections.map((sec) => {
+      const c = sec.content || '';
+      const a = c.indexOf(V3_START);
+      const b = c.indexOf(V3_END);
+      return {
+        ...sec,
+        content: a >= 0 && b > a ? c.slice(a, b + V3_END.length) : c,
+        versionHistory: [],
+      };
+    });
+    const body = JSON.stringify({
       totalReturned: sections.length,
       totalSavedSections: sections.length,
       storage: subjectsStore.getStorageStats(),
       autopilot: subjectsAutopilot.getStatus(),
       sections,
     });
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (acceptEnc.includes('gzip')) {
+      const gz = zlib.gzipSync(Buffer.from(body, 'utf-8'));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.send(gz);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.send(body);
   });
 
   // Pre-made Classroom Whiteboard Steps & Full Text Solution generator (runs alongside Live Voice+Drawing)

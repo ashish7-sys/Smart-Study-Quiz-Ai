@@ -65,6 +65,7 @@ import {
   unpublishSharedQuizFromCloud,
 } from './services/firestoreSync';
 import { isFirestoreQuotaPaused } from './utils/firestoreQuotaGuard';
+import { shouldBypassAuthForEmbeddedSmartboard } from './utils/smartboardEmbedGuard';
 import { computeSpacedRepetition, evaluateCbtQuiz } from './utils/quizLogic';
 import {
   captureFrameFromVideoElement,
@@ -1320,6 +1321,7 @@ function StudyQuizMainApp() {
           streakDays: stats?.streakDays ?? 1,
           theme: settings.theme,
           autoShareQuizzes: settings.autoShareQuizzes,
+          readOnlyIfExists: true,
         });
         if (cancelled) return;
 
@@ -1469,7 +1471,7 @@ function StudyQuizMainApp() {
         q.sourceSummary !== 'Weak Bank Generator' &&
         q.questions.length > 0
     );
-    if (localOwnQuizzes.length === 0) return;
+    if (localOwnQuizzes.length === 0 || isFirestoreQuotaPaused()) return;
 
     void (async () => {
       try {
@@ -1479,6 +1481,7 @@ function StudyQuizMainApp() {
           streakDays: stats?.streakDays ?? 1,
           theme: settings.theme,
           autoShareQuizzes: settings.autoShareQuizzes,
+          readOnlyIfExists: true,
         });
         for (const q of localOwnQuizzes) {
           await syncMyQuizToCloud(firebaseUser, q, {
@@ -1595,7 +1598,7 @@ function StudyQuizMainApp() {
             return [{ ...publishedServer, isCommunity: true, isShared: true }, ...prev];
           });
         }
-        if (isCloudAuthenticated && firebaseUser && !cancelled) {
+        if (isCloudAuthenticated && firebaseUser && !cancelled && !isFirestoreQuotaPaused()) {
           try {
             await ensureCloudUserProfile(firebaseUser, {
               userName: stats?.userName || firebaseUser.displayName,
@@ -1603,6 +1606,7 @@ function StudyQuizMainApp() {
               streakDays: stats?.streakDays ?? 1,
               theme: settings.theme,
               autoShareQuizzes: settings.autoShareQuizzes,
+              readOnlyIfExists: true,
             });
             await publishSharedQuizOnceToCloud(
               firebaseUser,
@@ -1749,7 +1753,7 @@ function StudyQuizMainApp() {
           });
         }
       }
-      if (!isCloudAuthenticated || !firebaseUser) return;
+      if (!isCloudAuthenticated || !firebaseUser || isFirestoreQuotaPaused()) return;
       try {
         await ensureCloudUserProfile(firebaseUser, {
           userName: stats?.userName || firebaseUser.displayName,
@@ -1757,6 +1761,7 @@ function StudyQuizMainApp() {
           streakDays: stats?.streakDays ?? 1,
           theme: settings.theme,
           autoShareQuizzes: settings.autoShareQuizzes,
+          readOnlyIfExists: true,
         });
         await syncMyQuizToCloud(firebaseUser, quiz, {
           userName: stats?.userName,
@@ -4119,9 +4124,14 @@ function StudyQuizMainApp() {
       />
     ) : null;
 
-  // NEVER show Login screen while checking local/Firebase auth state or during a shared Friend Challenge
+  // NEVER show Login screen while checking local/Firebase auth state, during a shared Friend Challenge,
+  // or inside the Android Device Assistant Smartboard overlay WebView
   const showAuthScreen =
-    !isChallengeFlowActive && authReady && !hasOptimisticOrLiveSession && !skippedAuthThisSession;
+    !shouldBypassAuthForEmbeddedSmartboard() &&
+    !isChallengeFlowActive &&
+    authReady &&
+    !hasOptimisticOrLiveSession &&
+    !skippedAuthThisSession;
 
   return (
     <>
@@ -5078,7 +5088,7 @@ function StudyQuizMainApp() {
 export default function App() {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('embedSmartboard') === '1') {
+    if (shouldBypassAuthForEmbeddedSmartboard()) {
       return (
         <Suspense
           fallback={

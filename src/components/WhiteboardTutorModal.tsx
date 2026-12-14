@@ -706,6 +706,14 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           studentContext: studentContextRef.current,
         });
         if (!lesson) {
+          if (completeRemainingLinesFromPrepared()) {
+            setIsPreparingSolution(false);
+            setConnectionState('ready');
+            setStatusError(null);
+            return;
+          }
+          setIsPreparingSolution(false);
+          setConnectionState('error');
           setIsDrawingTurn(false);
           setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
           return;
@@ -795,11 +803,24 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           }
         }
       } catch {
+        if (completeRemainingLinesFromPrepared()) {
+          setIsPreparingSolution(false);
+          setConnectionState('ready');
+          setStatusError(null);
+          return;
+        }
+        setIsPreparingSolution(false);
+        setConnectionState('error');
         setIsDrawingTurn(false);
         setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
       }
     },
-    [clearFallbackTimers, getCurrentRecordTimestamp, persistCurrentSolution]
+    [
+      clearFallbackTimers,
+      completeRemainingLinesFromPrepared,
+      getCurrentRecordTimestamp,
+      persistCurrentSolution,
+    ]
   );
 
   const connectLiveSocket = useCallback(
@@ -1152,6 +1173,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       if (prompt || imgs.length > 0) {
         setIsPreparingSolution(true);
+        // Set initial prompt spec synchronously BEFORE opening Live WS so an early WS drop never sees null!
+        initialPromptSpecRef.current = { text: prompt, images: imgs };
 
         // 1. Open Live Voice + Drawing WebSocket handshake IMMEDIATELY in parallel (no blind prompt yet!)
         let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
@@ -1186,6 +1209,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                 setActiveQuestion(sol.extractedQuestion);
               } else if (!prompt && sol.highlightedQuestion) {
                 setActiveQuestion(sol.highlightedQuestion);
+              }
+              // If Live WS already dropped before prepareWhiteboardSolution finished, immediately populate the board!
+              if (
+                !liveConnectedForSessionRef.current &&
+                countWrittenSolutionLines(eventsRef.current) === 0
+              ) {
+                completeRemainingLinesFromPrepared();
               }
             }
             return sol;
@@ -1785,10 +1815,30 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                 type="button"
                 onClick={() => {
                   fallbackTriggeredRef.current = false;
+                  completionTriggeredRef.current = false;
                   setStatusError(null);
                   const imgs = (initialImagesRef.current || []).filter((i) => i?.data).slice(0, 4);
+                  const retryPrompt = activeQuestionRef.current || initialPromptRef.current;
+                  if (!preparedSolutionRef.current && (retryPrompt || imgs.length > 0)) {
+                    setIsPreparingSolution(true);
+                    void api
+                      .prepareWhiteboardSolution({
+                        prompt: retryPrompt,
+                        images: imgs,
+                        studentContext: studentContextRef.current,
+                      })
+                      .then((sol) => {
+                        if (sol) {
+                          preparedSolutionRef.current = sol;
+                          setPreparedSolution(sol);
+                          if (sol.subjectTag) setSubjectTag(sol.subjectTag);
+                          if (sol.extractedQuestion) setActiveQuestion(sol.extractedQuestion);
+                        }
+                      })
+                      .finally(() => setIsPreparingSolution(false));
+                  }
                   connectLiveSocket({
-                    text: activeQuestionRef.current || initialPromptRef.current,
+                    text: retryPrompt,
                     images: imgs,
                   });
                 }}

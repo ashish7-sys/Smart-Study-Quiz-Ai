@@ -3,16 +3,22 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -26,9 +32,11 @@ import {
   didChapterSectionChange,
   didQuizContentChange,
   didUserProfileChange,
+  isBackgroundFirestoreSyncBudgetExhausted,
   isFirestoreQuotaExceededError,
   isFirestoreQuotaPaused,
   markFirestoreQuotaExceeded,
+  recordBackgroundFirestoreWriteBytes,
 } from '../utils/firestoreQuotaGuard';
 import type {
   BoardId,
@@ -50,6 +58,7 @@ import {
   normalizeCanonicalVideoUrl,
 } from '../utils/videoUrl';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
+import { isMeaningfulV3SectionContent } from '../types/subjectsV3';
 
 // Blueprint constants synchronized verbatim with firebase-blueprint.json & firestore.rules
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -235,6 +244,7 @@ export async function ensureCloudUserProfile(
     lastStudyDate?: string | null;
     theme?: 'dark' | 'light';
     autoShareQuizzes?: boolean;
+    readOnlyIfExists?: boolean;
   }
 ): Promise<CloudUserProfileData> {
   const uid = sanitizeId(user.uid, 'user');
@@ -302,10 +312,30 @@ export async function ensureCloudUserProfile(
 
   ensuredCloudProfileUids.add(uid);
   const existing = snap.data() as Record<string, unknown>;
+
+  if (input.readOnlyIfExists) {
+    return {
+      uid,
+      userName: clampString(existing.userName || fallbackName, 60, 'Student'),
+      studentClass: clampString(existing.studentClass || fallbackClass, 60, 'Class 10'),
+      streakDays: clampNumber(existing.streakDays, 0, 10000, 1),
+      lastStudyDate: clampOptionalString(existing.lastStudyDate || today, 32),
+      theme: existing.theme === 'light' ? 'light' : 'dark',
+      autoShareQuizzes:
+        typeof existing.autoShareQuizzes === 'boolean' ? existing.autoShareQuizzes : true,
+      isNewProfile: false,
+    };
+  }
+
+  const normalizedIncomingClass =
+    input.studentClass && input.studentClass !== 'All Classes'
+      ? input.studentClass
+      : existing.studentClass || input.studentClass || fallbackClass;
+
   const nextProfile: CloudUserProfileData = {
     uid,
     userName: clampString(input.userName || existing.userName || fallbackName, 60, 'Student'),
-    studentClass: clampString(input.studentClass || existing.studentClass || fallbackClass, 60, 'Class 10'),
+    studentClass: clampString(normalizedIncomingClass, 60, 'Class 10'),
     streakDays: Math.max(
       clampNumber(existing.streakDays, 0, 10000, 1),
       clampNumber(input.streakDays, 0, 10000, 1)
@@ -1499,9 +1529,18 @@ export function buildInstantResultFromCloudVideoCache(
 
 const SQ_V3_START = '<!-- SQ_SCHEMA_V3_JSON:';
 const SQ_V3_END = ':SQ_SCHEMA_V3_END -->';
-// Compress any V3 section > 8 KB with gzip_b64 so ~100 KB chapters shrink to ~15 KB,
-// cutting Firestore write units (1 KiB/unit) and read units (4 KiB/unit) by ~85%!
-const FIRESTORE_GZIP_THRESHOLD_CHARS = 8_000;
+// Store clean plain V3 JSON directly up to 740k chars / 850k UTF-8 bytes so BOTH old and new
+// app versions (including older installed APKs without gunzip support) can read 100% of sections
+// directly from Firestore while staying safely under Firestore's 1 MiB document size ceiling.
+const FIRESTORE_PLAIN_MAX_CHARS = 740_000;
+const FIRESTORE_PLAIN_MAX_UTF8_BYTES = 850_000;
+
+function measureUtf8Bytes(input: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(input).length;
+  }
+  return input.length * 3;
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -1545,10 +1584,10 @@ async function gunzipBase64ToString(b64: string): Promise<string | null> {
 }
 
 /**
- * Prepares a V3 section's content cleanly for Firestore without EVER corrupting the V3 JSON:
- * 1. Strips the redundant human-readable Markdown tail after `:SQ_SCHEMA_V3_END -->` (cuts ~50% immediately).
- * 2. Transparently gzip-compresses payloads > 8 KB into a compact valid V3 envelope (`kind: "gzip_b64"`)
- *    cutting Firestore write & read billing units by ~80-85% while staying 100% lossless!
+ * Prepares a V3 section's content cleanly for Firestore without breaking older app versions:
+ * 1. Strips the redundant human-readable Markdown tail after `:SQ_SCHEMA_V3_END -->`.
+ * 2. Stores plain V3 JSON directly whenever <= 740k chars / 850k UTF-8 bytes so BOTH older
+ *    and newer builds decode it identically; falls back to `gzip_b64` only for oversized docs.
  */
 export async function prepareV3ContentForFirestore(content: string): Promise<string | null> {
   if (!content || !content.includes(SQ_V3_START)) return null;
@@ -1557,20 +1596,30 @@ export async function prepareV3ContentForFirestore(content: string): Promise<str
   if (startIdx < 0 || endIdx <= startIdx) return null;
 
   const compactV3 = content.slice(startIdx, endIdx + SQ_V3_END.length);
-  if (compactV3.length <= FIRESTORE_GZIP_THRESHOLD_CHARS) {
+  if (!isMeaningfulV3SectionContent(compactV3)) {
+    return null;
+  }
+
+  if (
+    compactV3.length <= FIRESTORE_PLAIN_MAX_CHARS &&
+    measureUtf8Bytes(compactV3) <= FIRESTORE_PLAIN_MAX_UTF8_BYTES
+  ) {
     return compactV3;
   }
 
   const rawJson = content.slice(startIdx + SQ_V3_START.length, endIdx).trim();
   const gz = await gzipStringToBase64(rawJson);
   if (!gz) {
-    return compactV3.length <= 170_000 ? compactV3 : null;
+    return null;
   }
   const wrapped = `${SQ_V3_START}${JSON.stringify({ schemaVersion: 3, kind: 'gzip_b64', gz })}${SQ_V3_END}`;
-  if (wrapped.length < compactV3.length && wrapped.length <= 179_000) {
+  if (
+    wrapped.length <= FIRESTORE_PLAIN_MAX_CHARS &&
+    measureUtf8Bytes(wrapped) <= FIRESTORE_PLAIN_MAX_UTF8_BYTES
+  ) {
     return wrapped;
   }
-  return compactV3.length <= 179_000 ? compactV3 : null;
+  return null;
 }
 
 /**
@@ -1727,18 +1776,42 @@ export async function fetchCloudBoardSections(params: {
 }): Promise<ChapterSectionRecord[]> {
   if (isFirestoreQuotaPaused()) return [];
   try {
-    const q = query(
-      collection(db, 'subjectChapterSections'),
-      where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-      limit(300)
-    );
-    const snap = await getDocs(q);
-    const matchingDocs = snap.docs.filter((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return data.classId === params.classId && data.boardId === params.boardId;
-    });
+    const allMatchingDocs: QueryDocumentSnapshot[] = [];
+    let cursor: QueryDocumentSnapshot | null = null;
+    const PAGE_SIZE = 400;
+    const MAX_PAGES = 4; // Up to 1,600 sections so Social Science, Hindi, Maths, etc. are never cut off
+
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const q: Query = cursor
+        ? query(
+            collection(db, 'subjectChapterSections'),
+            where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
+            orderBy(documentId()),
+            startAfter(cursor),
+            limit(PAGE_SIZE)
+          )
+        : query(
+            collection(db, 'subjectChapterSections'),
+            where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
+            orderBy(documentId()),
+            limit(PAGE_SIZE)
+          );
+      const snap: QuerySnapshot = await getDocs(q);
+      for (const d of snap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        if (data.classId === params.classId && data.boardId === params.boardId) {
+          allMatchingDocs.push(d);
+        }
+      }
+      if (snap.docs.length < PAGE_SIZE) {
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1] ?? null;
+      if (!cursor) break;
+    }
+
     const hydrated = await Promise.all(
-      matchingDocs.map((d) =>
+      allMatchingDocs.map((d) =>
         hydrateChapterSectionDocAsync(d.id, d.data() as Record<string, unknown>, {
           classId: params.classId,
           boardId: params.boardId,
@@ -1757,7 +1830,7 @@ export async function fetchCloudBoardSections(params: {
 
 /**
  * Real-time global subscription for saved/verified learning sections of a class & board.
- * Bounded to 300 docs for quota efficiency and pauses gracefully if daily quota is reached.
+ * Bounded to 500 docs for quota efficiency and pauses gracefully if daily quota is reached.
  */
 export function subscribeCloudBoardSections(
   params: {
@@ -1772,7 +1845,7 @@ export function subscribeCloudBoardSections(
   const q = query(
     collection(db, 'subjectChapterSections'),
     where('status', 'in', ['SAVED', 'VERIFIED', 'NEEDS_REVIEW']),
-    limit(300)
+    limit(500)
   );
   return onSnapshot(
     q,
@@ -1865,10 +1938,14 @@ export function subscribeCloudChapterSections(
 
 export async function syncCloudChapterSection(
   user: User,
-  section: ChapterSectionRecord
+  section: ChapterSectionRecord,
+  options?: { isBackgroundSync?: boolean }
 ): Promise<boolean> {
   if (isFirestoreQuotaPaused()) return false;
-  if (!user || !user.emailVerified || !section?.content?.trim()) return false;
+  if (options?.isBackgroundSync && isBackgroundFirestoreSyncBudgetExhausted()) {
+    return false;
+  }
+  if (!user || !user.emailVerified || !isMeaningfulV3SectionContent(section?.content)) return false;
   if (!section.id?.startsWith('v3__') || !section.content.includes(SQ_V3_START)) {
     return false;
   }
@@ -1943,6 +2020,7 @@ export async function syncCloudChapterSection(
         createdAt: serverTimestamp(),
         ...sharedFields,
       });
+      recordBackgroundFirestoreWriteBytes(measureUtf8Bytes(safeContent) + 512);
       return true;
     }
 
@@ -1951,9 +2029,14 @@ export async function syncCloudChapterSection(
     const isContributor = existing.contributorId === uid;
     const existingContent = typeof existing.content === 'string' ? existing.content : '';
     const existingWasCorrupted = !existingContent.includes(SQ_V3_END);
+    const existingWasGzip = existingContent.includes('"kind":"gzip_b64"');
+    const incomingIsPlain = !safeContent.includes('"kind":"gzip_b64"');
     const existingHasAscii = Boolean(existingContent && containsAsciiDiagram(existingContent));
     const incomingIsSvgClean = !containsAsciiDiagram(section.content);
-    const isUpgrade = existingWasCorrupted || (existingHasAscii && incomingIsSvgClean);
+    const isUpgrade =
+      existingWasCorrupted ||
+      (existingHasAscii && incomingIsSvgClean) ||
+      (existingWasGzip && incomingIsPlain);
 
     // Never downgrade a clean SVG cloud section back to legacy ASCII art
     if (!existingWasCorrupted && !existingHasAscii && !incomingIsSvgClean) {
@@ -1983,6 +2066,7 @@ export async function syncCloudChapterSection(
         ? Math.max(existingVer + 1, sharedFields.version)
         : Math.max(existingVer, sharedFields.version),
     });
+    recordBackgroundFirestoreWriteBytes(measureUtf8Bytes(safeContent) + 512);
     return true;
   } catch (err) {
     if (isFirestoreQuotaExceededError(err)) {

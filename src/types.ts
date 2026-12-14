@@ -577,9 +577,26 @@ export interface SubjectChapterQuizOptions {
   userName?: string | null;
 }
 
+export interface SubjectsAutopilotDailyBudget {
+  dayKey: string;
+  usedChapters: number;
+  halfLimitChapters: number;
+  usedRequests: number;
+  halfLimitRequests: number;
+  nextRefreshAt: string;
+}
+
 export interface SubjectsAutopilotStatus {
   enabled: boolean;
-  state: 'idle' | 'running' | 'cooling_down' | 'completed' | 'paused' | 'no_api_key';
+  state:
+    | 'idle'
+    | 'running'
+    | 'cooling_down'
+    | 'limit_reached'
+    | 'error_paused'
+    | 'completed'
+    | 'paused'
+    | 'no_api_key';
   priorityBoardId: BoardId;
   priorityClassId: string;
   totalQueuedSections: number;
@@ -610,6 +627,7 @@ export interface SubjectsAutopilotStatus {
   lastMessage: string;
   seedExportedCount: number;
   seedExportedAt: string | null;
+  dailyBudget?: SubjectsAutopilotDailyBudget | null;
 }
 
 export * from './types/subjectsV3';

@@ -25,7 +25,11 @@ import {
 } from '../data/subjectsSyllabus';
 import { computeSpacedRepetition, evaluateCbtQuiz } from '../utils/quizLogic';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
-import { isV3SectionRecord, SUBJECTS_SCHEMA_VERSION } from '../types/subjectsV3';
+import {
+  isMeaningfulV3SectionContent,
+  isV3SectionRecord,
+  SUBJECTS_SCHEMA_VERSION,
+} from '../types/subjectsV3';
 
 const LEGACY_OFFLINE_DB_KEY = 'studyquiz_offline_db_v1';
 const USER_OFFLINE_DB_PREFIX = 'studyquiz_offline_db_u_';
@@ -877,14 +881,14 @@ export const localOfflineStore = {
     let saved = 0;
     const toPersistIdb: ChapterSectionRecord[] = [];
     for (const sec of sections) {
-      if (!sec || !sec.id || typeof sec.content !== 'string' || sec.content.trim().length < 20) {
+      if (!sec || !sec.id || !isMeaningfulV3SectionContent(sec.content)) {
         continue;
       }
       if (!isV3SectionRecord(sec)) {
         continue;
       }
       const existing = memoryChapterSections.get(sec.id);
-      if (existing && existing.content.trim().length >= 20) {
+      if (existing && isMeaningfulV3SectionContent(existing.content)) {
         const existingHasAscii = containsAsciiDiagram(existing.content);
         const incomingHasAscii = containsAsciiDiagram(sec.content);
         if (!existingHasAscii && incomingHasAscii) continue;
@@ -918,7 +922,7 @@ export const localOfflineStore = {
   }): ChapterSectionRecord[] {
     const out: ChapterSectionRecord[] = [];
     for (const sec of memoryChapterSections.values()) {
-      if (!sec || !sec.content || sec.content.trim().length < 20) continue;
+      if (!sec || !isMeaningfulV3SectionContent(sec.content)) continue;
       if (filter?.boardId && sec.boardId !== filter.boardId) continue;
       if (filter?.classId && sec.classId !== filter.classId) continue;
       out.push(sec);
@@ -944,7 +948,7 @@ export const localOfflineStore = {
         sectionType: secType,
       });
       const hit = this.getCachedChapterSection(secId);
-      if (hit && hit.content.trim().length >= 20) {
+      if (hit && isMeaningfulV3SectionContent(hit.content)) {
         out[secType] = hit;
       }
     }
@@ -1017,7 +1021,7 @@ export const localOfflineStore = {
         sectionType: secType,
       });
       const existing = cachedSections[secType];
-      if (existing && existing.content.trim().length >= 20) {
+      if (existing && isMeaningfulV3SectionContent(existing.content)) {
         sections[secType] = existing;
         savedSections += 1;
         if (existing.status === 'VERIFIED') {
@@ -1165,7 +1169,7 @@ export const localOfflineStore = {
               sectionType: secType,
             });
             const hit = memoryChapterSections.get(secId);
-            if (hit && hit.content.trim().length >= 20) {
+            if (hit && isMeaningfulV3SectionContent(hit.content)) {
               savedSections += 1;
               if (hit.status === 'VERIFIED') {
                 verifiedSections += 1;
@@ -1238,13 +1242,20 @@ export const localOfflineStore = {
   },
 
   async ensureSeedHydrated(): Promise<number> {
-    if (memoryChapterSections.size >= 400) {
+    if (seedHydratedThisSession && memoryChapterSections.size > 0) {
       return memoryChapterSections.size;
     }
     if (!seedHydrationPromise) {
-      seedHydrationPromise = this.hydrateSubjectsSeedFromPublicJson().finally(() => {
-        seedHydrationPromise = null;
-      });
+      seedHydrationPromise = this.hydrateSubjectsSeedFromPublicJson()
+        .then((count) => {
+          if (count > 0) {
+            seedHydratedThisSession = true;
+          }
+          return count;
+        })
+        .finally(() => {
+          seedHydrationPromise = null;
+        });
     }
     return seedHydrationPromise;
   },
@@ -1260,29 +1271,64 @@ export const localOfflineStore = {
       return this.saveCachedChapterSections(sections);
     };
 
-    try {
-      const resp = await fetch('/subjects-seed.json', { cache: 'no-cache' });
-      if (resp.ok) {
-        const parsed = await resp.json().catch(() => null);
-        mergeSeedPayload(parsed);
+    const fetchGzipOrJsonSeed = async (gzUrl: string, jsonUrl: string): Promise<boolean> => {
+      try {
+        const gzResp = await fetch(gzUrl, { cache: 'no-cache' });
+        if (gzResp.ok) {
+          const buf = await gzResp.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          const isGzipMagic = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+          let text = '';
+          if (isGzipMagic) {
+            if (typeof DecompressionStream !== 'undefined') {
+              const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+              text = await new Response(stream).text();
+            }
+          } else if (bytes.length > 0) {
+            // Server/CDN already set Content-Encoding: gzip so browser transparently decompressed it
+            text = new TextDecoder('utf-8').decode(bytes);
+          }
+          if (text) {
+            const parsed = JSON.parse(text);
+            if (mergeSeedPayload(parsed) > 0) {
+              return true;
+            }
+          }
+        }
+      } catch {
+        // Fall back to plain JSON seed if .gz isn't available yet
       }
-    } catch {
-      // Continue to remote seed check if needed
-    }
+      try {
+        const resp = await fetch(jsonUrl, { cache: 'no-cache' });
+        if (resp.ok) {
+          const parsed = await resp.json().catch(() => null);
+          if (mergeSeedPayload(parsed) > 0) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore network errors
+      }
+      return false;
+    };
 
-    // Also non-blockingly check latest GitHub raw seed in background for installed APKs
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      void fetch(
-        'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json',
-        { cache: 'no-cache' }
-      )
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          mergeSeedPayload(data);
-        })
-        .catch(() => {
-          // Non-blocking remote seed check
-        });
+    const localSeedLoaded = await fetchGzipOrJsonSeed('/subjects-seed.json.gz', '/subjects-seed.json');
+
+    const isNativeCapacitor =
+      typeof window !== 'undefined' &&
+      (window.location?.protocol === 'capacitor:' ||
+        Boolean(
+          (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()
+        ));
+
+    // Only check GitHub raw compact seed if bundled seed wasn't found or when running in an installed APK
+    if ((!localSeedLoaded || isNativeCapacitor) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      void fetchGzipOrJsonSeed(
+        'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json.gz',
+        'https://raw.githubusercontent.com/ashish7-sys/Smart-Study-Quiz-Ai/main/public/subjects-seed.json'
+      ).catch(() => {
+        // Non-blocking remote seed check
+      });
     }
 
     return memoryChapterSections.size;
@@ -1292,6 +1338,7 @@ export const localOfflineStore = {
 const memoryChapterSections = new Map<string, ChapterSectionRecord>();
 const memoryChapterBundles = new Map<string, ChapterLearningBundle>();
 let seedHydrationPromise: Promise<number> | null = null;
+let seedHydratedThisSession = false;
 let legacyMigrated = false;
 let idbLoaded = false;
 
@@ -1380,7 +1427,7 @@ async function loadSectionsFromIndexedDbIntoMemory(): Promise<void> {
       req.onsuccess = () => {
         const items = Array.isArray(req.result) ? (req.result as ChapterSectionRecord[]) : [];
         for (const item of items) {
-          if (isV3SectionRecord(item)) {
+          if (isV3SectionRecord(item) && isMeaningfulV3SectionContent(item.content)) {
             if (!memoryChapterSections.has(item.id)) {
               memoryChapterSections.set(item.id, item);
             }

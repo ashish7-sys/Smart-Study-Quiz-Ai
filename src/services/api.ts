@@ -3053,21 +3053,51 @@ export const api = {
     await localOfflineStore.ensureSeedHydrated();
     const localStatus = localOfflineStore.getLocalAutopilotStatus('bseb', 'class-10');
     if (!canReachExpressBackend()) return localStatus;
-    try {
-      const res = await fetchJsonWithTimeout<
-        import('../types').SubjectsAutopilotStatus & {
-          status?: import('../types').SubjectsAutopilotStatus;
+    for (const candidateBase of getCandidateApiBaseUrls()) {
+      try {
+        const res = await fetchJsonWithTimeout<
+          import('../types').SubjectsAutopilotStatus & {
+            status?: import('../types').SubjectsAutopilotStatus;
+          }
+        >('/api/subjects/autopilot/status', { method: 'GET' }, 10_000, candidateBase);
+        const remoteStatus =
+          res && typeof res.state === 'string' ? res : (res?.status ?? null);
+        if (remoteStatus) {
+          const mergedCompleted = Math.max(
+            remoteStatus.completedSections,
+            localStatus.completedSections
+          );
+          const mergedPriorityCompleted = Math.max(
+            remoteStatus.priorityBoardCompleted,
+            localStatus.priorityBoardCompleted
+          );
+          const totalQueued = Math.max(
+            remoteStatus.totalQueuedSections,
+            localStatus.totalQueuedSections,
+            mergedCompleted
+          );
+          const priorityTotal = Math.max(
+            remoteStatus.priorityBoardTotal,
+            localStatus.priorityBoardTotal
+          );
+          return {
+            ...remoteStatus,
+            completedSections: mergedCompleted,
+            priorityBoardCompleted: mergedPriorityCompleted,
+            totalQueuedSections: totalQueued,
+            priorityBoardTotal: priorityTotal,
+            remainingSections: Math.max(0, totalQueued - mergedCompleted),
+            completionPercent:
+              totalQueued > 0 ? Math.round((mergedCompleted / totalQueued) * 100) : 0,
+            priorityBoardPercent:
+              priorityTotal > 0 ? Math.round((mergedPriorityCompleted / priorityTotal) * 100) : 0,
+          };
         }
-      >('/api/subjects/autopilot/status', { method: 'GET' }, 10_000);
-      const remoteStatus =
-        res && typeof res.state === 'string' ? res : (res?.status ?? null);
-      if (remoteStatus && remoteStatus.completedSections >= localStatus.completedSections) {
-        return remoteStatus;
+      } catch {
+        // Try next candidate backend URL (e.g. if Render is on an older deploy)
       }
-      return localStatus;
-    } catch {
-      return localStatus;
     }
+    return localStatus;
   },
 
   async startSubjectsAutopilot(): Promise<import('../types').SubjectsAutopilotStatus | null> {
@@ -3095,27 +3125,31 @@ export const api = {
     sections: import('../types').ChapterSectionRecord[];
   }> {
     if (!canReachExpressBackend()) return { totalReturned: 0, sections: [] };
-    try {
-      const qs = new URLSearchParams();
-      if (params?.boardId) qs.set('boardId', params.boardId);
-      if (params?.classId) qs.set('classId', params.classId);
-      if (params?.sinceUpdatedAt) qs.set('sinceUpdatedAt', params.sinceUpdatedAt);
-      if (params?.limit) qs.set('limit', String(params.limit));
-      const suffix = qs.toString() ? `?${qs.toString()}` : '';
-      const res = await fetchJsonWithTimeout<{
-        totalReturned: number;
-        sections: import('../types').ChapterSectionRecord[];
-      }>(`/api/subjects/library-snapshot${suffix}`, { method: 'GET' }, 15_000);
-      if (Array.isArray(res.sections) && res.sections.length > 0) {
-        localOfflineStore.saveCachedChapterSections(res.sections);
+    const qs = new URLSearchParams();
+    if (params?.boardId) qs.set('boardId', params.boardId);
+    if (params?.classId) qs.set('classId', params.classId);
+    if (params?.sinceUpdatedAt) qs.set('sinceUpdatedAt', params.sinceUpdatedAt);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+
+    for (const candidateBase of getCandidateApiBaseUrls()) {
+      try {
+        const res = await fetchJsonWithTimeout<{
+          totalReturned: number;
+          sections: import('../types').ChapterSectionRecord[];
+        }>(`/api/subjects/library-snapshot${suffix}`, { method: 'GET' }, 40_000, candidateBase);
+        if (Array.isArray(res.sections) && res.sections.length > 0) {
+          localOfflineStore.saveCachedChapterSections(res.sections);
+          return {
+            totalReturned: res.totalReturned ?? res.sections.length,
+            sections: res.sections,
+          };
+        }
+      } catch {
+        // Try next candidate backend URL
       }
-      return {
-        totalReturned: res.totalReturned ?? 0,
-        sections: Array.isArray(res.sections) ? res.sections : [],
-      };
-    } catch {
-      return { totalReturned: 0, sections: [] };
     }
+    return { totalReturned: 0, sections: [] };
   },
 
   async listServerSharedQuizzes(): Promise<QuizFile[]> {
@@ -3175,21 +3209,27 @@ export const api = {
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
     if (!canReachExpressBackend()) return null;
-    try {
-      const res = await fetchJsonWithTimeout<{
-        solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
-      }>(
-        '/api/whiteboard/prepare-solution',
-        {
-          method: 'POST',
-          body: JSON.stringify(params),
-        },
-        28_000
-      );
-      return res.solution ?? null;
-    } catch {
-      return null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetchJsonWithTimeout<{
+          solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
+        }>(
+          '/api/whiteboard/prepare-solution',
+          {
+            method: 'POST',
+            body: JSON.stringify(params),
+          },
+          42_000
+        );
+        if (res.solution) return res.solution;
+      } catch {
+        // Retry once after brief backoff to absorb Cloud Run / Render cold starts
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
     }
+    return null;
   },
 
   async generateWhiteboardFallback(params: {
@@ -3198,21 +3238,27 @@ export const api = {
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').WhiteboardFallbackLesson | null> {
     if (!canReachExpressBackend()) return null;
-    try {
-      const res = await fetchJsonWithTimeout<{
-        lesson?: import('../types/whiteboardTutor').WhiteboardFallbackLesson;
-      }>(
-        '/api/whiteboard-fallback',
-        {
-          method: 'POST',
-          body: JSON.stringify(params),
-        },
-        32_000
-      );
-      return res.lesson ?? null;
-    } catch {
-      return null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetchJsonWithTimeout<{
+          lesson?: import('../types/whiteboardTutor').WhiteboardFallbackLesson;
+        }>(
+          '/api/whiteboard-fallback',
+          {
+            method: 'POST',
+            body: JSON.stringify(params),
+          },
+          45_000
+        );
+        if (res.lesson) return res.lesson;
+      } catch {
+        // Retry once after brief backoff
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
     }
+    return null;
   },
 };
 

@@ -147,7 +147,7 @@ service cloud.firestore {
           data.sectionType == 'less_important_recognisable' ||
           data.sectionType == 'short_notes_quick_revision'
         )
-        && data.content is string && data.content.size() >= 1 && data.content.size() <= 180000
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 750000
         && data.sourceReferences is list
         && data.sourceReferences.size() <= 10
         && (data.sourceReferences.size() == 0 || data.sourceReferences[0] is string)

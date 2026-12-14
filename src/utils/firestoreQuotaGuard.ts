@@ -346,3 +346,215 @@ export function didChapterSectionChange(
   }
   return true;
 }
+
+/**
+ * Returns the current Pacific calendar day key (YYYY-MM-DD in America/Los_Angeles),
+ * matching Google Cloud / Firestore & Gemini daily free-tier quota resets.
+ */
+export function getPacificDayKey(nowMs: number = Date.now()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(nowMs));
+    const y = parts.find((p) => p.type === 'year')?.value || '2026';
+    const m = parts.find((p) => p.type === 'month')?.value || '01';
+    const d = parts.find((p) => p.type === 'day')?.value || '01';
+    return `${y}-${m}-${d}`;
+  } catch {
+    return new Date(nowMs).toISOString().slice(0, 10);
+  }
+}
+
+export const FIRESTORE_FREE_DAILY_WRITE_KIB = 40_000;
+/** Background chapter cloud-sync stops at 50% (20,000 KiB/day) so the other 50% stays free for normal app use. */
+export const BACKGROUND_SYNC_HALF_DAILY_WRITE_KIB = 20_000;
+export const BACKGROUND_SYNC_BUDGET_STORAGE_KEY = 'sq_bg_firestore_write_kib_v1';
+
+export interface BackgroundFirestoreSyncBudget {
+  dayKey: string;
+  usedKib: number;
+  halfLimitKib: number;
+  remainingKib: number;
+  exhausted: boolean;
+  nextRefreshMs: number;
+}
+
+let memoryBgWriteDayKey = '';
+let memoryBgWriteUsedKib = 0;
+
+function readBgWriteUsage(dayKey: string): number {
+  if (memoryBgWriteDayKey === dayKey) {
+    return memoryBgWriteUsedKib;
+  }
+  const storage = getSafeLocalStorage();
+  if (storage) {
+    try {
+      const raw = storage.getItem(BACKGROUND_SYNC_BUDGET_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { dayKey?: unknown; usedKib?: unknown } | null;
+        if (parsed?.dayKey === dayKey && typeof parsed.usedKib === 'number' && parsed.usedKib >= 0) {
+          memoryBgWriteDayKey = dayKey;
+          memoryBgWriteUsedKib = parsed.usedKib;
+          return memoryBgWriteUsedKib;
+        }
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+  }
+  memoryBgWriteDayKey = dayKey;
+  memoryBgWriteUsedKib = 0;
+  return 0;
+}
+
+export function getBackgroundFirestoreSyncBudget(
+  nowMs: number = Date.now(),
+  halfLimitKib: number = BACKGROUND_SYNC_HALF_DAILY_WRITE_KIB
+): BackgroundFirestoreSyncBudget {
+  const dayKey = getPacificDayKey(nowMs);
+  const usedKib = readBgWriteUsage(dayKey);
+  const remainingKib = Math.max(0, halfLimitKib - usedKib);
+  return {
+    dayKey,
+    usedKib,
+    halfLimitKib,
+    remainingKib,
+    exhausted: usedKib >= halfLimitKib,
+    nextRefreshMs: computeNextPacificMidnightMs(nowMs),
+  };
+}
+
+export function recordBackgroundFirestoreWriteBytes(
+  bytesWritten: number,
+  nowMs: number = Date.now(),
+  halfLimitKib: number = BACKGROUND_SYNC_HALF_DAILY_WRITE_KIB
+): BackgroundFirestoreSyncBudget {
+  const dayKey = getPacificDayKey(nowMs);
+  const currentKib = readBgWriteUsage(dayKey);
+  // Firestore bills 1 write unit per 1 KiB (rounded up, minimum 1 KiB + 1 KiB index overhead)
+  const billedKib = Math.max(2, Math.ceil(Math.max(0, bytesWritten) / 1024) + 1);
+  const nextUsedKib = currentKib + billedKib;
+  memoryBgWriteDayKey = dayKey;
+  memoryBgWriteUsedKib = nextUsedKib;
+  try {
+    getSafeLocalStorage()?.setItem(
+      BACKGROUND_SYNC_BUDGET_STORAGE_KEY,
+      JSON.stringify({ dayKey, usedKib: nextUsedKib })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+  return getBackgroundFirestoreSyncBudget(nowMs, halfLimitKib);
+}
+
+export function isBackgroundFirestoreSyncBudgetExhausted(
+  nowMs: number = Date.now(),
+  halfLimitKib: number = BACKGROUND_SYNC_HALF_DAILY_WRITE_KIB
+): boolean {
+  return isFirestoreQuotaPaused(nowMs) || getBackgroundFirestoreSyncBudget(nowMs, halfLimitKib).exhausted;
+}
+
+export function resetBackgroundFirestoreSyncBudget(): void {
+  memoryBgWriteDayKey = '';
+  memoryBgWriteUsedKib = 0;
+  try {
+    getSafeLocalStorage()?.removeItem(BACKGROUND_SYNC_BUDGET_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export type AutopilotBannerTone = 'emerald' | 'cyan' | 'amber' | 'rose' | 'slate';
+
+export interface AutopilotStatusPresentation {
+  label: string;
+  tone: AutopilotBannerTone;
+  pulse: boolean;
+  subtitle: string;
+}
+
+/**
+ * Pure honest status presentation for the Subjects autopilot banner:
+ * - Shows "AI IS GENERATING" ONLY when state === 'running'
+ * - Shows "WAITING FOR LIMIT TO REFRESH" when paused at 50% daily budget or cooling down
+ * - Shows "ERROR WHEN GENERATING • PAUSED" when halted by an error or missing API key
+ */
+export function getAutopilotStatusPresentation(status: {
+  state: string;
+  currentTask?: {
+    classLabel: string;
+    subjectName: string;
+    chapterNumber: number;
+    chapterName: string;
+  } | null;
+  lastMessage?: string;
+  dailyBudget?: {
+    usedChapters: number;
+    halfLimitChapters: number;
+    usedRequests: number;
+    halfLimitRequests: number;
+    nextRefreshAt?: string | null;
+  } | null;
+}): AutopilotStatusPresentation {
+  if (status.state === 'completed') {
+    return {
+      label: 'ALL CHAPTERS READY',
+      tone: 'emerald',
+      pulse: false,
+      subtitle: status.lastMessage || 'All syllabus chapters are generated and synced across devices.',
+    };
+  }
+
+  if (status.state === 'running') {
+    return {
+      label: 'AI IS GENERATING',
+      tone: 'cyan',
+      pulse: true,
+      subtitle: status.currentTask
+        ? `Now preparing: ${status.currentTask.classLabel} · ${status.currentTask.subjectName} · Ch ${status.currentTask.chapterNumber}: ${status.currentTask.chapterName}`
+        : status.lastMessage || 'Generating chapter notes & diagrams live...',
+    };
+  }
+
+  if (status.state === 'limit_reached' || status.state === 'cooling_down') {
+    const budgetHint = status.dailyBudget
+      ? `Half daily budget used (${status.dailyBudget.usedChapters}/${status.dailyBudget.halfLimitChapters} chapters · 50% reserved for normal app use). Auto-resumes on daily refresh.`
+      : 'Half daily limit used (50% reserved for normal app use). Auto-resumes when daily limit refreshes.';
+    return {
+      label: 'WAITING FOR LIMIT TO REFRESH',
+      tone: 'amber',
+      pulse: false,
+      subtitle: status.lastMessage || budgetHint,
+    };
+  }
+
+  if (status.state === 'error_paused' || status.state === 'no_api_key') {
+    return {
+      label: 'ERROR WHEN GENERATING • PAUSED',
+      tone: 'rose',
+      pulse: false,
+      subtitle:
+        status.lastMessage || 'Background generation paused after an error. Will auto-retry once resolved.',
+    };
+  }
+
+  if (status.state === 'paused') {
+    return {
+      label: 'GENERATION PAUSED',
+      tone: 'slate',
+      pulse: false,
+      subtitle: status.lastMessage || 'Background generation is currently paused.',
+    };
+  }
+
+  return {
+    label: 'LIBRARY SYNCED • IDLE',
+    tone: 'slate',
+    pulse: false,
+    subtitle: status.lastMessage || 'Synced chapters are ready to read offline & across devices.',
+  };
+}
+
