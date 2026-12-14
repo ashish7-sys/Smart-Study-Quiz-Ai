@@ -1,4 +1,6 @@
+import { Type, type FunctionDeclaration } from '@google/genai';
 import { getGeminiClient } from './gemini.ts';
+import { runLiveOneShotTool } from './liveOneShotHelper.ts';
 import {
   isJeeAdvancedTrack,
   isJeeBilingualTrack,
@@ -37,21 +39,23 @@ const V3_AI_CHAT_GLOW_AND_LIGHT_SVG_DIRECTIVE = [
 
 // High-Throughput Multi-Model Pool for Continuous Autonomous Generation
 const FREE_PASS_MODELS = [
-  process.env.FREE_MODEL_PASS_1 || 'gemini-2.5-flash',          // Pass 1: Deep Master Content
-  process.env.FREE_MODEL_PASS_2 || 'gemini-3-flash-preview',    // Pass 2: Structured Splitter & SVGs
-  process.env.FREE_MODEL_PASS_3 || 'gemini-2.5-flash',          // Pass 3: Subjective + Instant MCQs
-  process.env.FREE_MODEL_PASS_4 || 'gemini-3.1-flash-lite-preview', // Pass 4: Strict QA & Proofread
+  process.env.FREE_MODEL_PASS_1 || 'gemini-3.5-flash-lite', // Pass 1: Deep Master Content (500 RPD)
+  process.env.FREE_MODEL_PASS_2 || 'gemini-3.1-flash-lite', // Pass 2: Structured Splitter & SVGs (500 RPD)
+  process.env.FREE_MODEL_PASS_3 || 'gemini-3.5-flash-lite', // Pass 3: Subjective + Instant MCQs (500 RPD)
+  process.env.FREE_MODEL_PASS_4 || 'gemini-3.1-flash-lite', // Pass 4: Strict QA & Proofread (500 RPD)
 ] as const;
 
 const FREE_TIER_FALLBACK_CHAIN = [
-  'gemini-2.5-flash',
-  'gemini-3-flash-preview',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-2.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
+] as const;
+
+const LIVE_OVERFLOW_MODELS = [
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+  'models/gemini-2.5-flash-native-audio-latest',
 ] as const;
 
 const INTER_PASS_DELAY_MS = 800;
@@ -214,7 +218,7 @@ async function callFreeTierModelJson<T>(
   maxRetries = 2
 ): Promise<{ data: T; modelUsed: string }> {
   const ai = getGeminiClient();
-  const primaryModel = FREE_PASS_MODELS[passIndex] || 'gemini-2.5-flash';
+  const primaryModel = FREE_PASS_MODELS[passIndex] || 'gemini-3.5-flash-lite';
   const allCandidates = Array.from(new Set([primaryModel, ...FREE_TIER_FALLBACK_CHAIN]));
   const now = Date.now();
   const activeCandidates = allCandidates.filter(
@@ -223,6 +227,7 @@ async function callFreeTierModelJson<T>(
   const modelsToTry = activeCandidates.length > 0 ? activeCandidates : allCandidates;
 
   let lastErr: unknown = null;
+  let sawRateLimitOrQuota = false;
 
   for (const modelName of modelsToTry) {
     for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
@@ -254,6 +259,7 @@ async function callFreeTierModelJson<T>(
           break; // Immediately move to next model in pool
         }
         if (is429) {
+          sawRateLimitOrQuota = true;
           pipelineModelCooldownUntil.set(modelName, Date.now() + 45_000);
           console.warn(
             `[SubjectsV3] Pass ${passIndex + 1} (${modelName}) hit 429; switching immediately to next model in pool.`
@@ -266,6 +272,48 @@ async function callFreeTierModelJson<T>(
         }
         break; // Move to next fallback model
       }
+    }
+  }
+
+  // Automatic Live One-Shot high-TPM overflow fallback (Unlimited RPM & 1M TPM) whenever REST models hit 429/quota
+  if (sawRateLimitOrQuota) {
+    try {
+      const jsonTool: FunctionDeclaration = {
+        name: 'submit_curriculum_json',
+        description: 'Submit the exact complete JSON response string for this curriculum pass.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            jsonText: {
+              type: Type.STRING,
+              description: 'Valid JSON object string matching the requested schema.',
+            },
+          },
+          required: ['jsonText'],
+        },
+      };
+
+      const { data: toolData, modelUsed } = await runLiveOneShotTool<{ jsonText?: string }>({
+        systemInstruction: `${systemInstruction}\n\nCRITICAL: Immediately invoke \`submit_curriculum_json\` with \`jsonText\` set to the complete valid JSON string. Do not speak.`,
+        userPrompt: prompt,
+        toolDeclaration: jsonTool,
+        models: LIVE_OVERFLOW_MODELS,
+        timeoutMs: 28_000,
+      });
+
+      const rawJson = String(toolData?.jsonText || '').trim();
+      if (rawJson.length > 10) {
+        return {
+          data: safeParseGeminiJson<T>(rawJson),
+          modelUsed: modelUsed.replace(/^models\//, ''),
+        };
+      }
+    } catch (liveErr) {
+      console.warn(
+        `[SubjectsV3] Pass ${passIndex + 1} Live One-Shot overflow fallback failed:`,
+        liveErr instanceof Error ? liveErr.message : String(liveErr)
+      );
+      lastErr = liveErr;
     }
   }
 

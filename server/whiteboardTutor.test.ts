@@ -3,10 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateWhiteboardAutoTrigger } from '../src/types/whiteboardTutor.ts';
+import { ThinkingLevel } from '@google/genai';
 import {
   WHITEBOARD_LIVE_MODELS,
+  WHITEBOARD_STEPS_LIVE_MODELS,
+  WHITEBOARD_VISION_OCR_MODELS,
+  buildLiveThinkingConfig,
   normalizeToolCallToDrawCommand,
 } from './whiteboardLiveTutor.ts';
+import {
+  buildAdaptivePedagogyInstruction,
+  detectStudentDepthMode,
+  isRepeatConfusionSignal,
+} from './tutorPedagogyEngine.ts';
+import { VoicePacedBoardQueue, type QueuedBoardAction } from '../src/utils/whiteboardActionQueue.ts';
 import { streamFastStudyChat } from './geminiStream.ts';
 import {
   autoHighlightQuestionForBoard,
@@ -14,13 +24,31 @@ import {
 } from '../src/components/WhiteboardMathText.tsx';
 import { buildFocusAnnotationPath } from '../src/components/WhiteboardTutorCanvas.tsx';
 
-test('WHITEBOARD_LIVE_MODELS maintains strict 4-model Gemini Live fallback order', () => {
+import { isDeviceAssistantPopup } from '../src/utils/assistantMode.ts';
+
+test('Smartboard maintains separate dedicated Live Solution, One-Shot Steps Live, and Vision OCR fallback chains', () => {
   assert.deepEqual(WHITEBOARD_LIVE_MODELS, [
     'models/gemini-4-live',
     'models/gemini-3.8-live',
     'models/gemini-3.8-live-extended-thinking',
     'models/gemini-3.1-flash-live-preview',
+    'models/gemini-2.5-flash-native-audio-preview-12-2025',
+    'models/gemini-2.5-flash-native-audio-latest',
   ]);
+  assert.deepEqual(WHITEBOARD_STEPS_LIVE_MODELS, [
+    'models/gemini-2.5-flash-native-audio-preview-12-2025',
+    'models/gemini-3.8-live',
+    'models/gemini-4-live',
+    'models/gemini-3.1-flash-live-preview',
+    'models/gemini-2.5-flash-native-audio-latest',
+  ]);
+  assert.equal(WHITEBOARD_VISION_OCR_MODELS[0], 'gemini-3.5-flash-lite');
+  assert.equal(WHITEBOARD_VISION_OCR_MODELS[1], 'gemini-3.1-flash-lite');
+
+  assert.equal(isDeviceAssistantPopup({ search: '?assistant=1' }), true);
+  assert.equal(isDeviceAssistantPopup({ search: '?overlay=1' }), true);
+  assert.equal(isDeviceAssistantPopup({ pathname: '/assistant' }), true);
+  assert.equal(isDeviceAssistantPopup({ search: '' }), false);
 });
 
 test('evaluateWhiteboardAutoTrigger opens whenever toggle is ON', () => {
@@ -84,7 +112,7 @@ test('evaluateWhiteboardAutoTrigger escalates on repeated confusion / 2nd+ retry
   assert.equal(strongConfusion.reason, 'repeated_confusion');
 });
 
-test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive when images are attached, and 0 for text-only', async () => {
+test('streamFastStudyChat uses ThinkingLevel.LOW and Deep Vision directive when images are attached, and MINIMAL for text-only', async () => {
   const capturedConfigs: Array<Record<string, unknown>> = [];
 
   const mockAi = {
@@ -99,7 +127,7 @@ test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive whe
     },
   };
 
-  // 1. Text-only call -> thinkingBudget: 0, no Deep Vision directive
+  // 1. Text-only call -> ThinkingLevel.MINIMAL, no Deep Vision directive
   await streamFastStudyChat({
     messages: [{ role: 'user', text: 'Define acceleration' }],
     onChunk: () => {},
@@ -107,7 +135,7 @@ test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive whe
     baseBackoffMs: 1,
   });
 
-  // 2. Image call -> thinkingBudget: 1536, includes DEEP VISION INSPECTION DIRECTIVE
+  // 2. Image call -> ThinkingLevel.LOW, includes DEEP VISION INSPECTION DIRECTIVE
   await streamFastStudyChat({
     messages: [{ role: 'user', text: 'Solve this image question' }],
     images: [{ mimeType: 'image/jpeg', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB' }],
@@ -117,12 +145,12 @@ test('streamFastStudyChat uses thinkingBudget 1536 and Deep Vision directive whe
   });
 
   assert.equal(capturedConfigs.length, 2);
-  assert.deepEqual(capturedConfigs[0].thinkingConfig, { thinkingBudget: 0 });
+  assert.deepEqual(capturedConfigs[0].thinkingConfig, { thinkingLevel: ThinkingLevel.MINIMAL });
   assert.equal(
     String(capturedConfigs[0].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
     false
   );
-  assert.deepEqual(capturedConfigs[1].thinkingConfig, { thinkingBudget: 1536 });
+  assert.deepEqual(capturedConfigs[1].thinkingConfig, { thinkingLevel: ThinkingLevel.LOW });
   assert.equal(
     String(capturedConfigs[1].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
     true
@@ -172,6 +200,14 @@ test('Android HinataAssistActivity and android-native Java sources have no dupli
   assert.ok(
     actSrc.includes('sExplainWithDrawingEnabled = false;'),
     'Fresh pop-up launch & session reset must reset Explain Step by step with drawing toggle to OFF'
+  );
+  assert.ok(
+    actSrc.includes('https://localhost/?embedSmartboard=1#embedSmartboard=1'),
+    'Embedded pop-up Smartboard must load on Capacitor https://localhost origin to share app login session'
+  );
+  assert.ok(
+    actSrc.includes('serveLocalPublicAsset('),
+    'Embedded pop-up Smartboard must serve bundled APK assets locally so it never loads stale remote login gates'
   );
   assert.ok(pluginSrc.includes('public void requestInputFocus('), 'Missing requestInputFocus plugin method');
   assert.ok(pluginSrc.includes('openWhiteboard'), 'Missing openWhiteboard handoff payload');
@@ -402,5 +438,109 @@ test('WhiteboardTutorModal defers explanation recording until first explanation 
   assert.ok(src.includes('recordingStartedRef'), 'Must track whether explanation recording has begun');
   assert.ok(src.includes("msg.type === 'closed'"), 'Must handle upstream Gemini Live closed messages cleanly');
 });
+
+test('detectStudentDepthMode & buildAdaptivePedagogyInstruction adapt across Foundation, Board, and JEE levels', () => {
+  assert.equal(detectStudentDepthMode('Prove (a+b)^2 = a^2 + 2ab + b^2'), 'FOUNDATION_BEGINNER');
+  assert.equal(
+    detectStudentDepthMode('Explain Ohm law', 'bilkul basic se samjhao'),
+    'FOUNDATION_BEGINNER'
+  );
+  assert.equal(
+    detectStudentDepthMode('Solve quadratic equation x^2 - 5x + 6 = 0', 'samajh nahi aaya', 1),
+    'FOUNDATION_BEGINNER'
+  );
+  assert.equal(
+    detectStudentDepthMode('Evaluate JEE Advanced definite integration of sin(x)/(1+cos^2 x)'),
+    'ADVANCED_PRO'
+  );
+  assert.equal(
+    detectStudentDepthMode('Prove that root 3 is irrational for Class 10 board exam'),
+    'BOARD_STANDARD'
+  );
+
+  assert.equal(isRepeatConfusionSignal('phir se samjhao samajh nahi aaya'), true);
+  assert.equal(isRepeatConfusionSignal('Solve for x'), false);
+
+  assert.ok(buildAdaptivePedagogyInstruction('FOUNDATION_BEGINNER').includes('FOUNDATION_BEGINNER'));
+  assert.ok(buildAdaptivePedagogyInstruction('ADVANCED_PRO').includes('ADVANCED_PRO'));
+  assert.ok(buildAdaptivePedagogyInstruction('BOARD_STANDARD').includes('highlight_question_part'));
+});
+
+test('buildLiveThinkingConfig returns live-verified safe thinking parameters per Gemini Live model', () => {
+  assert.deepEqual(buildLiveThinkingConfig('models/gemini-4-live'), {
+    thinkingLevel: ThinkingLevel.MINIMAL,
+  });
+  assert.deepEqual(buildLiveThinkingConfig('models/gemini-3.1-flash-live-preview'), {
+    thinkingLevel: ThinkingLevel.MINIMAL,
+  });
+  assert.deepEqual(buildLiveThinkingConfig('models/gemini-2.5-flash-native-audio-preview-12-2025'), {
+    thinkingBudget: 0,
+  });
+  assert.deepEqual(buildLiveThinkingConfig('models/gemini-3.8-live-extended-thinking'), {
+    thinkingLevel: ThinkingLevel.LOW,
+  });
+  // Base gemini-3.8-live rejects both thinkingBudget and thinkingLevel with WebSocket 1007
+  assert.equal(buildLiveThinkingConfig('models/gemini-3.8-live'), undefined);
+});
+
+test('normalizeToolCallToDrawCommand normalizes highlight_question_part and draw_arrow cleanly', () => {
+  const qMark = normalizeToolCallToDrawCommand('highlight_question_part', {
+    targetText: '(a+b)²',
+    style: 'circle',
+    color: 'cyan',
+  });
+  assert.ok(qMark && qMark.type === 'highlight_question_part');
+  assert.equal(qMark.targetText, '(a+b)²');
+  assert.equal(qMark.style, 'circle');
+  assert.equal(qMark.color, '#38bdf8');
+
+  const arrow = normalizeToolCallToDrawCommand('draw_arrow', {
+    fromLabel: 'a',
+    toLabel: '(a+b)',
+    color: 'amber',
+  });
+  assert.ok(arrow && arrow.type === 'draw_arrow');
+  assert.equal(arrow.fromLabel, 'a');
+  assert.equal(arrow.toLabel, '(a+b)');
+  assert.equal(arrow.color, '#fbbf24');
+});
+
+test('VoicePacedBoardQueue paces sequential actions, preserves board on barge-in clear_board, and flushes cleanly', async () => {
+  const executed: QueuedBoardAction[] = [];
+  const queue = new VoicePacedBoardQueue((action) => executed.push(action), {
+    stepDelayMs: 40,
+    ignoreClearBoard: true,
+  });
+  queue.setAudioSpeaking(true);
+
+  queue.enqueue({ id: '1', type: 'write_board_line', payload: { text: 'Step 1' } });
+  queue.enqueue({ id: '2', type: 'highlight_question_part', payload: { targetText: '3' } });
+  queue.enqueue({ id: '3', type: 'clear_board', payload: {} });
+  queue.enqueue({ id: '4', type: 'draw_arrow', payload: { fromLabel: 'a', toLabel: 'b' } });
+
+  // Immediately after enqueue, nothing should have dumped synchronously
+  assert.equal(executed.length, 0);
+  // clear_board was ignored because ignoreClearBoard is true
+  assert.equal(queue.pendingCount, 3);
+
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepEqual(
+    executed.map((e) => e.id),
+    ['1', '2', '4']
+  );
+
+  // Flush drains synchronously when needed
+  queue.enqueue({ id: '5', type: 'write_board_line', payload: { text: 'Final' } });
+  queue.flush();
+  assert.equal(executed[executed.length - 1]?.id, '5');
+  queue.clear();
+});
+
+test('autoHighlightQuestionForBoard keeps parenthesized powers like (a+b)^2 intact without ^{{color:2}} corruption', () => {
+  const highlighted = autoHighlightQuestionForBoard('Prove (a+b)^2 = a^2 + 2ab + b^2 bilkul basic');
+  assert.equal(highlighted.includes('^{{'), false, `Corrupted superscript tag in: ${highlighted}`);
+  assert.ok(highlighted.includes('(a+b)^2'), `Expected intact (a+b)^2 in: ${highlighted}`);
+});
+
 
 

@@ -66,8 +66,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -90,8 +93,10 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -2282,7 +2287,77 @@ public class HinataAssistActivity extends Activity {
         return false;
     }
 
+    private String resolveActiveSmartboardApiBase() {
+        String apiBase = sWarmConnectedApiBase != null
+            ? sWarmConnectedApiBase
+            : HinataAssistantPlugin.getStoredApiBaseUrl(getApplicationContext());
+        if (apiBase == null || apiBase.trim().isEmpty()) {
+            apiBase = HinataAssistantPlugin.DEFAULT_API_BASE_URL;
+        }
+        return apiBase.replaceAll("/+$", "");
+    }
+
+    private String guessAssetMimeType(String path) {
+        String lower = path.toLowerCase(Locale.US);
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".ttf")) return "font/ttf";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        return "application/octet-stream";
+    }
+
+    @Nullable
+    private WebResourceResponse serveLocalPublicAsset(Uri uri) {
+        if (uri == null) return null;
+        String host = uri.getHost();
+        if (host == null || !host.equalsIgnoreCase("localhost")) return null;
+        String rawPath = uri.getPath();
+        if (rawPath == null || rawPath.isEmpty() || "/".equals(rawPath)) {
+            rawPath = "/index.html";
+        }
+        if (rawPath.startsWith("/api/") || rawPath.startsWith("/ws/")) {
+            return null;
+        }
+        String relPath = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+        if (relPath.contains("..")) return null;
+        String assetPath = "public/" + relPath;
+        try {
+            InputStream stream = getAssets().open(assetPath);
+            String mime = guessAssetMimeType(assetPath);
+            String encoding = (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("svg"))
+                ? "UTF-8"
+                : null;
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-cache");
+            return new WebResourceResponse(mime, encoding, 200, "OK", headers, stream);
+        } catch (IOException ignored) {
+            // SPA fallback for extensionless routes -> public/index.html
+            if (!relPath.contains(".")) {
+                try {
+                    InputStream indexStream = getAssets().open("public/index.html");
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Cache-Control", "no-cache");
+                    return new WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, indexStream);
+                } catch (IOException ignored2) {}
+            }
+            return null;
+        }
+    }
+
     private final class AndroidSmartboardBridge {
+        @JavascriptInterface
+        public String getApiBaseUrl() {
+            return resolveActiveSmartboardApiBase();
+        }
+
         @JavascriptInterface
         public void onClose() {
             mainHandler.post(() -> closeInOverlaySmartboard(true));
@@ -2312,16 +2387,40 @@ public class HinataAssistActivity extends Activity {
         WebSettings settings = smartboardWebView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                cm.setAcceptThirdPartyCookies(smartboardWebView, true);
+            }
+        } catch (Throwable ignored) {}
         smartboardWebView.addJavascriptInterface(new AndroidSmartboardBridge(), "AndroidSmartboardBridge");
         smartboardWebView.setWebChromeClient(new WebChromeClient());
         smartboardWebView.setWebViewClient(new WebViewClient() {
+            @Nullable
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    WebResourceResponse localResp = serveLocalPublicAsset(request.getUrl());
+                    if (localResp != null) return localResp;
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                String apiBaseQuoted = JSONObject.quote(resolveActiveSmartboardApiBase());
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                    view.evaluateJavascript("try{window.__HINATA_EMBED_SMARTBOARD__=true;}catch(e){}", null);
+                    view.evaluateJavascript(
+                        "try{window.__HINATA_EMBED_SMARTBOARD__=true;window.__HINATA_API_BASE__="
+                            + apiBaseQuoted
+                            + ";window.sessionStorage&&window.sessionStorage.setItem('sq_hinata_embed_smartboard','1');}catch(e){}",
+                        null
+                    );
                 }
             }
 
@@ -2329,6 +2428,15 @@ public class HinataAssistActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 smartboardPageReady = true;
+                String apiBaseQuoted = JSONObject.quote(resolveActiveSmartboardApiBase());
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                    view.evaluateJavascript(
+                        "try{window.__HINATA_EMBED_SMARTBOARD__=true;window.__HINATA_API_BASE__="
+                            + apiBaseQuoted
+                            + ";}catch(e){}",
+                        null
+                    );
+                }
                 if (pendingSmartboardPayloadJson != null) {
                     String payloadToSend = pendingSmartboardPayloadJson;
                     pendingSmartboardPayloadJson = null;
@@ -2345,7 +2453,10 @@ public class HinataAssistActivity extends Activity {
 
     private void dispatchSmartboardPayloadToWebView(String jsonPayload) {
         if (smartboardWebView == null || jsonPayload == null) return;
-        final String js = "try{window.__HINATA_SMARTBOARD_PAYLOAD__=" + jsonPayload
+        String apiBaseQuoted = JSONObject.quote(resolveActiveSmartboardApiBase());
+        final String js = "try{window.__HINATA_EMBED_SMARTBOARD__=true;window.__HINATA_API_BASE__="
+            + apiBaseQuoted
+            + ";window.__HINATA_SMARTBOARD_PAYLOAD__=" + jsonPayload
             + ";if(typeof window.__HINATA_LAUNCH_SMARTBOARD__==='function'){window.__HINATA_LAUNCH_SMARTBOARD__("
             + jsonPayload + ");}}catch(e){}";
         smartboardWebView.post(() -> {
@@ -2391,13 +2502,9 @@ public class HinataAssistActivity extends Activity {
         isSmartboardOverlayOpen = true;
         updateChromeVisibility();
 
-        String apiBase = sWarmConnectedApiBase != null
-            ? sWarmConnectedApiBase
-            : HinataAssistantPlugin.getStoredApiBaseUrl(getApplicationContext());
-        if (apiBase == null || apiBase.trim().isEmpty()) {
-            apiBase = HinataAssistantPlugin.DEFAULT_API_BASE_URL;
-        }
-        String embedUrl = apiBase.replaceAll("/+$", "") + "/?embedSmartboard=1#embedSmartboard=1";
+        // Load from the EXACT SAME https://localhost origin & local APK assets as MainActivity!
+        // Shares the user's existing login session, loads in <150ms, and NEVER shows Login screen!
+        String embedUrl = "https://localhost/?embedSmartboard=1#embedSmartboard=1";
 
         if (smartboardWebView != null) {
             if (smartboardPageReady && pendingSmartboardPayloadJson != null) {

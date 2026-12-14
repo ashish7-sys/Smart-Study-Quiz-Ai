@@ -164,16 +164,52 @@ if (typeof window !== 'undefined') {
   window.setTimeout(() => warmUpAiServerInBackground(), 600);
 }
 
+function getEmbeddedAndroidApiBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const win = window as unknown as {
+      __HINATA_API_BASE__?: string;
+      AndroidSmartboardBridge?: { getApiBaseUrl?: () => string };
+    };
+    const fromGlobal = typeof win.__HINATA_API_BASE__ === 'string' ? win.__HINATA_API_BASE__.trim() : '';
+    if (fromGlobal && /^https:\/\//i.test(fromGlobal)) {
+      return fromGlobal.replace(/\/+$/, '');
+    }
+    const fromBridge =
+      typeof win.AndroidSmartboardBridge?.getApiBaseUrl === 'function'
+        ? String(win.AndroidSmartboardBridge.getApiBaseUrl() || '').trim()
+        : '';
+    if (fromBridge && /^https:\/\//i.test(fromBridge)) {
+      return fromBridge.replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore bridge read errors
+  }
+  return '';
+}
+
+function isNativeOrEmbeddedAndroidWebView(): boolean {
+  if (isNativeCapacitorApp()) return true;
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as {
+    AndroidSmartboardBridge?: unknown;
+    __HINATA_EMBED_SMARTBOARD__?: unknown;
+  };
+  return Boolean(win.AndroidSmartboardBridge || win.__HINATA_EMBED_SMARTBOARD__);
+}
+
 export function getActiveApiBaseUrl(): string {
+  const embeddedBase = getEmbeddedAndroidApiBaseUrl();
+  if (embeddedBase) return embeddedBase;
   if (typeof window !== 'undefined') {
     const custom = window.localStorage.getItem(CUSTOM_API_URL_KEY)?.trim().replace(/\/+$/, '');
     if (custom && !isKnownDefaultOrFallbackUrl(custom)) return custom;
   }
   if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
 
-  // Installed Capacitor Android APKs (running on https://localhost without Express)
-  // use the verified working remote server or Render production API (which accepts cross-origin APK calls without cookies).
-  if (isNativeCapacitorApp()) {
+  // Installed Capacitor Android APKs & Hinata Overlay Smartboard WebViews (running on https://localhost without Express)
+  // use the verified working remote server or production API.
+  if (isNativeOrEmbeddedAndroidWebView()) {
     if (workingRemoteBaseUrl) return workingRemoteBaseUrl;
     return FALLBACK_PRODUCTION_API_URL;
   }
@@ -181,6 +217,7 @@ export function getActiveApiBaseUrl(): string {
 }
 
 export function getCandidateApiBaseUrls(primaryBase?: string): string[] {
+  const embeddedBase = getEmbeddedAndroidApiBaseUrl();
   const first = (primaryBase ?? getActiveApiBaseUrl()).trim().replace(/\/+$/, '');
   const list: string[] = [];
   const pushUnique = (u: string) => {
@@ -188,17 +225,18 @@ export function getCandidateApiBaseUrls(primaryBase?: string): string[] {
     if (!list.includes(cleaned)) list.push(cleaned);
   };
 
-  if (!isNativeCapacitorApp()) {
+  if (!isNativeOrEmbeddedAndroidWebView()) {
     pushUnique('');
     if (first) pushUnique(first);
     pushUnique(FALLBACK_PRODUCTION_API_URL);
     return list;
   }
 
+  if (embeddedBase) pushUnique(embeddedBase);
   if (workingRemoteBaseUrl) pushUnique(workingRemoteBaseUrl);
   if (first) pushUnique(first);
-  pushUnique(FALLBACK_PRODUCTION_API_URL);
   pushUnique(DEFAULT_PRODUCTION_API_URL);
+  pushUnique(FALLBACK_PRODUCTION_API_URL);
   return list;
 }
 
@@ -3152,6 +3190,121 @@ export const api = {
     return { totalReturned: 0, sections: [] };
   },
 
+  async getSubjectsSyncManifest(): Promise<{
+    versionHash: string;
+    totalCompleted: number;
+    totalCompletedSections: number;
+    boardCounts: Record<string, number>;
+    pendingCloudFlushCount: number;
+    updatedChapters: Array<{
+      key: string;
+      chapterKey: string;
+      board: string;
+      className: string;
+      subject: string;
+      chapterId: string;
+      completedSections: number;
+      completedCount: number;
+      updatedAt: number;
+    }>;
+    chapters: Array<{
+      key: string;
+      chapterKey: string;
+      board: string;
+      className: string;
+      subject: string;
+      chapterId: string;
+      completedSections: number;
+      completedCount: number;
+      updatedAt: number;
+    }>;
+    autopilot?: import('../types').SubjectsAutopilotStatus;
+  } | null> {
+    if (!canReachExpressBackend()) return null;
+    for (const candidateBase of getCandidateApiBaseUrls()) {
+      try {
+        const res = await fetchJsonWithTimeout<{
+          versionHash: string;
+          totalCompleted: number;
+          totalCompletedSections: number;
+          boardCounts: Record<string, number>;
+          pendingCloudFlushCount: number;
+          updatedChapters: Array<{
+            key: string;
+            chapterKey: string;
+            board: string;
+            className: string;
+            subject: string;
+            chapterId: string;
+            completedSections: number;
+            completedCount: number;
+            updatedAt: number;
+          }>;
+          chapters: Array<{
+            key: string;
+            chapterKey: string;
+            board: string;
+            className: string;
+            subject: string;
+            chapterId: string;
+            completedSections: number;
+            completedCount: number;
+            updatedAt: number;
+          }>;
+          autopilot?: import('../types').SubjectsAutopilotStatus;
+        }>('/api/subjects/sync-manifest', { method: 'GET' }, 12_000, candidateBase);
+        if (res && Array.isArray(res.chapters)) {
+          return res;
+        }
+      } catch {
+        // Try next candidate backend URL
+      }
+    }
+    return null;
+  },
+
+  async pullSubjectsSyncChapters(missingOrStaleKeys: string[]): Promise<{
+    versionHash: string;
+    totalChapters: number;
+    totalSections: number;
+    sections: import('../types').ChapterSectionRecord[];
+  }> {
+    if (!canReachExpressBackend() || !Array.isArray(missingOrStaleKeys) || missingOrStaleKeys.length === 0) {
+      return { versionHash: '', totalChapters: 0, totalSections: 0, sections: [] };
+    }
+    for (const candidateBase of getCandidateApiBaseUrls()) {
+      try {
+        const res = await fetchJsonWithTimeout<{
+          versionHash?: string;
+          totalChapters?: number;
+          totalSections?: number;
+          sections?: import('../types').ChapterSectionRecord[];
+        }>(
+          '/api/subjects/sync-pull',
+          {
+            method: 'POST',
+            body: JSON.stringify({ missingOrStaleKeys }),
+          },
+          35_000,
+          candidateBase
+        );
+        const sections = Array.isArray(res?.sections) ? res.sections : [];
+        if (sections.length > 0) {
+          localOfflineStore.saveCachedChapterSections(sections);
+        }
+        return {
+          versionHash: String(res?.versionHash || ''),
+          totalChapters: Number(res?.totalChapters) || 0,
+          totalSections: Number(res?.totalSections) || sections.length,
+          sections,
+        };
+      } catch {
+        // Try next candidate backend URL
+      }
+    }
+    return { versionHash: '', totalChapters: 0, totalSections: 0, sections: [] };
+  },
+
   async listServerSharedQuizzes(): Promise<QuizFile[]> {
     if (!canReachExpressBackend()) return [];
     try {
@@ -3203,10 +3356,54 @@ export const api = {
     }
   },
 
+  async extractWhiteboardQuestion(params: {
+    prompt: string;
+    images?: Array<{ data: string; mimeType: string }>;
+  }): Promise<{
+    extractedQuestion: string;
+    highlightedQuestion: string;
+    subjectTag: string;
+    needsDiagram: boolean;
+    diagramDescription: string;
+    diagramBox: [number, number, number, number] | null;
+  } | null> {
+    if (!canReachExpressBackend()) return null;
+    try {
+      const res = await fetchJsonWithTimeout<{
+        extracted?: {
+          extractedQuestion: string;
+          highlightedQuestion: string;
+          subjectTag: string;
+          needsDiagram: boolean;
+          diagramDescription: string;
+          diagramBox: [number, number, number, number] | null;
+        } | null;
+      }>(
+        '/api/whiteboard/extract-question',
+        {
+          method: 'POST',
+          body: JSON.stringify(params),
+        },
+        14_000
+      );
+      return res.extracted ?? null;
+    } catch {
+      return null;
+    }
+  },
+
   async prepareWhiteboardSolution(params: {
     prompt: string;
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
+    preExtracted?: {
+      extractedQuestion?: string;
+      highlightedQuestion?: string;
+      subjectTag?: string;
+      needsDiagram?: boolean;
+      diagramDescription?: string;
+      diagramBox?: [number, number, number, number] | null;
+    } | null;
   }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
     if (!canReachExpressBackend()) return null;
     for (let attempt = 0; attempt < 2; attempt += 1) {

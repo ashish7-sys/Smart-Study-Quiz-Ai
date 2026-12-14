@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { api, getActiveApiBaseUrl } from '../services/api';
 import { saveWhiteboardSolution } from '../services/whiteboardSolutionsStore';
+import { compressImageForAi } from '../utils/imageCompress';
+import { VoicePacedBoardQueue, type QueuedBoardActionType } from '../utils/whiteboardActionQueue';
 import { WhiteboardTutorCanvas } from './WhiteboardTutorCanvas';
 import { WhiteboardMathText } from './WhiteboardMathText';
 import type {
@@ -58,7 +60,19 @@ export interface WhiteboardTutorModalProps {
 }
 
 function getWhiteboardWsUrl(): string {
-  const apiBase = getActiveApiBaseUrl();
+  const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : null;
+  const hinataBase = typeof win?.__HINATA_API_BASE__ === 'string' ? win.__HINATA_API_BASE__.trim() : '';
+  const bridge = win?.AndroidSmartboardBridge as { getApiBaseUrl?: () => string } | undefined;
+  let bridgeBase = '';
+  try {
+    bridgeBase = typeof bridge?.getApiBaseUrl === 'function' ? String(bridge.getApiBaseUrl() || '').trim() : '';
+  } catch {
+    bridgeBase = '';
+  }
+  const apiBase =
+    (hinataBase && /^https?:\/\//i.test(hinataBase) ? hinataBase : '') ||
+    (bridgeBase && /^https?:\/\//i.test(bridgeBase) ? bridgeBase : '') ||
+    getActiveApiBaseUrl();
   if (apiBase && /^https?:\/\//i.test(apiBase)) {
     const u = new URL(apiBase);
     const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -118,28 +132,9 @@ async function compressImageForLiveSocket(
     const dataUrl = img.data.startsWith('data:')
       ? img.data
       : `data:${img.mimeType || 'image/jpeg'};base64,${img.data}`;
-    const loaded = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const image = new Image();
-      image.onload = () => resolve(image);
-      image.onerror = reject;
-      image.src = dataUrl;
-    });
-    const w = loaded.naturalWidth || loaded.width;
-    const h = loaded.naturalHeight || loaded.height;
-    if (!w || !h) return img;
-    const scale = Math.min(1, maxSide / Math.max(w, h));
-    const tw = Math.max(1, Math.round(w * scale));
-    const th = Math.max(1, Math.round(h * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = tw;
-    canvas.height = th;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return img;
-    ctx.drawImage(loaded, 0, 0, tw, th);
-    const outUrl = canvas.toDataURL('image/jpeg', quality);
-    const commaIdx = outUrl.indexOf(',');
-    if (commaIdx < 0) return img;
-    return { data: outUrl.slice(commaIdx + 1), mimeType: 'image/jpeg' };
+    const compressed = await compressImageForAi(dataUrl, maxSide, quality);
+    if (!compressed.base64) return img;
+    return { data: compressed.base64, mimeType: compressed.mimeType };
   } catch {
     return img;
   }
@@ -341,10 +336,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const firstResponseWatchdogRef = useRef<number | null>(null);
   const completionTriggeredRef = useRef(false);
   const autoContinueCountRef = useRef(0);
+  const wsRetryCountRef = useRef(0);
+  const latestBlueprintRef = useRef<LivePromptBlueprint | undefined>(undefined);
   const initialPromptSpecRef = useRef<{ text: string; images: WhiteboardInitialImage[] } | null>(
     null
   );
   const captionsEndRef = useRef<HTMLDivElement | null>(null);
+  const boardActionQueueRef = useRef<VoicePacedBoardQueue | null>(null);
 
   // Keep latest prop refs synced without triggering WebSocket reconnects!
   studentContextRef.current = studentContext;
@@ -377,6 +375,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   useEffect(() => {
     eventsRef.current = events;
   }, [events]);
+
+  useEffect(() => {
+    boardActionQueueRef.current?.setAudioSpeaking(isSpeaking);
+  }, [isSpeaking]);
 
   useEffect(() => {
     preparedSolutionRef.current = preparedSolution;
@@ -448,6 +450,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
   const clearFallbackTimers = useCallback(() => {
     cancelTurnWatchdogs();
+    boardActionQueueRef.current?.clear();
     for (const t of fallbackTimersRef.current) {
       window.clearTimeout(t);
     }
@@ -457,6 +460,43 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     }
     completionTimersRef.current = [];
   }, [cancelTurnWatchdogs]);
+
+  const commitLiveDrawCommand = useCallback(
+    (cmd: WhiteboardDrawCommand) => {
+      if (cmd.type === 'clear_board') return;
+      startExplanationRecordingIfNeeded();
+      const tMs = getCurrentRecordTimestamp();
+      const drawEvt: WhiteboardTimelineEvent = {
+        id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        tMs,
+        kind: 'draw_command',
+        command: cmd,
+      };
+      setEvents((prev) => [...prev, drawEvt]);
+      setDurationMs((d) => Math.max(d, tMs + 600));
+      if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+        setPlayheadMs(tMs);
+      }
+    },
+    [getCurrentRecordTimestamp, startExplanationRecordingIfNeeded]
+  );
+
+  const commitLiveDrawCommandRef = useRef(commitLiveDrawCommand);
+  commitLiveDrawCommandRef.current = commitLiveDrawCommand;
+
+  const getBoardActionQueue = useCallback((): VoicePacedBoardQueue => {
+    if (!boardActionQueueRef.current) {
+      boardActionQueueRef.current = new VoicePacedBoardQueue(
+        (action) => {
+          if (action.command) {
+            commitLiveDrawCommandRef.current(action.command);
+          }
+        },
+        { stepDelayMs: 420, ignoreClearBoard: true }
+      );
+    }
+    return boardActionQueueRef.current;
+  }, []);
 
   const ensurePlaybackCtx = useCallback((): AudioContext | null => {
     try {
@@ -1015,21 +1055,16 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               setEvents((prev) => [...prev, drawEvt]);
               return;
             }
-            // Real explanation drawing/writing started — begin recording clock from 00:00 if not started yet!
+            // Real explanation drawing/writing started — route through VoicePacedBoardQueue so strokes pace with voice!
             cancelTurnWatchdogs();
             startExplanationRecordingIfNeeded();
-            const tMs = getCurrentRecordTimestamp();
-            const drawEvt: WhiteboardTimelineEvent = {
-              id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              tMs,
-              kind: 'draw_command',
+            const queue = getBoardActionQueue();
+            queue.enqueue({
+              id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              type: cmd.type as QueuedBoardActionType,
+              payload: cmd as unknown as Record<string, unknown>,
               command: cmd,
-            };
-            setEvents((prev) => [...prev, drawEvt]);
-            setDurationMs((d) => Math.max(d, tMs + 600));
-            if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
-              setPlayheadMs(tMs);
-            }
+            });
           } else if (msg.type === 'audio' && msg.data) {
             setStatusError(null);
             cancelTurnWatchdogs();
@@ -1123,6 +1158,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                 }
               }
 
+              // Flush any queued board actions before counting written lines
+              boardActionQueueRef.current?.flush();
               const writtenLines = countWrittenSolutionLines(eventsRef.current);
               const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
 
@@ -1173,12 +1210,23 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             // Upstream Gemini Live session closed cleanly or unexpectedly — finish any remaining steps!
             cancelTurnWatchdogs();
             liveConnectedForSessionRef.current = false;
+            const writtenLines = countWrittenSolutionLines(eventsRef.current);
+            const spec = promptOnReady || initialPromptSpecRef.current;
+            if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
+              wsRetryCountRef.current += 1;
+              window.setTimeout(() => {
+                connectLiveSocket({
+                  text: spec.text,
+                  images: spec.images,
+                  blueprint: latestBlueprintRef.current,
+                });
+              }, 350);
+              return;
+            }
             const completedFromPrep = completeRemainingLinesFromPrepared(
               audioChunksRef.current.length === 0
             );
             if (completedFromPrep) return;
-            const writtenLines = countWrittenSolutionLines(eventsRef.current);
-            const spec = promptOnReady || initialPromptSpecRef.current;
             if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
               void runRestFallbackLesson(spec.text, spec.images);
               return;
@@ -1186,14 +1234,25 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             setIsDrawingTurn(false);
           } else if (msg.type === 'error') {
             cancelTurnWatchdogs();
+            const writtenLines = countWrittenSolutionLines(eventsRef.current);
+            const spec = promptOnReady || initialPromptSpecRef.current;
+            if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
+              wsRetryCountRef.current += 1;
+              window.setTimeout(() => {
+                connectLiveSocket({
+                  text: spec.text,
+                  images: spec.images,
+                  blueprint: latestBlueprintRef.current,
+                });
+              }, 350);
+              return;
+            }
             const completedFromPrep = completeRemainingLinesFromPrepared(
               audioChunksRef.current.length === 0
             );
             if (completedFromPrep) {
               return;
             }
-            const writtenLines = countWrittenSolutionLines(eventsRef.current);
-            const spec = promptOnReady || initialPromptSpecRef.current;
             if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
               void runRestFallbackLesson(spec.text, spec.images);
             } else {
@@ -1210,12 +1269,23 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       ws.onerror = () => {
         if (wsRef.current !== ws) return;
         cancelTurnWatchdogs();
+        const writtenLines = countWrittenSolutionLines(eventsRef.current);
+        const spec = promptOnReady || initialPromptSpecRef.current;
+        if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
+          wsRetryCountRef.current += 1;
+          window.setTimeout(() => {
+            connectLiveSocket({
+              text: spec.text,
+              images: spec.images,
+              blueprint: latestBlueprintRef.current,
+            });
+          }, 400);
+          return;
+        }
         const completedFromPrep = completeRemainingLinesFromPrepared(
           audioChunksRef.current.length === 0
         );
         if (completedFromPrep) return;
-        const writtenLines = countWrittenSolutionLines(eventsRef.current);
-        const spec = promptOnReady || initialPromptSpecRef.current;
         if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
           void runRestFallbackLesson(spec.text, spec.images);
           return;
@@ -1229,12 +1299,23 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         if (wsRef.current !== ws) return;
         cancelTurnWatchdogs();
         liveConnectedForSessionRef.current = false;
+        const writtenLines = countWrittenSolutionLines(eventsRef.current);
+        const spec = promptOnReady || initialPromptSpecRef.current;
+        if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
+          wsRetryCountRef.current += 1;
+          window.setTimeout(() => {
+            connectLiveSocket({
+              text: spec.text,
+              images: spec.images,
+              blueprint: latestBlueprintRef.current,
+            });
+          }, 400);
+          return;
+        }
         const completedFromPrep = completeRemainingLinesFromPrepared(
           audioChunksRef.current.length === 0
         );
         if (completedFromPrep) return;
-        const writtenLines = countWrittenSolutionLines(eventsRef.current);
-        const spec = promptOnReady || initialPromptSpecRef.current;
         if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
           void runRestFallbackLesson(spec.text, spec.images);
           return;
@@ -1284,6 +1365,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     fallbackTriggeredRef.current = false;
     completionTriggeredRef.current = false;
     autoContinueCountRef.current = 0;
+    wsRetryCountRef.current = 0;
+    latestBlueprintRef.current = undefined;
     initialPromptSpecRef.current = null;
     clearFallbackTimers();
     audioChunksRef.current = [];
@@ -1326,6 +1409,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setActiveQuestion(prompt);
       setQuestionImageUrl(imgUrl);
       setPreparedSolution(null);
+      preparedSolutionRef.current = null;
       setEvents([]);
       setDurationMs(0);
       setPlayheadMs(0);
@@ -1343,32 +1427,40 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         // Set initial prompt spec synchronously BEFORE opening Live WS so an early WS drop never sees null!
         initialPromptSpecRef.current = { text: prompt, images: imgs };
 
-        // 1. Open Live Voice + Drawing WebSocket handshake IMMEDIATELY in parallel (no blind prompt yet!)
-        let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
-        const wsReadyPromise = new Promise<WebSocket | null>((resolve) => {
-          resolveWsReady = resolve;
-          window.setTimeout(() => resolve(wsRef.current), 9000);
-        });
-        connectLiveSocket(undefined, (readyWs) => {
-          resolveWsReady?.(readyWs);
-          resolveWsReady = null;
-        });
-
-        // 2. Concurrently extract FULL question + diagramBox + verified solution blueprint!
-        const preparedSolPromise: Promise<WhiteboardPreparedSolution | null> = preparedImgsPromise
-          .then((safeImgs) => {
-            if (!cancelled) {
-              initialPromptSpecRef.current = { text: prompt, images: safeImgs };
-            }
-            return api.prepareWhiteboardSolution({
+        // Helper: launch independent Steps & Solution engine (One-Shot Live API primary + REST fallback).
+        // Completely decoupled from Live Solution WS — populates Steps & Solution even if Live WS drops!
+        const launchIndependentStepsAndSolution = (
+          safeImgs: WhiteboardInitialImage[],
+          preExtracted?: {
+            extractedQuestion?: string;
+            highlightedQuestion?: string;
+            subjectTag?: string;
+            needsDiagram?: boolean;
+            diagramDescription?: string;
+            diagramBox?: [number, number, number, number] | null;
+          } | null
+        ) => {
+          const runOnce = () =>
+            api.prepareWhiteboardSolution({
               prompt,
               images: safeImgs,
               studentContext: studentContextRef.current,
+              preExtracted: preExtracted ?? undefined,
             });
-          })
-          .then((sol) => {
-            if (cancelled) return null;
-            if (sol) {
+
+          void runOnce()
+            .then(async (firstSol) => {
+              if (cancelled) return null;
+              if (firstSol && (firstSol.steps?.length > 0 || firstSol.fullSolutionMarkdown?.trim())) {
+                return firstSol;
+              }
+              // Auto-retry once independently after 1.5s so Steps & Solution NEVER stay blank
+              await new Promise((r) => window.setTimeout(r, 1500));
+              if (cancelled) return null;
+              return runOnce();
+            })
+            .then((sol) => {
+              if (cancelled || !sol) return;
               preparedSolutionRef.current = sol;
               setPreparedSolution(sol);
               if (sol.subjectTag) setSubjectTag(sol.subjectTag);
@@ -1377,64 +1469,135 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               } else if (!prompt && sol.highlightedQuestion) {
                 setActiveQuestion(sol.highlightedQuestion);
               }
-              // If Live WS already dropped before prepareWhiteboardSolution finished, immediately populate the board!
+              // If Live WS already dropped before Steps & Solution arrived, smoothly populate the Live board too!
               if (
                 !liveConnectedForSessionRef.current &&
                 countWrittenSolutionLines(eventsRef.current) === 0
               ) {
-                completeRemainingLinesFromPrepared();
+                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
               }
+            })
+            .catch(() => null)
+            .finally(() => {
+              if (!cancelled) setIsPreparingSolution(false);
+            });
+        };
+
+        if (imgs.length === 0) {
+          // =========================================================================
+          // TEXT-ONLY QUESTION: ZERO DELAY!
+          // 1) Live Solution connects & starts IMMEDIATELY (0ms wait for Steps/Solution)
+          // 2) Independent One-Shot Live API generates verified Steps & Solution after 350ms stagger
+          //    (prevents simultaneous Live API WebSocket handshake collision)
+          // =========================================================================
+          connectLiveSocket({
+            text: prompt,
+            images: [],
+          });
+          window.setTimeout(() => {
+            if (!cancelled) {
+              launchIndependentStepsAndSolution([], null);
             }
-            return sol;
-          })
-          .catch(() => null)
-          .finally(() => {
-            if (!cancelled) setIsPreparingSolution(false);
+          }, 350);
+        } else {
+          // =========================================================================
+          // IMAGE QUESTION: 3 DEDICATED SEPARATE ENGINES
+          // 1) Dedicated high-limit Vision OCR (~0.9s, max 4.5s bound) extracts question + diagramBox
+          // 2) Live Solution starts IMMEDIATELY after OCR (ZERO wait for Steps/Solution!)
+          // 3) Independent One-Shot Live API solves & saves Steps + Full Solution in parallel!
+          // =========================================================================
+          let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
+          const wsReadyPromise = new Promise<WebSocket | null>((resolve) => {
+            resolveWsReady = resolve;
+            window.setTimeout(() => resolve(wsRef.current), 6000);
+          });
+          connectLiveSocket(undefined, (readyWs) => {
+            resolveWsReady?.(readyWs);
+            resolveWsReady = null;
           });
 
-        // 3. Launch Live Teacher with the verified blueprint (allow up to 14s for complex JEE vision OCR so Live gets the full verified blueprint!)
-        const boundedSolPromise = Promise.race<WhiteboardPreparedSolution | null>([
-          preparedSolPromise,
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 14000)),
-        ]);
-
-        void Promise.all([preparedImgsPromise, boundedSolPromise, wsReadyPromise]).then(
-          ([safeImgs, sol, readyWs]) => {
-            if (cancelled) return;
-            const effectiveSol = sol || preparedSolutionRef.current;
-            const plannedLines = getPlannedLinesFromPrepared(effectiveSol);
-            const blueprint: LivePromptBlueprint | undefined = effectiveSol
-              ? {
-                  extractedQuestion: effectiveSol.extractedQuestion || prompt,
-                  diagramDescription: effectiveSol.diagramDescription || '',
-                  diagramBox: effectiveSol.diagramBox ?? null,
-                  hasPhotoDiagram: Boolean(safeImgs.length > 0),
-                  plannedLines: plannedLines.map((l) => ({
-                    id: l.id,
-                    lineNumber: l.lineNumber,
-                    kind: l.kind,
-                    text: l.text,
-                  })),
-                  finalAnswer: effectiveSol.finalAnswer || '',
+          const fastOcrPromise = preparedImgsPromise
+            .then((safeImgs) => {
+              if (!cancelled) {
+                initialPromptSpecRef.current = { text: prompt, images: safeImgs };
+              }
+              return api.extractWhiteboardQuestion({
+                prompt,
+                images: safeImgs,
+              });
+            })
+            .then((extracted) => {
+              if (!cancelled && extracted) {
+                if (extracted.extractedQuestion) {
+                  setActiveQuestion(extracted.extractedQuestion);
                 }
-              : safeImgs.length > 0
-                ? { hasPhotoDiagram: true }
-                : undefined;
+                if (extracted.subjectTag) {
+                  setSubjectTag(extracted.subjectTag);
+                }
+                if (extracted.extractedQuestion || extracted.diagramBox) {
+                  // Show extracted question + diagram box immediately at tMs=0 (does NOT start recording clock!)
+                  setEvents((prev) => [
+                    ...prev,
+                    {
+                      id: `ocr-q-${Date.now()}`,
+                      tMs: 0,
+                      kind: 'draw_command',
+                      command: {
+                        type: 'set_question_text',
+                        questionText: extracted.extractedQuestion || prompt,
+                        subjectTag: extracted.subjectTag || undefined,
+                        diagramBox: extracted.diagramBox ?? undefined,
+                      },
+                    },
+                  ]);
+                }
+              }
+              return extracted;
+            })
+            .catch(() => null);
 
-            if (readyWs && readyWs.readyState === WebSocket.OPEN) {
-              void sendPromptOverSocket(
-                readyWs,
-                prompt || effectiveSol?.extractedQuestion || '',
-                safeImgs,
-                blueprint
-              );
-            } else if (plannedLines.length > 0) {
-              completeRemainingLinesFromPrepared();
-            } else if (!fallbackTriggeredRef.current) {
-              void runRestFallbackLesson(prompt, safeImgs);
+          // Kick off independent Steps & Solution immediately once fast OCR finishes (no waiting on Live WS!)
+          void Promise.all([preparedImgsPromise, fastOcrPromise]).then(([safeImgs, extracted]) => {
+            if (cancelled) return;
+            launchIndependentStepsAndSolution(safeImgs, extracted);
+          });
+
+          // Launch Live Solution freely right after fast OCR (4.5s max race so Live WS NEVER idles/times out!)
+          const boundedOcrPromise = Promise.race([
+            fastOcrPromise,
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+          ]);
+
+          void Promise.all([preparedImgsPromise, boundedOcrPromise, wsReadyPromise]).then(
+            ([safeImgs, extracted, readyWs]) => {
+              if (cancelled) return;
+              const blueprint: LivePromptBlueprint = {
+                extractedQuestion: extracted?.extractedQuestion || prompt,
+                diagramDescription: extracted?.diagramDescription || '',
+                diagramBox: extracted?.diagramBox ?? null,
+                hasPhotoDiagram: true,
+              };
+              latestBlueprintRef.current = blueprint;
+              const effectivePrompt = prompt || extracted?.extractedQuestion || '';
+              initialPromptSpecRef.current = { text: effectivePrompt, images: safeImgs };
+
+              if (readyWs && readyWs.readyState === WebSocket.OPEN) {
+                void sendPromptOverSocket(readyWs, effectivePrompt, safeImgs, blueprint);
+              } else if (wsRetryCountRef.current < 1) {
+                wsRetryCountRef.current += 1;
+                connectLiveSocket({
+                  text: effectivePrompt,
+                  images: safeImgs,
+                  blueprint,
+                });
+              } else if (getPlannedLinesFromPrepared(preparedSolutionRef.current).length > 0) {
+                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
+              } else if (!fallbackTriggeredRef.current) {
+                void runRestFallbackLesson(effectivePrompt, safeImgs);
+              }
             }
-          }
-        );
+          );
+        }
       } else {
         connectLiveSocket();
       }

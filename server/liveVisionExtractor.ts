@@ -1,18 +1,25 @@
-import { Modality, type LiveServerMessage } from '@google/genai';
+import { ThinkingLevel } from '@google/genai';
 import { getGeminiClient } from './gemini.ts';
+import {
+  extractQuestionsViaLiveVision,
+  LIVE_ONE_SHOT_MODELS,
+} from './liveOneShotHelper.ts';
 
-// Unlimited RPM Live Models (Priority & Fallback Order) — never includes translate/transcribe models
-export const LIVE_VISION_MODELS = [
-  'gemini-4-live',
-  'gemini-3.8-live-extended-thinking',
-  'gemini-3.8-live',
-  'gemini-3-flash-live',
-] as const;
+// Unlimited RPM Live Models (1M TPM native-audio-preview-12-2025 first, then 65K TPM Live models)
+export const LIVE_VISION_MODELS = LIVE_ONE_SHOT_MODELS;
 
 // Strictly reserved for explicit "Translate Image Text" mode
 export const LIVE_TRANSLATE_MODELS = [
   'gemini-4-live-translate',
   'gemini-3.5-live-translate',
+] as const;
+
+// High-limit REST Vision fallback models (500 RPD each) if all Live sockets fail
+export const REST_VISION_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
 ] as const;
 
 export interface ExtractImageInput {
@@ -31,15 +38,9 @@ export interface ExtractedImageResult {
   error?: string;
 }
 
-type LiveTransportMode = 'text_client_content' | 'audio_realtime_video';
-
-const SINGLE_IMAGE_TIMEOUT_MS = 18_000;
 const MAX_SINGLE_IMAGE_BASE64_CHARS = 6_000_000;
 
-export function getCandidateLiveModels(isTranslateMode: boolean): readonly string[] {
-  // General image analysis strictly uses LIVE_VISION_MODELS only.
-  // Explicit Translate mode tries LIVE_TRANSLATE_MODELS first, then falls back to LIVE_VISION_MODELS
-  // with the translation prompt in case speech-native translate models reject image frames.
+export function getCandidateLiveModels(isTranslateMode = false): readonly string[] {
   return isTranslateMode
     ? [...LIVE_TRANSLATE_MODELS, ...LIVE_VISION_MODELS]
     : [...LIVE_VISION_MODELS];
@@ -77,217 +78,130 @@ function isFatalAuthError(err: unknown): boolean {
 }
 
 /**
- * Extracts structured text from a single compressed image via Gemini Live API WebSocket.
- * Tries `text_client_content` (Modality.TEXT + sendClientContent inlineData) and supports
- * `audio_realtime_video` (Modality.AUDIO + outputAudioTranscription + sendRealtimeInput video frame,
- * matching server/liveAssistant.ts) when a model requires audio-native Live modality.
- * Guaranteed to settle within SINGLE_IMAGE_TIMEOUT_MS and always closes the WebSocket session.
+ * Fallback REST vision extraction using active 500-RPD Gemini 3.5/3.1 Flash Lite models
+ * when all Live one-shot sockets are unavailable.
  */
-async function extractSingleImageWithMode(
-  base64Image: string,
+async function extractSingleImageViaRestFallback(
+  cleanBase64: string,
   mimeType: string,
-  modelName: string,
-  isTranslateMode: boolean,
-  transportMode: LiveTransportMode
-): Promise<string> {
+  isTranslateMode: boolean
+): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
-  const cleanBase64 = stripDataUrlPrefix(base64Image);
-  if (!cleanBase64 || cleanBase64.length < 20) {
-    throw new Error('Image payload is empty or invalid.');
-  }
-  if (cleanBase64.length > MAX_SINGLE_IMAGE_BASE64_CHARS) {
-    throw new Error('Compressed image exceeds maximum allowed size.');
-  }
+  const prompt = buildExtractorSystemPrompt(isTranslateMode);
+  let lastErr: unknown = null;
 
-  const systemPrompt = buildExtractorSystemPrompt(isTranslateMode);
-  const triggerText = isTranslateMode
-    ? 'Extract and translate all text from this image now.'
-    : 'Extract complete questions, formulas, and diagram details from this image now.';
-
-  return new Promise<string>((resolve, reject) => {
-    let extractedText = '';
-    let settled = false;
-    let activeSession:
-      | Awaited<ReturnType<ReturnType<typeof getGeminiClient>['live']['connect']>>
-      | null = null;
-
-    const cleanupAndSettle = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (activeSession) {
-        try {
-          activeSession.close();
-        } catch {
-          // Ignore close errors
-        }
-        activeSession = null;
-      }
-      fn();
-    };
-
-    const timer = setTimeout(() => {
-      cleanupAndSettle(() =>
-        reject(
-          new Error(
-            `Live model ${modelName} (${transportMode}) timed out after ${SINGLE_IMAGE_TIMEOUT_MS}ms`
-          )
-        )
-      );
-    }, SINGLE_IMAGE_TIMEOUT_MS);
-
-    const liveConfig =
-      transportMode === 'text_client_content'
-        ? {
-            responseModalities: [Modality.TEXT],
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-          }
-        : {
-            responseModalities: [Modality.AUDIO],
-            outputAudioTranscription: {},
-            systemInstruction: systemPrompt,
-          };
-
-    void ai.live
-      .connect({
-        model: modelName,
-        config: liveConfig,
-        callbacks: {
-          onmessage: (msg: LiveServerMessage) => {
-            if (settled) return;
-            const content = msg?.serverContent;
-            if (content?.outputTranscription?.text) {
-              extractedText += content.outputTranscription.text;
-            }
-            const parts = content?.modelTurn?.parts;
-            if (parts) {
-              for (const part of parts) {
-                if (part.text) {
-                  extractedText += part.text;
-                }
-              }
-            }
-            if (content?.turnComplete) {
-              const finalOut = extractedText.trim();
-              if (finalOut) {
-                cleanupAndSettle(() => resolve(finalOut));
-              } else {
-                cleanupAndSettle(() =>
-                  reject(new Error(`Live model ${modelName} (${transportMode}) returned empty turn`))
-                );
-              }
-            }
-          },
-          onerror: (err: unknown) => {
-            cleanupAndSettle(() =>
-              reject(err instanceof Error ? err : new Error(String(err || 'Live API error')))
-            );
-          },
-          onclose: () => {
-            cleanupAndSettle(() => {
-              if (extractedText.trim()) {
-                resolve(extractedText.trim());
-              } else {
-                reject(
-                  new Error(`Live model ${modelName} (${transportMode}) closed without output`)
-                );
-              }
-            });
-          },
-        },
-      })
-      .then((session) => {
-        if (settled) {
-          try {
-            session.close();
-          } catch {
-            // Ignore
-          }
-          return;
-        }
-        activeSession = session;
-
-        if (transportMode === 'text_client_content') {
-          session.sendClientContent({
-            turns: [
+  for (const model of REST_VISION_FALLBACK_MODELS) {
+    try {
+      const config: Record<string, unknown> = {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      };
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
               {
-                role: 'user',
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: mimeType || 'image/jpeg',
-                      data: cleanBase64,
-                    },
-                  },
-                  { text: triggerText },
-                ],
+                inlineData: {
+                  mimeType: mimeType || 'image/jpeg',
+                  data: cleanBase64,
+                },
               },
+              { text: prompt },
             ],
-            turnComplete: true,
-          });
-        } else {
-          // Realtime video frame + text trigger fallback for audio-native Live models
-          session.sendRealtimeInput({
-            video: {
-              data: cleanBase64,
-              mimeType: mimeType || 'image/jpeg',
-            },
-          });
-          session.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: triggerText }] }],
-            turnComplete: true,
-          });
-        }
-      })
-      .catch((err) => {
-        cleanupAndSettle(() =>
-          reject(err instanceof Error ? err : new Error(String(err || 'Live connect failed')))
-        );
+          },
+        ],
+        config,
       });
-  });
+      const text = (resp.text || '').trim();
+      if (text.length > 0) {
+        return { text, modelUsed: model };
+      }
+    } catch (err) {
+      lastErr = err;
+      if (isFatalAuthError(err)) throw err;
+      console.warn(`[LiveVision REST Fallback] ${model} failed:`, err);
+    }
+  }
+
+  throw lastErr ?? new Error('All REST vision fallback models failed');
 }
 
 /**
- * Runs the fallback chain for a single image across unlimited-RPM Live models,
- * trying text-mode first and falling back to audio-transcription realtime video mode if rejected.
+ * Runs Unlimited-RPM Gemini Live One-Shot Vision (Modality.AUDIO + Function Calling) FIRST,
+ * automatically falling back to 500-RPD Gemini 3.5/3.1 Flash Lite REST if all Live models fail.
  */
 export async function extractSingleImageWithFallback(
   img: ExtractImageInput,
   isTranslateMode = false
 ): Promise<ExtractedImageResult> {
-  const modelsToTry = getCandidateLiveModels(isTranslateMode);
   const label = img.label?.trim() || `Image ${img.index + 1}`;
+  const cleanBase64 = stripDataUrlPrefix(img.data || '');
+  if (!cleanBase64 || cleanBase64.length < 20) {
+    return {
+      index: img.index,
+      label,
+      text: 'Could not extract readable details from this image.',
+      modelUsed: null,
+      success: false,
+      error: 'Image payload is empty or invalid.',
+    };
+  }
+  if (cleanBase64.length > MAX_SINGLE_IMAGE_BASE64_CHARS) {
+    return {
+      index: img.index,
+      label,
+      text: 'Could not extract readable details from this image.',
+      modelUsed: null,
+      success: false,
+      error: 'Compressed image exceeds maximum allowed size.',
+    };
+  }
+
   let lastError = 'Extraction failed';
 
-  for (const model of modelsToTry) {
-    for (const mode of ['text_client_content', 'audio_realtime_video'] as const) {
-      try {
-        const text = await extractSingleImageWithMode(
-          img.data,
-          img.mimeType || 'image/jpeg',
-          model,
-          isTranslateMode,
-          mode
-        );
-        if (text.length > 0) {
-          return {
-            index: img.index,
-            label,
-            text,
-            modelUsed: model,
-            success: true,
-          };
-        }
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        if (isFatalAuthError(err)) {
-          throw err;
-        }
-        console.warn(`[LiveVision] ${model} (${mode}) failed on ${label}: ${lastError}`);
-        if (lastError.toLowerCase().includes('timed out')) {
-          break;
-        }
-      }
+  // 1. Primary: Unlimited-RPM Live One-Shot Vision (1M TPM native-audio-preview-12-2025 -> 3.8-live -> 4-live -> 3.1-flash-live)
+  try {
+    const liveRes = await extractQuestionsViaLiveVision({
+      imageBase64: cleanBase64,
+      imageMimeType: img.mimeType || 'image/jpeg',
+      isTranslateMode,
+    });
+    if (liveRes.extractedText.trim().length > 0) {
+      return {
+        index: img.index,
+        label,
+        text: liveRes.extractedText.trim(),
+        modelUsed: liveRes.modelUsed,
+        success: true,
+      };
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    if (isFatalAuthError(err)) {
+      throw err;
+    }
+    console.warn(`[LiveVision] One-shot Live chain failed on ${label}, trying REST fallback: ${lastError}`);
+  }
+
+  // 2. Fallback: High-quota 500-RPD Gemini 3.5/3.1 Flash Lite REST Vision
+  try {
+    const restRes = await extractSingleImageViaRestFallback(
+      cleanBase64,
+      img.mimeType || 'image/jpeg',
+      isTranslateMode
+    );
+    return {
+      index: img.index,
+      label,
+      text: restRes.text,
+      modelUsed: restRes.modelUsed,
+      success: true,
+    };
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    if (isFatalAuthError(err)) {
+      throw err;
     }
   }
 

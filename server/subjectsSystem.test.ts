@@ -1218,6 +1218,121 @@ test('exportPublicSeedSnapshot writes only subjects-seed.json, never emits dupli
   }
 });
 
+test('SubjectsGlobalSyncEngine persists repo seed, serves manifest & delta pull, and backs off 5m on RESOURCE_EXHAUSTED', async () => {
+  const { SubjectsGlobalSyncEngine } = await import('./subjectsCloudSync');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studyquiz-global-sync-'));
+  const seedFile = path.join(tmpDir, 'subjects_v3_seed.json');
+
+  let quotaHitCount = 0;
+  const failingWriter = async () => {
+    quotaHitCount += 1;
+    throw new Error('FirebaseError: [code=resource-exhausted]: RESOURCE_EXHAUSTED quota exceeded');
+  };
+
+  const engine = new SubjectsGlobalSyncEngine(failingWriter, seedFile);
+  try {
+    engine.upsertSection(
+      {
+        chapterKey: 'v3__class-10__bseb__hindi__root__ch-7',
+        board: 'bseb',
+        className: 'class-10',
+        subject: 'hindi',
+        chapterId: 'ch-7',
+      },
+      'full_explanation',
+      {
+        id: 'v3__class-10__bseb__hindi__root__ch-7__full_explanation',
+        content: '<!-- SQ_SCHEMA_V3_JSON:{"kind":"topic_blocks","blocks":[]}:SQ_SCHEMA_V3_END -->\nEXTRA TAIL',
+        updatedAt: '2026-12-14T10:00:00.000Z',
+        versionHistory: [{ version: 1, content: 'old' }],
+      },
+      true
+    );
+
+    const manifest = engine.getManifest();
+    assert.equal(manifest.totalCompletedSections, 1);
+    assert.equal(manifest.totalCompleted, 1);
+    assert.equal(manifest.boardCounts.bseb, 1);
+    assert.equal(manifest.pendingCloudFlushCount, 1);
+    assert.ok(manifest.versionHash.length >= 8);
+    assert.equal(manifest.updatedChapters[0].chapterKey, 'v3__class-10__bseb__hindi__root__ch-7');
+
+    // Delta pull returns compacted payload (stripped markdown tail & empty versionHistory)
+    const pulled = engine.getChaptersByKeys(['v3__class-10__bseb__hindi__root__ch-7']);
+    assert.equal(pulled.length, 1);
+    assert.ok(!pulled[0].sections.full_explanation.content.includes('EXTRA TAIL'));
+    assert.deepEqual(pulled[0].sections.full_explanation.versionHistory, []);
+
+    // Save seed synchronously and verify reload from disk
+    const saved = engine.saveSeedNow();
+    assert.equal(saved.chapterCount, 1);
+    assert.equal(saved.sectionCount, 1);
+    assert.equal(fs.existsSync(seedFile), true);
+
+    const reloaded = new SubjectsGlobalSyncEngine(undefined, seedFile);
+    assert.equal(reloaded.getManifest().totalCompletedSections, 1);
+    reloaded.dispose();
+
+    // Verify RESOURCE_EXHAUSTED triggers 5-minute (300000ms) backoff and keeps dirty key queued
+    const flushRes = await engine.flushCloudBatchNow();
+    assert.equal(quotaHitCount, 1);
+    assert.equal(flushRes.flushed, 0);
+    assert.equal(flushRes.remaining, 1);
+    assert.equal(engine.getLastQuotaBackoffMs(), 300000);
+  } finally {
+    engine.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('markLiveUserActivity pauses background autopilot for live student priority and high-quota Flash-Lite models lead waterfall', async () => {
+  const {
+    clearLiveUserActivityForTests,
+    getLiveUserActivityRemainingMs,
+    hasInteractiveGenerationActive,
+    markLiveUserActivity,
+    SUBJECTS_CONTENT_MODEL_PRIORITY,
+  } = await import('./subjectsAi');
+  const { AUTOPILOT_PACE_INTERVAL_MS } = await import('./subjectsAutoGenerator');
+
+  clearLiveUserActivityForTests();
+  assert.equal(getLiveUserActivityRemainingMs(), 0);
+
+  markLiveUserActivity(15_000);
+  assert.equal(hasInteractiveGenerationActive(), true);
+  assert.ok(getLiveUserActivityRemainingMs() > 10_000);
+  clearLiveUserActivityForTests();
+
+  assert.equal(SUBJECTS_CONTENT_MODEL_PRIORITY[0], 'gemini-3.5-flash-lite');
+  assert.equal(SUBJECTS_CONTENT_MODEL_PRIORITY[1], 'gemini-3.1-flash-lite');
+  assert.ok(
+    AUTOPILOT_PACE_INTERVAL_MS >= 6_000 && AUTOPILOT_PACE_INTERVAL_MS <= 8_000,
+    `Expected continuous autopilot pacing between 6s and 8s, got ${AUTOPILOT_PACE_INTERVAL_MS}ms`
+  );
+});
+
+test('tracked repo seed server/data/subjects_v3_seed.json carries migrated chapters and public/ has zero .gz duplicates', () => {
+  const repoSeedPath = path.resolve(process.cwd(), 'server', 'data', 'subjects_v3_seed.json');
+  assert.equal(fs.existsSync(repoSeedPath), true, 'server/data/subjects_v3_seed.json must exist');
+  const parsed = JSON.parse(fs.readFileSync(repoSeedPath, 'utf8')) as Record<
+    string,
+    { completedCount?: number }
+  >;
+  const totalSections = Object.values(parsed).reduce(
+    (sum, rec) => sum + (Number(rec?.completedCount) || 0),
+    0
+  );
+  assert.ok(totalSections >= 390, `Expected >= 390 migrated sections in repo seed, found ${totalSections}`);
+
+  const publicDir = path.resolve(process.cwd(), 'public');
+  const publicFiles = fs.readdirSync(publicDir);
+  assert.equal(
+    publicFiles.some((f) => f.endsWith('.gz')),
+    false,
+    'public/ must never contain .gz asset siblings that break Android mergeReleaseAssets'
+  );
+});
+
 
 
 

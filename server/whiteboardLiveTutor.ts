@@ -11,6 +11,7 @@ import {
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   HighlightAnnotationStyle,
+  QuestionHighlightStyle,
   WhiteboardDrawCommand,
   WhiteboardFallbackLesson,
   WhiteboardLineKind,
@@ -21,14 +22,25 @@ import type {
 } from '../src/types/whiteboardTutor.ts';
 import { sanitizeInlineImage } from '../src/utils/whiteboardSync.ts';
 import { normalizeDiagramBox } from '../src/utils/diagramImageProcessor.ts';
+import { LIVE_ONE_SHOT_MODELS, LIVE_TUTOR_VOICE_MODELS } from './liveOneShotHelper.ts';
+import {
+  buildAdaptivePedagogyInstruction,
+  detectStudentDepthMode,
+  isRepeatConfusionSignal,
+} from './tutorPedagogyEngine.ts';
 
 export { sanitizeInlineImage };
 
-export const WHITEBOARD_LIVE_MODELS = [
-  'models/gemini-4-live',
-  'models/gemini-3.8-live',
-  'models/gemini-3.8-live-extended-thinking',
-  'models/gemini-3.1-flash-live-preview',
+export const WHITEBOARD_LIVE_MODELS = LIVE_TUTOR_VOICE_MODELS;
+
+export const WHITEBOARD_STEPS_LIVE_MODELS = LIVE_ONE_SHOT_MODELS;
+
+export const WHITEBOARD_VISION_OCR_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-4-hydrogen',
 ] as const;
 
 const SETUP_HANDSHAKE_TIMEOUT_MS = 5_500;
@@ -36,6 +48,46 @@ const MAX_CONCURRENT_WHITEBOARD_SESSIONS = 16;
 const IDLE_TIMEOUT_MS = 4 * 60 * 1000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
 const ALLOWED_VOICES = new Set(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
+
+const NAMED_NEON_COLOR_MAP: Record<string, string> = {
+  cyan: '#38bdf8',
+  amber: '#fbbf24',
+  fuchsia: '#f472b6',
+  emerald: '#34d399',
+  purple: '#c084fc',
+  orange: '#fb923c',
+};
+
+function normalizeMarkerColor(raw: unknown, fallback = '#fbbf24'): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return fallback;
+  return NAMED_NEON_COLOR_MAP[cleaned] || raw.trim();
+}
+
+/**
+ * Live-verified per-model minimal thinkingConfig for instant <800ms first audio & pen stroke.
+ * Prevents WebSocket 1007 errors on models with incompatible thinking parameters:
+ * - gemini-4-live & gemini-3.1-flash-live-preview -> thinkingLevel: MINIMAL
+ * - gemini-2.5-flash-native-audio-* -> thinkingBudget: 0
+ * - gemini-3.8-live-extended-thinking -> thinkingLevel: LOW (required by API)
+ * - gemini-3.8-live (base) -> omit thinkingConfig (both budget & level reject with 1007)
+ */
+export function buildLiveThinkingConfig(
+  modelName: string
+): { thinkingLevel?: ThinkingLevel; thinkingBudget?: number } | undefined {
+  const m = String(modelName || '').toLowerCase();
+  if (m.includes('extended-thinking')) {
+    return { thinkingLevel: ThinkingLevel.LOW };
+  }
+  if (m.includes('gemini-4-live') || m.includes('gemini-3.1-flash-live')) {
+    return { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  if (m.includes('gemini-2.5-flash-native-audio')) {
+    return { thinkingBudget: 0 };
+  }
+  return undefined;
+}
 
 let cachedLiveClient: GoogleGenAI | null = null;
 let cachedLiveApiKey = '';
@@ -274,6 +326,50 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'highlight_question_part',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Circles, underlines, or highlights an EXACT number, term, or phrase inside the top QUESTION header card right as you say "Upar question mein dekho..."!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        targetText: {
+          type: Type.STRING,
+          description: 'Exact substring from the top question header (e.g. "3", "4", "(a+b)²", "a²+2ab+b²").',
+        },
+        style: {
+          type: Type.STRING,
+          description: '"circle" | "underline" | "highlight"',
+        },
+        color: {
+          type: Type.STRING,
+          description: '"cyan" | "amber" | "fuchsia" | "emerald" (or vibrant neon hex).',
+        },
+      },
+      required: ['targetText'],
+    },
+  },
+  {
+    name: 'draw_arrow',
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      'Draws a glowing visual connector arrow showing how one term multiplies or substitutes into another (e.g. "a" -> "(a+b)") right as you say "Is jagah se yahan dekho...".',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        fromLabel: { type: Type.STRING, description: 'Source term or value (e.g. "a", "2ab", "x = 3").' },
+        toLabel: { type: Type.STRING, description: 'Target term or expression (e.g. "(a+b)", "Eq. (1)").' },
+        color: {
+          type: Type.STRING,
+          description: '"cyan" | "amber" | "fuchsia" | "emerald" (or vibrant neon hex).',
+        },
+      },
+      required: ['fromLabel', 'toLabel'],
+    },
+  },
 ];
 
 function clamp(n: unknown, min: number, max: number, fallback: number): number {
@@ -471,8 +567,36 @@ export function normalizeToolCallToDrawCommand(
         y: args.y !== undefined ? clamp(args.y, 0, 480, 100) : undefined,
         width: args.width !== undefined ? clamp(args.width, 20, 760, 180) : undefined,
         height: args.height !== undefined ? clamp(args.height, 20, 460, 80) : undefined,
-        color: typeof args.color === 'string' ? args.color : '#fbbf24',
+        color: typeof args.color === 'string' ? normalizeMarkerColor(args.color, '#fbbf24') : '#fbbf24',
         label: typeof args.label === 'string' ? args.label.slice(0, 80) : undefined,
+      };
+    }
+    case 'highlight_question_part': {
+      const targetText = String(args.targetText ?? args.target_text ?? '').trim();
+      if (!targetText) return null;
+      const rawStyle = String(args.style || 'circle').toLowerCase();
+      const style: QuestionHighlightStyle =
+        rawStyle === 'underline' || rawStyle === 'highlight' || rawStyle === 'circle'
+          ? rawStyle
+          : 'circle';
+      return {
+        type: 'highlight_question_part',
+        id: typeof args.id === 'string' ? args.id : undefined,
+        targetText: targetText.slice(0, 120),
+        style,
+        color: normalizeMarkerColor(args.color, '#fbbf24'),
+      };
+    }
+    case 'draw_arrow': {
+      const fromLabel = String(args.fromLabel ?? args.from_label ?? '').trim();
+      const toLabel = String(args.toLabel ?? args.to_label ?? '').trim();
+      if (!fromLabel || !toLabel) return null;
+      return {
+        type: 'draw_arrow',
+        id: typeof args.id === 'string' ? args.id : undefined,
+        fromLabel: fromLabel.slice(0, 80),
+        toLabel: toLabel.slice(0, 80),
+        color: normalizeMarkerColor(args.color, '#38bdf8'),
       };
     }
     default:
@@ -493,7 +617,7 @@ function buildWhiteboardTutorSystemInstruction(ctx?: WhiteboardStudentContext): 
     'YOUR LIVE SOLUTION BOARD STYLE: Write simply and naturally line-by-line right below "Answer :" — exactly like a real teacher solving on a notebook or clean board, NOT inside cramped rectangular step boxes!',
     'CRITICAL RULES:',
     '1. QUESTION HEADER: If an image/photo is provided (or extracted question text is included), call set_question_text FIRST with the clean question text + subject_tag. NEVER ask the student to re-share an image that is already provided.',
-    '2. NEVER call clear_board mid-solution. Keep the question, diagram, and every written line visible as you progress.',
+    '2. NEVER call clear_board mid-solution or on follow-up/barge-in doubts. Keep the question, diagram, and every written line visible as you progress and clarify.',
     '3. DIAGRAM ONLY WHEN NEEDED: If the question has or needs a geometric figure, triangle, circle, circuit, ray diagram, FBD, or graph, draw it cleanly ONCE using draw_triangle / draw_shape / write_text (inside x: 60..740, y: 40..420).',
     '4. NATURAL NOTEBOOK WRITING (USE write_board_line): Write the solution smoothly line by line with write_board_line(lineNumber: 1, 2, 3..., id: "line-1", "line-2"..., kind: "text" | "equation" | "note" | "conclusion"). Example flow:',
     '   - line-1 (text): माना √3 एक परिमेय संख्या है, अतः हम इसे p/q के रूप में लिख सकते हैं (जहाँ p तथा q सह-अभाज्य पूर्णांक हैं, q ≠ 0)',
@@ -501,7 +625,10 @@ function buildWhiteboardTutorSystemInstruction(ctx?: WhiteboardStudentContext): 
     '   - line-3 (note): (दोनों तरफ वर्ग करने पर)',
     '   - line-4 (equation): 3 = \\frac{p^2}{q^2}  ⇒  3q^2 = p^2  ...(समीकरण 1)',
     '   Keep it clean and concise — write only meaningful solving lines, never clutter the board with redundant filler.',
-    '5. VOICE-SYNCED MARKING ONLY (NO PREMATURE GHERA!): NEVER call highlight_element before you are actually speaking about that line! Only call highlight_element(targetId: "line-2", style: "underline" or "circle", color: "#fbbf24", triggerPhrase: "...") AT THE EXACT MOMENT you point to it verbally (e.g., when saying "यहाँ देखिए √3 = p/q है"), and ONLY on 1–3 truly key equations or the final conclusion.',
+    '5. VOICE-SYNCED MARKING & POINTER CUES (NEVER EXPLAIN A TERM SILENTLY!):',
+    '   - Right when referring to a number/term in the top question, speak "Upar question mein dekho..." and call highlight_question_part(targetText: "...", style: "circle"|"underline"|"highlight", color: "amber"|"cyan"|"fuchsia"|"emerald").',
+    '   - Right when pointing to a written equation/step, speak "Yahan dhyan do..." and call highlight_element(targetId: "line-2", style: "circle"|"underline", color: "#fbbf24", triggerPhrase: "..."). NEVER call highlight_element before speaking about that line!',
+    '   - Right when showing multiplication/substitution from one term to another (e.g. a into (a+b)), speak "Is jagah se yahan dekho..." and call draw_arrow(fromLabel: "a", toLabel: "(a+b)", color: "cyan").',
     '6. CLEAN SCHOOL MATH NOTATION: Use \\frac{a}{b} for fractions, x^2 for powers, \\sqrt{3} for roots, × for multiply, and plain gcd(a,b) (NEVER raw \\gcd).',
     '7. LANGUAGE: Match the student’s language naturally (Hindi/Hinglish with clear math terms for Hindi prompts or Bihar/CBSE Class 10; bilingual Hindi+English for JEE/NEET).',
     '8. Speak warmly like a real teacher explaining as you write: e.g. "हम इसे विरोधाभास विधि से हल करेंगे, इसलिए सबसे पहले मान लेते हैं..." synchronized with each line.',
@@ -510,10 +637,33 @@ function buildWhiteboardTutorSystemInstruction(ctx?: WhiteboardStudentContext): 
 
 const PREPARE_SOLUTION_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
   'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-4-hydrogen',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ] as const;
+
+const SMARTBOARD_MODEL_COOLDOWN_MS = 60_000;
+const smartboardModelCooldownUntil = new Map<string, number>();
+
+function isSmartboardModelCoolingDown(model: string): boolean {
+  const until = smartboardModelCooldownUntil.get(model) || 0;
+  return until > Date.now();
+}
+
+function markSmartboardModelCooldownIfNeeded(model: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/\b(404|429|503)\b|RESOURCE_EXHAUSTED|NOT_FOUND|quota|high demand/i.test(msg)) {
+    smartboardModelCooldownUntil.set(model, Date.now() + SMARTBOARD_MODEL_COOLDOWN_MS);
+  }
+}
+
+function getOrderedHealthyModels(models: readonly string[]): string[] {
+  const healthy = models.filter((m) => !isSmartboardModelCoolingDown(m));
+  return healthy.length > 0 ? healthy : [...models];
+}
 
 /**
  * Safely parses JSON returned by Gemini models even when math formulas inside strings contain
@@ -582,6 +732,12 @@ function buildModelConfigForSmartboardJson(
   systemInstruction: string,
   hasImages: boolean
 ): Record<string, unknown> {
+  if (/^gemma-/i.test(model)) {
+    return {
+      systemInstruction,
+      maxOutputTokens: 5200,
+    };
+  }
   if (model.startsWith('gemini-4')) {
     return {
       systemInstruction,
@@ -592,7 +748,7 @@ function buildModelConfigForSmartboardJson(
       maxOutputTokens: 5200,
     };
   }
-  if (model.startsWith('gemini-3')) {
+  if (/^gemini-3\.\d+-flash-lite/i.test(model)) {
     return {
       systemInstruction,
       responseMimeType: 'application/json',
@@ -602,13 +758,21 @@ function buildModelConfigForSmartboardJson(
       maxOutputTokens: 5200,
     };
   }
+  if (model.startsWith('gemini-3')) {
+    // Non-lite Gemini 3.5/3.6/3.7/3.8 Flash require ThinkingLevel.LOW+ (MINIMAL throws 400)
+    return {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
+      },
+      maxOutputTokens: 5200,
+    };
+  }
   return {
     systemInstruction,
     responseMimeType: 'application/json',
-    thinkingConfig: {
-      thinkingBudget: hasImages ? 1536 : 0,
-    },
-    maxOutputTokens: 6400,
+    maxOutputTokens: 5200,
   };
 }
 
@@ -671,9 +835,101 @@ function parseLiveBoardLinesList(rawList: unknown): WhiteboardLiveBoardLine[] {
 }
 
 /**
- * Fast server-side Vision OCR & Diagram Reader used by Live WebSocket when a student attaches a photo.
- * Guarantees the Live voice teacher ALWAYS receives the exact extracted question text + diagram details
- * and never hallucinates "please share the image".
+ * Dedicated Engine 1: Ultra-fast high-limit Vision OCR & Diagram Locator.
+ * Uses the highest-RPD active Vision models (gemini-3.5-flash-lite / gemini-3.1-flash-lite = 500 RPD each)
+ * so question extraction + diagramBox never blocks on heavy solution generation.
+ */
+export async function extractWhiteboardQuestionFromImages(params: {
+  prompt?: string;
+  images?: Array<{ data: string; mimeType: string }>;
+}): Promise<{
+  extractedQuestion: string;
+  highlightedQuestion: string;
+  subjectTag: string;
+  boardTitle: string;
+  diagramDescription: string;
+  diagramBox: [number, number, number, number] | null;
+  needsDiagram: boolean;
+} | null> {
+  const cleanPrompt = String(params.prompt || '').trim();
+  const cleanImgs = (params.images || [])
+    .map((img) => sanitizeInlineImage(img))
+    .filter((i): i is { data: string; mimeType: string } => Boolean(i))
+    .slice(0, 4);
+  if (cleanImgs.length === 0) return null;
+
+  const ai = getWhiteboardTextClient();
+  const sys = [
+    'You are an ultra-accurate Indian school/competitive exam (BSEB/CBSE/JEE/NEET) OCR & diagram locator.',
+    'Carefully inspect the attached photo(s) AND obey the student note (e.g., if the student says "Left side question A yani first ka solution karo", extract ONLY that specific question they asked for!).',
+    'Return ONLY valid JSON (no markdown code fence):',
+    '{',
+    '  "extractedQuestion": "EXACT, COMPLETE, UNTRUNCATED verbatim question text in its original language (Hindi/English), including ALL MCQ options (A), (B), (C), (D) and exact numbers/symbols/units/equations.",',
+    '  "highlightedQuestion": "Same exact question with 2-4 key values/terms wrapped in {{gold:...}}, {{cyan:...}}, or {{pink:...}}.",',
+    '  "subjectTag": "Maths | Physics | Chemistry | Biology | Hindi | English | Science | General",',
+    '  "boardTitle": "Short crisp title (max 56 chars)",',
+    '  "diagramDescription": "Accurate description of every label, resistor/value, vertex, angle, arrow, or axis in the relevant figure/circuit/diagram. Empty string if no diagram.",',
+    '  "diagramBox": [200, 100, 520, 900]',
+    '}',
+    'DIAGRAM BOX RULE: If the requested question has a diagram/figure/circuit/graph, set "diagramBox" to [ymin, xmin, ymax, xmax] normalized in 0..1000 tightly enclosing ONLY that diagram figure and its labels (excluding question paragraphs and options). If NO diagram exists, set "diagramBox": null.',
+  ].join('\n');
+
+  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
+    ...cleanImgs.map((img) => ({ inlineData: { data: img.data, mimeType: img.mimeType } })),
+    {
+      text: cleanPrompt
+        ? `Student instruction: "${cleanPrompt}". Extract the COMPLETE verbatim question that the student is pointing to (including all values/options) and exact diagramBox.`
+        : 'Extract the COMPLETE verbatim question text, all numbers/equations, ALL MCQ options (A)-(D), and exact diagramBox from the attached image(s).',
+    },
+  ];
+
+  for (const model of getOrderedHealthyModels(WHITEBOARD_VISION_OCR_MODELS)) {
+    try {
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: buildModelConfigForSmartboardJson(model, sys, true) as never,
+      });
+      const rawText = (resp.text || '').trim();
+      if (!rawText) continue;
+      const parsed = safeParseSmartboardJson<{
+        extractedQuestion?: string;
+        highlightedQuestion?: string;
+        subjectTag?: string;
+        boardTitle?: string;
+        diagramDescription?: string;
+        diagramBox?: unknown;
+      }>(rawText);
+      if (!parsed) continue;
+      const extractedQuestion = String(parsed.extractedQuestion || '').trim();
+      if (!extractedQuestion) continue;
+      const diagramBox = normalizeDiagramBox(parsed.diagramBox);
+      return {
+        extractedQuestion: extractedQuestion.slice(0, 2800),
+        highlightedQuestion: String(parsed.highlightedQuestion || extractedQuestion)
+          .trim()
+          .slice(0, 2800),
+        subjectTag: String(parsed.subjectTag || '').trim().slice(0, 40),
+        boardTitle: String(parsed.boardTitle || extractedQuestion.slice(0, 56))
+          .trim()
+          .slice(0, 80),
+        diagramDescription: String(parsed.diagramDescription || '').trim().slice(0, 1000),
+        diagramBox,
+        needsDiagram: Boolean(diagramBox || (parsed.diagramDescription || '').trim().length > 12),
+      };
+    } catch (err) {
+      markSmartboardModelCooldownIfNeeded(model, err);
+      console.warn(
+        `[WhiteboardVisionOCR] ${model} failed:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+  return null;
+}
+
+/**
+ * Legacy internal wrapper used by Live WebSocket prompt handler if client didn't pre-extract OCR.
  */
 async function inspectImageForLivePrompt(
   images: Array<{ data: string; mimeType: string }>,
@@ -685,67 +941,247 @@ async function inspectImageForLivePrompt(
   diagramBox: [number, number, number, number] | null;
   diagramCommands: WhiteboardDrawCommand[];
 } | null> {
-  const cleanImgs = images
-    .map((img) => sanitizeInlineImage(img))
-    .filter((i): i is { data: string; mimeType: string } => Boolean(i))
-    .slice(0, 4);
-  if (cleanImgs.length === 0) return null;
+  const res = await extractWhiteboardQuestionFromImages({ prompt: userPrompt, images });
+  if (!res) return null;
+  return {
+    extractedQuestion: res.extractedQuestion,
+    subjectTag: res.subjectTag,
+    diagramDescription: res.diagramDescription,
+    diagramBox: res.diagramBox,
+    diagramCommands: [],
+  };
+}
 
-  const ai = getWhiteboardTextClient();
-  const sys = [
-    'You are an ultra-accurate Indian school/competitive exam (JEE/NEET/CBSE) OCR & diagram locator.',
-    'Inspect the attached photo(s) carefully and return ONLY valid JSON:',
-    '{',
-    '  "extractedQuestion": "EXACT, COMPLETE, UNTRUNCATED verbatim question text in its original language (Hindi/English), including ALL MCQ options (A), (B), (C), (D) completely from start to finish and exact numbers/symbols/equations.",',
-    '  "subjectTag": "Maths | Physics | Chemistry | Biology | Hindi | English | Science | General",',
-    '  "diagramDescription": "If there is ANY diagram/figure/circuit/graph/triangle/table in the image, describe every label, vertex, angle, value, and arrow accurately. Empty string if no diagram.",',
-    '  "diagramBox": [200, 100, 520, 900]',
-    '}',
-    'DIAGRAM BOX RULE: If the photo contains a physics/geometry/chemistry/bio diagram or figure, set "diagramBox" to [ymin, xmin, ymax, xmax] normalized in 0..1000 tightly enclosing ONLY the diagram figure and its labels (excluding question paragraphs, options A/B/C/D, and any YouTube overlays/stickers). If there is NO diagram in the image, set "diagramBox": null.',
+const SAVE_STEPS_AND_SOLUTION_TOOL: FunctionDeclaration = {
+  name: 'save_steps_and_solution',
+  behavior: Behavior.NON_BLOCKING,
+  description:
+    'Saves the complete, double-checked accurate Steps tab, Solution tab (full textbook/AI-chat answer), and Live Board reference lines, then immediately ends this session.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      subjectTag: { type: Type.STRING, description: 'Short subject label e.g. Physics, Maths, Chemistry' },
+      boardTitle: { type: Type.STRING, description: 'Short crisp topic title (max 60 chars)' },
+      highlightedQuestion: {
+        type: Type.STRING,
+        description: 'Exact question with 2-4 focus terms wrapped in {{gold:...}}, {{cyan:...}}, or {{pink:...}}',
+      },
+      fullExplanationIntro: { type: Type.STRING, description: 'Warm 1-sentence concept overview' },
+      steps: {
+        type: Type.ARRAY,
+        description: 'Clear numbered derivation steps strictly for the Steps tab',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            stepNumber: { type: Type.NUMBER },
+            title: { type: Type.STRING },
+            formula: { type: Type.STRING },
+            explanation: { type: Type.STRING },
+            color: { type: Type.STRING },
+          },
+          required: ['stepNumber', 'title', 'formula', 'explanation'],
+        },
+      },
+      fullSolutionMarkdown: {
+        type: Type.STRING,
+        description:
+          'Complete direct textbook/board-exam written answer with clear headings, separated equations, and final conclusion/Hence Proved.',
+      },
+      finalAnswer: {
+        type: Type.STRING,
+        description: 'Verified crisp final answer with exact units/correct option(s).',
+      },
+      liveBoardLines: {
+        type: Type.ARRAY,
+        description: '6-12 natural notebook lines for fallback board display if Live Voice drops.',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            lineNumber: { type: Type.NUMBER },
+            kind: { type: Type.STRING },
+            text: { type: Type.STRING },
+          },
+          required: ['lineNumber', 'text'],
+        },
+      },
+    },
+    required: ['steps', 'fullSolutionMarkdown', 'finalAnswer'],
+  },
+};
+
+/**
+ * Dedicated Engine 2 (PRIMARY): One-Shot Live API Session (UNLIMITED RPD) strictly for Steps & Solution!
+ * Opens a fast Live session, receives verified structured Steps + Solution via `save_steps_and_solution`,
+ * and IMMEDIATELY calls `session.close()` so zero session resources linger.
+ */
+async function generateStepsAndSolutionViaOneShotLive(params: {
+  questionText: string;
+  userPrompt: string;
+  diagramDescription?: string;
+  images?: Array<{ data: string; mimeType: string }>;
+  profileLine?: string;
+}): Promise<{
+  subjectTag?: string;
+  boardTitle?: string;
+  highlightedQuestion?: string;
+  fullExplanationIntro?: string;
+  steps: WhiteboardPremadeStep[];
+  fullSolutionMarkdown: string;
+  finalAnswer: string;
+  liveBoardLines: WhiteboardLiveBoardLine[];
+} | null> {
+  const liveAi = getWhiteboardLiveClient();
+  const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
+
+  const sysInstruction = [
+    `You are an ultra-accurate Indian exam solver preparing the Steps and Solution tabs for StudyQuiz AI${
+      params.profileLine ? ` (${params.profileLine})` : ''
+    }.`,
+    'ACCURACY IS CRITICAL: Independently solve and double-check every formula, arithmetic calculation, sign (+/-), unit, series/parallel resistance, and MCQ option BEFORE calling save_steps_and_solution. NEVER give a wrong answer or skip calculations!',
+    'IMMEDIATELY call the tool save_steps_and_solution(...) once with:',
+    '- steps: clean numbered steps (Step 1, Step 2, ...) with exact formula and 1-2 line explanation.',
+    '- fullSolutionMarkdown: complete direct textbook/AI-chat style answer with clear headings (e.g. दिया है / सिद्ध करना है / उपपत्ति / चरण 1..4 / निष्कर्ष or English equivalents), separated equations, and verified final answer.',
+    '- finalAnswer: crisp verified final answer with exact units or correct option.',
+    '- liveBoardLines: 6 to 12 natural flowing derivation lines ending with the verified conclusion.',
+    'Match the student question language (Hindi Devanagari for Hindi, clear English for English, Hinglish if Hinglish). Do NOT wrap equations in $...$ dollars.',
   ].join('\n');
 
-  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
-    ...cleanImgs.map((img) => ({ inlineData: { data: img.data, mimeType: img.mimeType } })),
-    {
-      text: userPrompt
-        ? `User note: "${userPrompt}". Extract the COMPLETE untruncated question (including all options A/B/C/D) and exact diagramBox from the image(s).`
-        : 'Extract the COMPLETE untruncated question text, ALL MCQ options (A)-(D), equations, and exact diagramBox from the attached image(s).',
-    },
-  ];
+  const promptParts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
+  if (params.images && params.images.length > 0) {
+    for (const img of params.images.slice(0, 2)) {
+      promptParts.push({ inlineData: { data: img.data, mimeType: img.mimeType } });
+    }
+  }
+  promptParts.push({
+    text: [
+      params.questionText ? `VERIFIED QUESTION:\n${params.questionText}` : '',
+      params.userPrompt && params.userPrompt !== params.questionText
+        ? `STUDENT INSTRUCTION:\n${params.userPrompt}`
+        : '',
+      params.diagramDescription ? `DIAGRAM DETAILS:\n${params.diagramDescription}` : '',
+      'Solve completely with 100% accuracy and IMMEDIATELY call save_steps_and_solution.',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  });
 
-  for (const model of PREPARE_SOLUTION_MODELS) {
+  for (const modelName of getOrderedHealthyModels(WHITEBOARD_STEPS_LIVE_MODELS)) {
     try {
-      const resp = await ai.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts }],
-        config: buildModelConfigForSmartboardJson(model, sys, true) as never,
+      const rawArgs = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
+        let settled = false;
+        let sessionRef: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+
+        const finish = (val: Record<string, unknown> | null, err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          try {
+            sessionRef?.close();
+          } catch {
+            // ignore
+          }
+          if (err) reject(err);
+          else resolve(val);
+        };
+
+        const timeoutId = setTimeout(() => {
+          finish(null, new Error(`One-shot Live steps timeout on ${modelName}`));
+        }, 9_500);
+
+        liveAi.live
+          .connect({
+            model: modelName,
+            config: {
+              responseModalities: [Modality.AUDIO],
+              systemInstruction: sysInstruction,
+              tools: [{ functionDeclarations: [SAVE_STEPS_AND_SOLUTION_TOOL] }],
+            },
+            callbacks: {
+              onmessage: (msg: LiveServerMessage) => {
+                const calls = msg.toolCall?.functionCalls ?? [];
+                for (const call of calls) {
+                  if (call.name === 'save_steps_and_solution' && call.args) {
+                    finish(call.args as Record<string, unknown>);
+                    return;
+                  }
+                }
+              },
+              onerror: (err) => {
+                finish(null, new Error(String((err as { message?: string })?.message || 'Live error')));
+              },
+              onclose: (ev) => {
+                const info = (ev as { reason?: string; code?: number })?.reason || (ev as { code?: number })?.code || 'closed';
+                finish(null, new Error(`Live closed before tool call (${info})`));
+              },
+            },
+          })
+          .then((s) => {
+            if (settled) {
+              try {
+                s.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            sessionRef = s;
+            s.sendClientContent({
+              turns: [{ role: 'user', parts: promptParts }],
+              turnComplete: true,
+            });
+          })
+          .catch((err) => {
+            finish(null, err instanceof Error ? err : new Error(String(err)));
+          });
       });
-      const rawText = (resp.text || '').trim();
-      if (!rawText) continue;
-      const parsed = safeParseSmartboardJson<{
-        extractedQuestion?: string;
-        subjectTag?: string;
-        diagramDescription?: string;
-        diagramBox?: unknown;
-      }>(rawText);
-      if (!parsed) continue;
-      const extractedQuestion = String(parsed.extractedQuestion || '').trim();
-      if (!extractedQuestion) continue;
+
+      if (!rawArgs) continue;
+      const rawSteps = Array.isArray(rawArgs.steps) ? rawArgs.steps : [];
+      const steps: WhiteboardPremadeStep[] = rawSteps
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .filter((s) => Boolean(s.formula || s.explanation))
+        .slice(0, 14)
+        .map((s, idx) => ({
+          stepNumber: Number(s.stepNumber) || idx + 1,
+          title: String(s.title || `Step ${idx + 1}`).slice(0, 100),
+          formula: String(s.formula || '').slice(0, 420),
+          explanation: typeof s.explanation === 'string' ? s.explanation.slice(0, 420) : '',
+          color: typeof s.color === 'string' ? s.color : palette[idx % palette.length],
+        }));
+
+      const fullSolutionMarkdown =
+        typeof rawArgs.fullSolutionMarkdown === 'string' ? rawArgs.fullSolutionMarkdown.trim() : '';
+      const finalAnswer =
+        typeof rawArgs.finalAnswer === 'string' ? rawArgs.finalAnswer.trim() : '';
+
+      if (steps.length === 0 && !fullSolutionMarkdown) continue;
+
       return {
-        extractedQuestion: extractedQuestion.slice(0, 2800),
-        subjectTag: String(parsed.subjectTag || '').trim().slice(0, 40),
-        diagramDescription: String(parsed.diagramDescription || '').trim().slice(0, 900),
-        diagramBox: normalizeDiagramBox(parsed.diagramBox),
-        // Never emit ugly synthetic SVG lines over a real photo — the high-contrast cropped photo diagram is displayed!
-        diagramCommands: [],
+        subjectTag: typeof rawArgs.subjectTag === 'string' ? rawArgs.subjectTag.trim().slice(0, 40) : undefined,
+        boardTitle: typeof rawArgs.boardTitle === 'string' ? rawArgs.boardTitle.trim().slice(0, 80) : undefined,
+        highlightedQuestion:
+          typeof rawArgs.highlightedQuestion === 'string'
+            ? rawArgs.highlightedQuestion.trim().slice(0, 2800)
+            : undefined,
+        fullExplanationIntro:
+          typeof rawArgs.fullExplanationIntro === 'string' ? rawArgs.fullExplanationIntro.trim() : '',
+        steps,
+        fullSolutionMarkdown:
+          fullSolutionMarkdown ||
+          steps.map((st) => `### Step ${st.stepNumber}: ${st.title}\n${st.formula}\n${st.explanation}`).join('\n\n'),
+        finalAnswer,
+        liveBoardLines: parseLiveBoardLinesList(rawArgs.liveBoardLines),
       };
     } catch (err) {
+      markSmartboardModelCooldownIfNeeded(modelName, err);
       console.warn(
-        `[WhiteboardLiveImageInspect] ${model} failed:`,
+        `[WhiteboardStepsOneShotLive] ${modelName} failed:`,
         err instanceof Error ? err.message : String(err)
       );
     }
   }
+
   return null;
 }
 
@@ -753,6 +1189,15 @@ export async function prepareWhiteboardSolution(params: {
   prompt: string;
   images?: Array<{ data: string; mimeType: string }>;
   studentContext?: WhiteboardStudentContext;
+  preExtracted?: {
+    extractedQuestion?: string;
+    highlightedQuestion?: string;
+    subjectTag?: string;
+    boardTitle?: string;
+    diagramDescription?: string;
+    diagramBox?: [number, number, number, number] | null;
+    needsDiagram?: boolean;
+  };
 }): Promise<WhiteboardPreparedSolution> {
   const cleanPrompt = String(params.prompt || '').trim();
   const images = (params.images || [])
@@ -770,16 +1215,38 @@ export async function prepareWhiteboardSolution(params: {
       cleanPrompt
     );
 
+  // Step 1: If images are attached and OCR wasn't already done by the client, run dedicated fast Vision OCR FIRST!
+  let ocrResult = params.preExtracted?.extractedQuestion
+    ? {
+        extractedQuestion: params.preExtracted.extractedQuestion,
+        highlightedQuestion: params.preExtracted.highlightedQuestion || params.preExtracted.extractedQuestion,
+        subjectTag: params.preExtracted.subjectTag || '',
+        boardTitle: params.preExtracted.boardTitle || '',
+        diagramDescription: params.preExtracted.diagramDescription || '',
+        diagramBox: params.preExtracted.diagramBox ?? null,
+        needsDiagram: Boolean(params.preExtracted.needsDiagram || params.preExtracted.diagramBox),
+      }
+    : null;
+
+  if (!ocrResult && images.length > 0) {
+    ocrResult = await extractWhiteboardQuestionFromImages({ prompt: cleanPrompt, images });
+  }
+
+  const effectiveQuestionText =
+    ocrResult?.extractedQuestion || (isGenericImagePrompt ? '' : cleanPrompt);
+
   const fallback: WhiteboardPreparedSolution = {
-    extractedQuestion: isGenericImagePrompt ? '' : cleanPrompt,
-    diagramDescription: '',
-    diagramBox: null,
-    subjectTag: ctx?.subject || '',
-    highlightedQuestion: isGenericImagePrompt ? '' : cleanPrompt,
-    boardTitle: (cleanPrompt || 'Step-by-Step Solution').slice(0, 72),
-    needsDiagram: /\b(triangle|circle|lens|mirror|ray|circuit|graph|vector|angle|prism|force|fbd|pythagoras|geometry|diagram)\b/i.test(
-      cleanPrompt
-    ),
+    extractedQuestion: effectiveQuestionText,
+    diagramDescription: ocrResult?.diagramDescription || '',
+    diagramBox: ocrResult?.diagramBox ?? null,
+    subjectTag: ocrResult?.subjectTag || ctx?.subject || '',
+    highlightedQuestion: ocrResult?.highlightedQuestion || effectiveQuestionText,
+    boardTitle: (ocrResult?.boardTitle || effectiveQuestionText || cleanPrompt || 'Step-by-Step Solution').slice(0, 72),
+    needsDiagram:
+      Boolean(ocrResult?.needsDiagram || ocrResult?.diagramBox) ||
+      /\b(triangle|circle|lens|mirror|ray|circuit|graph|vector|angle|prism|force|fbd|pythagoras|geometry|diagram)\b/i.test(
+        effectiveQuestionText || cleanPrompt
+      ),
     diagramCommands: [],
     liveBoardLines: [],
     steps: [],
@@ -788,25 +1255,50 @@ export async function prepareWhiteboardSolution(params: {
     finalAnswer: '',
   };
 
-  if (!cleanPrompt && images.length === 0) return fallback;
+  if (!cleanPrompt && images.length === 0 && !effectiveQuestionText) return fallback;
 
+  // Step 2 (PRIMARY — UNLIMITED RPD): Dedicated One-Shot Live API Session strictly for Steps & Solution!
+  // For text questions (or image questions where OCR already extracted the full question + diagram),
+  // use a dedicated Live API session that immediately saves accurate Steps + Solution and closes cleanly!
+  if (effectiveQuestionText) {
+    const liveOneShot = await generateStepsAndSolutionViaOneShotLive({
+      questionText: effectiveQuestionText,
+      userPrompt: cleanPrompt,
+      diagramDescription: ocrResult?.diagramDescription,
+      images: images.length > 0 ? images : undefined,
+      profileLine,
+    });
+    if (liveOneShot && (liveOneShot.steps.length > 0 || liveOneShot.fullSolutionMarkdown)) {
+      return {
+        ...fallback,
+        subjectTag: liveOneShot.subjectTag || fallback.subjectTag,
+        boardTitle: liveOneShot.boardTitle || fallback.boardTitle,
+        highlightedQuestion: liveOneShot.highlightedQuestion || fallback.highlightedQuestion,
+        fullExplanationIntro: liveOneShot.fullExplanationIntro || '',
+        steps: liveOneShot.steps,
+        fullSolutionMarkdown: liveOneShot.fullSolutionMarkdown,
+        finalAnswer: liveOneShot.finalAnswer,
+        liveBoardLines: liveOneShot.liveBoardLines,
+      };
+    }
+  }
+
+  // Step 3 (AUTOMATIC HIGH-LIMIT REST FALLBACK CHAIN): gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-3.6-flash -> gemini-4-hydrogen -> gemma-4
   const ai = getWhiteboardTextClient();
   const systemText = [
     `You are preparing THREE distinct, crystal-clear views for StudyQuiz AI Smartboard${profileLine ? ` (${profileLine})` : ''}:`,
+    'ACCURACY CHECK: Independently verify every calculation, sign (+/-), unit, circuit value, and MCQ option before responding.',
     '1) "steps": Structured numbered steps (Step 1, Step 2, Step 3...) strictly for the Steps tab.',
-    '2) "fullSolutionMarkdown": A COMPLETE, direct, natural textbook/AI-chat style answer strictly for the Solution tab — just like a top teacher writing a full board-exam solution! Example style for a Hindi proof:',
-    '   - 1-line helpful intro (e.g. "यह प्रश्न कक्षा 10 की गणित (वास्तविक संख्याएँ) की बोर्ड परीक्षाओं में बार-बार पूछा जाता है। इसे हम विरोधाभास विधि से सिद्ध करेंगे:")',
-    '   - Clear headings on their own lines like "सिद्ध करना है:", "दिया है:", "उपपत्ति (Proof):", "चरण 1: विपरीत मानना", "चरण 2: दोनों पक्षों का वर्ग करना", "निष्कर्ष:", "(इति सिद्धम् / Hence Proved)" (or matching English headings if question is in English).',
-    '   - Equations cleanly placed on separate lines using \\\\frac{a}{b}, x^2, \\\\sqrt{3}, gcd(a,b)=1 (NEVER raw \\\\gcd).',
-    '3) "liveBoardLines": 7 to 14 COMPLETE, natural notebook-style worked lines written directly under "Answer :" for the Live Solution tab (NO step boxes — just natural derivation lines). FORBIDDEN: NEVER write lazy placeholder lines like "Evaluate options (A), (B), (C), (D)" or "Similarly find...". You MUST explicitly compute EVERY formula, verify EVERY MCQ option (A), (B), (C), (D) with its exact value, and end with a "conclusion" line stating the exact verified Final Answer / correct option(s)!',
+    '2) "fullSolutionMarkdown": A COMPLETE, direct, natural textbook/AI-chat style answer strictly for the Solution tab — clear headings, separated equations, and final conclusion/Hence Proved.',
+    '3) "liveBoardLines": 7 to 14 COMPLETE, natural notebook-style worked lines written directly under "Answer :" ending with a "conclusion" line stating the exact verified Final Answer.',
     'Return ONLY valid JSON matching this exact shape (no markdown code fence):',
     '{',
-    '  "extractedQuestion": "COMPLETE verbatim question text transcribed from the image/prompt — DO NOT TRUNCATE OR SKIP ANY OPTION (A), (B), (C), (D) or diagram values. NEVER output generic filler like Analyze this photo.",',
+    '  "extractedQuestion": "COMPLETE verbatim question text — DO NOT TRUNCATE OR SKIP ANY OPTION (A), (B), (C), (D) or diagram values.",',
     '  "diagramDescription": "Accurate description of any diagram/figure/circuit/graph in the image (empty string if none).",',
-    '  "diagramBox": [ymin, xmin, ymax, xmax] (integers 0..1000 tightly enclosing ONLY the visual diagram/figure and its axis/dimension labels inside the attached image — exclude the printed question paragraph and options text; set to null if no visual figure exists or no image attached),',
-    '  "subjectTag": "Short subject label e.g. Physics, Maths, Chemistry, Biology, Hindi, English",',
+    '  "diagramBox": [ymin, xmin, ymax, xmax] (integers 0..1000 tightly enclosing ONLY the visual diagram/figure inside the attached image; null if none),',
+    '  "subjectTag": "Physics | Maths | Chemistry | Biology | Hindi | English | Science | General",',
     '  "boardTitle": "Short topic title (max 60 chars)",',
-    '  "highlightedQuestion": "Same COMPLETE exact question (including ALL options A, B, C, D) with 2-4 key focus terms wrapped in {{gold:...}}, {{cyan:...}}, {{pink:...}}, or {{green:...}}",',
+    '  "highlightedQuestion": "Same COMPLETE exact question with 2-4 key focus terms wrapped in {{gold:...}}, {{cyan:...}}, {{pink:...}}, or {{green:...}}",',
     '  "needsDiagram": true or false,',
     '  "diagramCommands": [ { "tool": "draw_triangle" | "draw_shape" | "write_text", "args": { ... } } ],',
     '  "liveBoardLines": [',
@@ -817,9 +1309,9 @@ export async function prepareWhiteboardSolution(params: {
     '  ],',
     '  "fullExplanationIntro": "Warm 1-sentence concept overview",',
     '  "fullSolutionMarkdown": "Complete natural AI/board-exam style answer with clear headings, separated equation lines, explicit option-by-option check if MCQ, and final conclusion/Hence Proved",',
-    '  "finalAnswer": "Crisp verified final answer with exact correct option(s)/units or (इति सिद्धम् / Hence Proved)"',
+    '  "finalAnswer": "Crisp verified final answer with exact correct option(s)/units"',
     '}',
-    'RULES: Match the question language faithfully (Hindi/Devanagari for Hindi questions; clear English for English questions; Hinglish if Hinglish). NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. NEVER write raw \\\\gcd or raw slash fractions when \\\\frac{a}{b} works; for vectors use Unicode like L⃗, ω⃗, k̂ or \\\\vec{L}, \\\\hat{k}. If an image is attached, set "diagramCommands": [] because the UI renders the real cropped high-contrast diagram from "diagramBox"! In liveBoardLines, include ALL derivation lines through the verified Final Answer (at least 7 lines for multi-part/MCQ problems, NEVER stopping at a summary placeholder), and set highlightStyle to "underline" or "circle" ONLY on 1-2 truly key equations/conclusion, and "none" on normal lines.',
+    'RULES: Match the question language faithfully. NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. If an image is attached, set "diagramCommands": [].',
   ].join('\n');
 
   const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
@@ -832,16 +1324,29 @@ export async function prepareWhiteboardSolution(params: {
     });
   }
   parts.push({
-    text: isGenericImagePrompt
-      ? 'Carefully read the COMPLETE verbatim question, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON with extractedQuestion, diagramBox, liveBoardLines (complete through finalAnswer), steps, and fullSolutionMarkdown.'
-      : cleanPrompt,
+    text: effectiveQuestionText
+      ? [
+          `QUESTION:\n${effectiveQuestionText}`,
+          ocrResult?.diagramDescription ? `DIAGRAM DETAILS:\n${ocrResult.diagramDescription}` : '',
+          cleanPrompt && cleanPrompt !== effectiveQuestionText ? `STUDENT NOTE:\n${cleanPrompt}` : '',
+          'Solve completely and return the JSON with steps, fullSolutionMarkdown, liveBoardLines, and finalAnswer.',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : 'Carefully read the COMPLETE verbatim question, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON.',
   });
 
-  for (const model of PREPARE_SOLUTION_MODELS) {
+  for (const model of getOrderedHealthyModels(PREPARE_SOLUTION_MODELS)) {
+    // Gemma models are text-only if images are attached without OCR text
+    if (/^gemma-/i.test(model) && images.length > 0 && !effectiveQuestionText) continue;
+    const modelParts =
+      /^gemma-/i.test(model)
+        ? parts.filter((p): p is { text: string } => 'text' in p)
+        : parts;
     try {
       const resp = await ai.models.generateContent({
         model,
-        contents: [{ role: 'user', parts }],
+        contents: [{ role: 'user', parts: modelParts }],
         config: buildModelConfigForSmartboardJson(model, systemText, images.length > 0) as never,
       });
       const rawText = (resp.text || '').trim();
@@ -871,17 +1376,17 @@ export async function prepareWhiteboardSolution(params: {
       const extractedQuestion = (
         typeof parsed.extractedQuestion === 'string' && parsed.extractedQuestion.trim()
           ? parsed.extractedQuestion.trim()
-          : typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
-            ? parsed.highlightedQuestion.trim()
-            : fallback.extractedQuestion || cleanPrompt
+          : fallback.extractedQuestion || cleanPrompt
       ).slice(0, 2800);
 
-      const diagramBox = images.length > 0 ? normalizeDiagramBox(parsed.diagramBox) : null;
+      const diagramBox =
+        ocrResult?.diagramBox ?? (images.length > 0 ? normalizeDiagramBox(parsed.diagramBox) : null);
 
       return {
         extractedQuestion,
         diagramDescription:
-          typeof parsed.diagramDescription === 'string' ? parsed.diagramDescription.trim() : '',
+          (typeof parsed.diagramDescription === 'string' ? parsed.diagramDescription.trim() : '') ||
+          fallback.diagramDescription,
         diagramBox,
         subjectTag:
           typeof parsed.subjectTag === 'string' && parsed.subjectTag.trim()
@@ -890,7 +1395,7 @@ export async function prepareWhiteboardSolution(params: {
         highlightedQuestion: (
           typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
             ? parsed.highlightedQuestion.trim()
-            : extractedQuestion
+            : fallback.highlightedQuestion || extractedQuestion
         ).slice(0, 2800),
         boardTitle:
           typeof parsed.boardTitle === 'string' && parsed.boardTitle.trim()
@@ -910,6 +1415,7 @@ export async function prepareWhiteboardSolution(params: {
         finalAnswer: typeof parsed.finalAnswer === 'string' ? parsed.finalAnswer.trim() : '',
       };
     } catch (err) {
+      markSmartboardModelCooldownIfNeeded(model, err);
       console.warn(
         `[WhiteboardPrepareSolution] ${model} failed:`,
         err instanceof Error ? err.message : String(err)
@@ -993,7 +1499,8 @@ export async function generateSmartboardFallbackLesson(params: {
 
   const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
 
-  for (const model of PREPARE_SOLUTION_MODELS) {
+  for (const model of getOrderedHealthyModels(PREPARE_SOLUTION_MODELS)) {
+    if (/^gemma-/i.test(model) && images.length > 0) continue;
     try {
       const resp = await ai.models.generateContent({
         model,
@@ -1225,6 +1732,8 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
     let lastActivityMs = Date.now();
     let activeModel = '';
     let sessionHasPhotoDiagram = false;
+    let sessionQuestionText = '';
+    let repeatDoubtCount = 0;
 
     const touch = () => {
       lastActivityMs = Date.now();
@@ -1434,21 +1943,27 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                 failEarly(`Live setupComplete timeout (${SETUP_HANDSHAKE_TIMEOUT_MS}ms) on ${modelName}`);
               }, SETUP_HANDSHAKE_TIMEOUT_MS);
 
+              const liveConnectConfig: Record<string, unknown> = {
+                responseModalities: [Modality.AUDIO],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: chosenVoice },
+                  },
+                },
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                systemInstruction,
+                tools: [{ functionDeclarations: WHITEBOARD_TOOL_DECLARATIONS }],
+              };
+              const thinkingConfig = buildLiveThinkingConfig(modelName);
+              if (thinkingConfig) {
+                liveConnectConfig.thinkingConfig = thinkingConfig;
+              }
+
               ai.live
                 .connect({
                   model: modelName,
-                  config: {
-                    responseModalities: [Modality.AUDIO],
-                    speechConfig: {
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: chosenVoice },
-                      },
-                    },
-                    inputAudioTranscription: {},
-                    outputAudioTranscription: {},
-                    systemInstruction,
-                    tools: [{ functionDeclarations: WHITEBOARD_TOOL_DECLARATIONS }],
-                  },
+                  config: liveConnectConfig as never,
                   callbacks: {
                     onmessage: (message: LiveServerMessage) => {
                       if (!settled && (message as { setupComplete?: unknown }).setupComplete) {
@@ -1652,7 +2167,22 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
             : [];
           const finalAns = String(packet.finalAnswer || '').trim();
 
-          const promptSections: string[] = [];
+          if (extractedQ && !packet.isContinuation) {
+            sessionQuestionText = extractedQ;
+          } else if (text && !sessionQuestionText && !packet.isContinuation) {
+            sessionQuestionText = text;
+          } else if (text && !packet.isContinuation && isRepeatConfusionSignal(text)) {
+            repeatDoubtCount += 1;
+          }
+
+          const adaptiveMode = detectStudentDepthMode(
+            extractedQ || sessionQuestionText || text,
+            text,
+            repeatDoubtCount
+          );
+          const adaptivePedagogyBlock = buildAdaptivePedagogyInstruction(adaptiveMode);
+
+          const promptSections: string[] = [adaptivePedagogyBlock];
           if (packet.isContinuation) {
             promptSections.push(
               text ||
@@ -1692,12 +2222,13 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
             );
           }
 
-          if (promptSections.length > 0) {
+          if (promptSections.length > 1) {
             promptSections.push(
               'TEACHING RULES:\n' +
                 '1. Start solving IMMEDIATELY! Call write_board_line progressively for EVERY line of the solution (Line 1, Line 2, ... up to the Final Answer conclusion) while speaking warmly and continuously without pausing.\n' +
                 '2. NEVER stop after just introducing the topic — ALWAYS finish writing and explaining the complete derivation and Final Answer in one smooth lesson.\n' +
-                '3. Only call highlight_element AT THE EXACT MOMENT you verbally emphasize a key equation or final result (max 1-2 highlights total).'
+                '3. Use highlight_question_part ("Upar question mein dekho..."), highlight_element ("Yahan dhyan do..."), and draw_arrow ("Is jagah se yahan dekho...") right as you speak about each key term.\n' +
+                '4. On follow-up/barge-in doubts, NEVER call clear_board — keep previous steps visible and circle/point to the exact step being clarified.'
             );
           }
 

@@ -2,33 +2,51 @@ import { ThinkingLevel, type GoogleGenAI } from '@google/genai';
 import type { ChapterAiContext } from '../src/types.ts';
 import { buildStructuredMultiTurnContents, getGeminiClient } from './gemini.ts';
 
-export const FAST_STREAM_PRIMARY_MODEL = 'gemini-2.5-flash';
+export const FAST_STREAM_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 export const FAST_STREAM_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-4-hydrogen',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ] as const;
 
 export const DEEP_VISION_STREAM_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-4-hydrogen',
-  'gemini-2.5-flash-lite',
 ] as const;
 
 export const FAST_STREAM_MODEL_LABELS: Record<string, string> = {
-  'gemini-2.5-flash': 'Gemini 2.5 Flash',
-  'gemini-2.5-pro': 'Gemini 2.5 Pro',
-  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
-  'gemini-3-flash-preview': 'Gemini 3 Flash',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite',
+  'gemini-3.8-flash': 'Gemini 3.8 Flash',
+  'gemini-3.6-flash': 'Gemini 3.6 Flash',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemma-4-31b-it': 'Gemma 4 31B',
+  'gemma-4-26b-a4b-it': 'Gemma 4 26B',
 };
+
+const streamModelCooldownUntil = new Map<string, number>();
+
+export function clearStreamModelCooldowns(): void {
+  streamModelCooldownUntil.clear();
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const status = (err as { status?: unknown; code?: unknown; statusCode?: unknown })?.status ??
+    (err as { code?: unknown })?.code ??
+    (err as { statusCode?: unknown })?.statusCode;
+  return (
+    status === 404 ||
+    /\b404\b|NOT_FOUND|no longer available|not found for API version/i.test(msg)
+  );
+}
 
 export interface StreamChatMessage {
   role: 'user' | 'assistant';
@@ -212,15 +230,17 @@ function buildStreamModelConfig(
   if (systemInstruction.trim()) {
     config.systemInstruction = systemInstruction;
   }
-  if (/^gemini-2\.5-flash(?!-lite)/i.test(model)) {
-    config.thinkingConfig = { thinkingBudget: hasVisualContext ? 1536 : 0 };
-  } else if (/^gemini-2\.5-pro/i.test(model)) {
-    config.thinkingConfig = { thinkingBudget: hasVisualContext ? 1536 : 512 };
-  } else if (/^gemini-2\.5-/i.test(model)) {
-    config.thinkingConfig = { thinkingBudget: 0 };
-  } else if (/^gemini-3\.1-flash-lite/i.test(model)) {
+  if (/^gemma-/i.test(model)) {
+    return config;
+  }
+  if (/^gemini-3\.\d+-flash-lite/i.test(model)) {
     config.thinkingConfig = {
       thinkingLevel: hasVisualContext ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+    };
+  } else if (/^gemini-3/i.test(model)) {
+    // Non-lite Gemini 3.x Flash models (e.g. gemini-3.8-flash) reject ThinkingLevel.MINIMAL with 400
+    config.thinkingConfig = {
+      thinkingLevel: ThinkingLevel.LOW,
     };
   } else if (/^gemini-4-/i.test(model)) {
     config.thinkingConfig = {
@@ -268,18 +288,27 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
     ? `${baseSystemInstruction}\n\n${DEEP_VISION_INSPECTION_DIRECTIVE}`
     : baseSystemInstruction;
 
-  const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 800;
+  const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 350;
   let lastError: unknown = null;
-  const modelChain = hasVisualContext
+  const rawChain = hasVisualContext
     ? DEEP_VISION_STREAM_FALLBACK_MODELS
     : FAST_STREAM_FALLBACK_MODELS;
 
+  // Skip models currently on cooldown (404 / 429 / 503) in 0ms; if all are cooled down, try the full chain cleanly
+  const now = Date.now();
+  const useCooldowns = !input.aiClient;
+  const activeModels = useCooldowns
+    ? rawChain.filter((m) => (streamModelCooldownUntil.get(m) ?? 0) <= now)
+    : [...rawChain];
+  const modelChain = activeModels.length > 0 ? activeModels : [...rawChain];
+
   for (const model of modelChain) {
-    const maxRetriesForModel = 2; // Up to 3 attempts total with exponential backoff (800ms -> 1600ms -> 3200ms)
+    // On transient 503/network error retry once quickly; on 429 or 404 fail over IMMEDIATELY to the next working model!
+    const maxRetriesForModel = 1;
 
     for (let attempt = 0; attempt <= maxRetriesForModel; attempt += 1) {
       if (input.signal?.aborted) {
-        throw new FriendlyApiError('Request cancelled.', 499, false);
+        throw new FriendlyApiError('Request aborted.', 499, false);
       }
 
       const baseConfig = buildStreamModelConfig(model, systemInstruction, hasVisualContext);
@@ -342,14 +371,28 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
           };
         }
 
-        const shouldBackoff = isRateLimitError(err) || isTransientNetworkError(err);
-        if (shouldBackoff && attempt < maxRetriesForModel) {
-          const backoffMs = baseBackoff * Math.pow(2, attempt); // 800ms -> 1600ms -> 3200ms
-          console.warn(
-            `[GeminiStream] ${model} hit rate limit/transient error (attempt ${attempt + 1}), retrying in ${backoffMs}ms...`
-          );
-          await sleep(backoffMs, input.signal);
-          continue;
+        if (isModelNotFoundError(err)) {
+          if (useCooldowns) streamModelCooldownUntil.set(model, Date.now() + 600_000);
+          console.warn(`[GeminiStream] ${model} unavailable (404), failing over immediately.`);
+          break;
+        }
+
+        if (isRateLimitError(err)) {
+          if (useCooldowns) streamModelCooldownUntil.set(model, Date.now() + 60_000);
+          console.warn(`[GeminiStream] ${model} rate-limited (429), failing over immediately to next model.`);
+          break;
+        }
+
+        if (isTransientNetworkError(err)) {
+          if (attempt < maxRetriesForModel) {
+            const backoffMs = baseBackoff * Math.pow(2, attempt);
+            console.warn(
+              `[GeminiStream] ${model} hit transient error (attempt ${attempt + 1}), retrying in ${backoffMs}ms...`
+            );
+            await sleep(backoffMs, input.signal);
+            continue;
+          }
+          if (useCooldowns) streamModelCooldownUntil.set(model, Date.now() + 45_000);
         }
 
         // Switch to next fallback model

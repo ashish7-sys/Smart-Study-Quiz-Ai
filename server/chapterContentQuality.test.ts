@@ -114,9 +114,9 @@ test('All 7 section pedagogical blueprints exist, are distinct, and include glob
 
 test('SUBJECTS_TASK_MODEL_CONFIG does not use Flash Lite as primary for deep content', () => {
   assert.deepEqual([...SUBJECTS_CONTENT_MODEL_PRIORITY], [
-    'gemini-4-hydrogen',
     'gemini-3.8-flash',
-    'gemini-3-flash-preview',
+    'gemini-4-hydrogen',
+    'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
   ]);
 
@@ -152,7 +152,7 @@ test('SUBJECTS_TASK_MODEL_CONFIG does not use Flash Lite as primary for deep con
   );
   assert.equal(
     SUBJECTS_TASK_MODEL_CONFIG.MODEL_D_QUESTION_GENERATION.primaryModelId,
-    'gemini-3-flash-preview'
+    'gemini-3.8-flash'
   );
 });
 

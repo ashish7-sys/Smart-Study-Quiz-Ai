@@ -13,6 +13,7 @@ import {
 import { attachLiveAssistantWebSocket } from './server/liveAssistant.ts';
 import {
   attachWhiteboardLiveTutorWebSocket,
+  extractWhiteboardQuestionFromImages,
   generateSmartboardFallbackLesson,
   prepareWhiteboardSolution,
 } from './server/whiteboardLiveTutor.ts';
@@ -104,11 +105,13 @@ import {
   getChapterLearningBundle,
   getSubjectsModelAssignmentsList,
   markInteractiveGenerationStart,
+  markLiveUserActivity,
   resolveChapterTarget,
   startChapterBatchGeneration,
   verifyChapterSectionWithAi,
 } from './server/subjectsAi.ts';
 import { subjectsAutopilot } from './server/subjectsAutoGenerator.ts';
+import { subjectsGlobalSyncEngine } from './server/subjectsCloudSync.ts';
 import { subjectsStore } from './server/subjectsStore.ts';
 import type {
   ChapterAiContext,
@@ -903,6 +906,7 @@ async function startServer() {
 
   // --- Stage 1 Live API Vision Extractor (Batches of 1–6 compressed images, up to 20 per message) ---
   app.post('/api/ai-chat/extract-images', aiRateLimiter, async (req, res) => {
+    markLiveUserActivity(15_000);
     try {
       const body = req.body ?? {};
       const rawImages = Array.isArray(body.images) ? body.images : [];
@@ -964,6 +968,7 @@ async function startServer() {
 
   // --- Full StudyQuiz AI Chatbot Route (Doubts, Photos & Instant Quiz Creation) ---
   app.post('/api/chat', aiRateLimiter, async (req, res) => {
+    markLiveUserActivity(15_000);
     try {
       const body = req.body ?? {};
       const rawMessages = Array.isArray(body.messages) ? body.messages : [];
@@ -1153,6 +1158,7 @@ async function startServer() {
 
   // --- Instant Gemini-Style SSE Streaming Chat Route (gemini-2.5-flash + thinkingBudget: 0) ---
   app.post('/api/ai-chat/stream', aiRateLimiter, async (req, res) => {
+    markLiveUserActivity(15_000);
     const body = req.body ?? {};
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
     const sanitizedMessages: StreamChatMessage[] = rawMessages
@@ -1237,9 +1243,13 @@ async function startServer() {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    req.on('close', () => {
-      closed = true;
-      abortController.abort();
+    // IMPORTANT: On Node 18+ POST requests with express.json(), `req` emits 'close' as soon as the
+    // request body is consumed (NOT when the client disconnects). Always watch `res.on('close')`!
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+        abortController.abort();
+      }
     });
 
     try {
@@ -3836,8 +3846,94 @@ async function startServer() {
     res.send(body);
   });
 
-  // Pre-made Classroom Whiteboard Steps & Full Text Solution generator (runs alongside Live Voice+Drawing)
+  // Real-time Delta Sync Manifest (lightweight chapter counts + timestamps for instant client diffing)
+  app.get('/api/subjects/sync-manifest', (_req, res) => {
+    subjectsAutopilot.ensureRunning();
+    // Ensure subjectsStore has hydrated subjectsGlobalSyncEngine on cold boot
+    const savedSections = subjectsStore.listSavedSections();
+    let manifest = subjectsGlobalSyncEngine.getManifest();
+    if (savedSections.length > manifest.totalCompletedSections) {
+      subjectsGlobalSyncEngine.importSectionRecords(savedSections, false);
+      manifest = subjectsGlobalSyncEngine.getManifest();
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...manifest,
+      autopilot: subjectsAutopilot.getStatus(),
+    });
+  });
+
+  // Real-time Delta Sync Batch Pull (returns compressed chapter payloads for only missing or stale keys)
+  app.post('/api/subjects/sync-pull', (req, res) => {
+    const body = req.body ?? {};
+    const rawKeys = Array.isArray(body.missingOrStaleKeys)
+      ? body.missingOrStaleKeys
+      : Array.isArray(body.keys)
+        ? body.keys
+        : [];
+    const requestedKeys = rawKeys
+      .filter((k: unknown): k is string => typeof k === 'string' && k.trim().length > 0)
+      .slice(0, 120);
+
+    // Ensure sync engine is populated from store if needed
+    const savedSections = subjectsStore.listSavedSections();
+    if (savedSections.length > subjectsGlobalSyncEngine.getManifest().totalCompletedSections) {
+      subjectsGlobalSyncEngine.importSectionRecords(savedSections, false);
+    }
+
+    const chapters = subjectsGlobalSyncEngine.getChaptersByKeys(requestedKeys);
+    const sections = subjectsGlobalSyncEngine.getSectionsByChapterKeys(requestedKeys);
+    const manifest = subjectsGlobalSyncEngine.getManifest();
+
+    const payload = JSON.stringify({
+      versionHash: manifest.versionHash,
+      totalChapters: chapters.length,
+      totalSections: sections.length,
+      chapters,
+      sections,
+    });
+
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (acceptEnc.includes('gzip')) {
+      const gz = zlib.gzipSync(Buffer.from(payload, 'utf-8'));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.send(gz);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.send(payload);
+  });
+
+  // Fast dedicated Vision OCR + diagram bounding box extractor for AI Smartboard (runs BEFORE Live & Steps in ~1s)
+  app.post('/api/whiteboard/extract-question', async (req, res) => {
+    markLiveUserActivity(15_000);
+    try {
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const images = rawImages
+        .filter(
+          (i: unknown): i is { data: string; mimeType?: string } =>
+            Boolean(i && typeof i === 'object' && typeof (i as { data?: unknown }).data === 'string')
+        )
+        .slice(0, 4)
+        .map((i: { data: string; mimeType?: string }) => ({
+          data: i.data,
+          mimeType: i.mimeType || 'image/jpeg',
+        }));
+      const extracted = await extractWhiteboardQuestionFromImages({ prompt, images });
+      res.json({ extracted });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not extract question from photo.',
+      });
+    }
+  });
+
+  // Independent Classroom Whiteboard Steps & Full Text Solution generator (One-Shot Live API primary + REST fallback)
   app.post('/api/whiteboard/prepare-solution', async (req, res) => {
+    markLiveUserActivity(15_000);
     try {
       const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
       const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
@@ -3855,10 +3951,15 @@ async function startServer() {
         req.body?.studentContext && typeof req.body.studentContext === 'object'
           ? req.body.studentContext
           : undefined;
+      const preExtracted =
+        req.body?.preExtracted && typeof req.body.preExtracted === 'object'
+          ? req.body.preExtracted
+          : undefined;
       const solution = await prepareWhiteboardSolution({
         prompt,
         images,
         studentContext,
+        preExtracted,
       });
       res.json({ solution });
     } catch (err) {
@@ -3868,8 +3969,58 @@ async function startServer() {
     }
   });
 
+  // Alias endpoint for Smartboard independent Steps & Solution (One-Shot Live API primary + REST fallback)
+  app.post('/api/smartboard/steps-solution', async (req, res) => {
+    markLiveUserActivity(15_000);
+    try {
+      const prompt =
+        typeof req.body?.question === 'string' && req.body.question.trim()
+          ? req.body.question
+          : typeof req.body?.prompt === 'string'
+            ? req.body.prompt
+            : '';
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const images = rawImages
+        .filter(
+          (i: unknown): i is { data: string; mimeType?: string } =>
+            Boolean(i && typeof i === 'object' && typeof (i as { data?: unknown }).data === 'string')
+        )
+        .slice(0, 4)
+        .map((i: { data: string; mimeType?: string }) => ({
+          data: i.data,
+          mimeType: i.mimeType || 'image/jpeg',
+        }));
+      if (images.length === 0 && typeof req.body?.imageBase64 === 'string' && req.body.imageBase64.trim()) {
+        images.push({
+          data: req.body.imageBase64,
+          mimeType: typeof req.body?.imageMimeType === 'string' ? req.body.imageMimeType : 'image/jpeg',
+        });
+      }
+      const studentContext =
+        req.body?.studentContext && typeof req.body.studentContext === 'object'
+          ? req.body.studentContext
+          : undefined;
+      const solution = await prepareWhiteboardSolution({
+        prompt,
+        images,
+        studentContext,
+      });
+      res.json({
+        verifiedAnswer: solution.finalAnswer,
+        steps: solution.steps,
+        fullSolutionMarkdown: solution.fullSolutionMarkdown,
+        solution,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Could not prepare smartboard steps and solution.',
+      });
+    }
+  });
+
   // Automatic Smartboard REST fallback endpoint (never leaves board blank if Live WS drops)
   app.post('/api/whiteboard-fallback', async (req, res) => {
+    markLiveUserActivity(15_000);
     try {
       const prompt =
         typeof req.body?.prompt === 'string'
@@ -4154,11 +4305,19 @@ async function startServer() {
     console.log(
       `StudyQuiz AI full-stack server running on http://0.0.0.0:${PORT} (Live WS ready at /ws/live-assistant & /ws/whiteboard-tutor)`
     );
-    // Start continuous multi-model fallback curriculum generation after a brief 45s boot quiet window
-    // so server restarts and build snapshots finish cleanly without concurrent background disk writes.
+    // Warm-hydrate subjectsStore + subjectsGlobalSyncEngine immediately so /api/subjects/sync-manifest is hot on boot
+    try {
+      const bootSections = subjectsStore.listSavedSections();
+      if (bootSections.length > 0) {
+        subjectsGlobalSyncEngine.importSectionRecords(bootSections, false);
+      }
+    } catch {
+      // Non-fatal
+    }
+    // Auto-start continuous background curriculum generation shortly after boot whenever ungenerated sections remain
     setTimeout(() => {
       subjectsAutopilot.start();
-    }, 45_000).unref();
+    }, 15_000).unref();
   });
 }
 

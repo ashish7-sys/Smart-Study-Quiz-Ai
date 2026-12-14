@@ -74,7 +74,7 @@ const DISALLOWED_MODEL_PATTERNS = [
   /genie-4/i,
   /gemini-3\.1-pro/i,
   /gemini-2\.5-pro/i,
-  /gemini-2\.0-flash/i,
+  /gemini-2(\.0)?-flash/i,
   /gemini-2\.0-pro/i,
   /gemini-1\./i,
   /^gemini-pro$/i,
@@ -99,6 +99,7 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     quotaLabel: '15 RPM · 250K TPM · 500 RPD',
     role: 'Primary ultra-fast & reliable vision/PDF/quiz model',
     supportsJsonSchema: true,
+    thinkingLevel: ThinkingLevel.MINIMAL,
   },
   {
     id: 'gemini-3.1-flash-lite',
@@ -110,19 +111,20 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     thinkingLevel: ThinkingLevel.MINIMAL,
   },
   {
-    id: 'gemini-3-flash-preview',
-    label: 'Gemini 3 Flash',
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
     pool: 'vision_quiz',
-    quotaLabel: '10 RPM · 250K TPM · Preview',
-    role: 'Balanced high-accuracy vision & quiz model',
+    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
+    role: 'High-accuracy reasoning & complex diagrams',
     supportsJsonSchema: true,
+    thinkingLevel: ThinkingLevel.LOW,
   },
   {
     id: 'gemini-3.6-flash',
     label: 'Gemini 3.6 Flash',
     pool: 'vision_quiz',
     quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'High-accuracy reasoning & diagrams',
+    role: 'High-accuracy reasoning & diagrams backup',
     supportsJsonSchema: true,
   },
   {
@@ -133,38 +135,6 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     role: 'Deep reasoning & complex exam predictor',
     supportsJsonSchema: true,
     thinkingLevel: ThinkingLevel.LOW,
-  },
-  {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: '5 RPM · 250K TPM · 20 RPD',
-    role: 'High-accuracy / complex diagrams backup',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-3.1-flash-lite-preview',
-    label: 'Gemini 3.1 Flash Lite Preview',
-    pool: 'vision_quiz',
-    quotaLabel: '15 RPM · 250K TPM · Preview',
-    role: 'Fast Gemini 3.1 preview backup',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    pool: 'vision_quiz',
-    quotaLabel: 'Legacy GA Backup',
-    role: 'Legacy key fallback model',
-    supportsJsonSchema: true,
-  },
-  {
-    id: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash Lite',
-    pool: 'vision_quiz',
-    quotaLabel: 'Legacy High-Quota Backup',
-    role: 'Legacy key fast fallback',
-    supportsJsonSchema: true,
   },
 
   // POOL B: HIGH-QUOTA TEXT POOL (2 models, keep prompts compact <16K TPM)
@@ -185,7 +155,7 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     maxPromptChars: 36000,
   },
 
-  // POOL C: LIVE API POOL (6 models, Unlimited RPD)
+  // POOL C: LIVE API POOL (Verified active v1beta models, Unlimited RPM/RPD)
   {
     id: 'gemini-3.8-live',
     label: 'Gemini 3.8 Live',
@@ -195,11 +165,11 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     liveTextCapable: true,
   },
   {
-    id: 'gemini-3-flash-live',
-    label: 'Gemini 3 Flash Live',
+    id: 'gemini-3.1-flash-live-preview',
+    label: 'Gemini 3.1 Flash Live',
     pool: 'live_unlimited',
     quotaLabel: 'Unlimited RPM/RPD · 65K TPM',
-    role: 'Secondary "Full Explain" solver',
+    role: 'Secondary "Full Explain" & fast Live solver',
     liveTextCapable: true,
   },
   {
@@ -212,11 +182,11 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
     liveExtendedThinking: true,
   },
   {
-    id: 'gemini-2.5-flash-native-audio-dialog',
-    label: 'Gemini 2.5 Flash Native Audio Dialog',
+    id: 'gemini-2.5-flash-native-audio-preview-12-2025',
+    label: 'Gemini 2.5 Flash Native Audio (1M TPM)',
     pool: 'live_unlimited',
     quotaLabel: 'Unlimited RPM/RPD · 1M TPM',
-    role: 'Optional Hindi audio/voice explanation mode',
+    role: 'High-TPM Live Vision & Hindi audio explanation mode',
     liveTextCapable: false,
   },
   {
@@ -301,26 +271,20 @@ const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 const CHAT_FAST_MODEL_IDS = [
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-3-flash-preview',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ];
 
 // High-accuracy multi-model order for screen images, diagrams, math/science & board exam MCQs
 const CHAT_PREFERRED_MODEL_IDS = [
-  'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-4-hydrogen',
 ];
 
 interface CooldownRecord {
@@ -2288,12 +2252,10 @@ export interface StudyAiChatResult {
 
 const WEB_GROUNDING_MODEL_IDS = [
   'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
   'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash',
 ];
 
 // Tracks temporary 429 quota block specifically for Gemini's paid googleSearch tool
@@ -4050,12 +4012,10 @@ export async function analyzeVideoLinkWithGemini(input: {
   const ai = getGeminiClient();
   const perCallTimeoutMs = 135_000;
   const videoPriorityModels = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite-preview',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
+    'gemini-3.6-flash',
     'gemini-4-hydrogen',
   ];
 
@@ -4928,12 +4888,10 @@ export async function askVideoTopicWithGemini(params: {
 
   const ai = getGeminiClient();
   const priorityIds = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite-preview',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
+    'gemini-3.6-flash',
     'gemini-4-hydrogen',
   ];
 

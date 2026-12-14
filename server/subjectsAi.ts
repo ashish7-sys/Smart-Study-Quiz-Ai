@@ -64,22 +64,19 @@ import {
 // ============================================================================
 
 export const SUBJECTS_CONTENT_MODEL_PRIORITY = [
-  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite', // 15 RPM / 250K TPM / 500 RPD
+  'gemini-3.1-flash-lite', // 15 RPM / 250K TPM / 500 RPD
   'gemini-3.8-flash',
-  'gemini-3-flash-preview',
-  'gemini-3.5-flash-lite', // Last-resort fallback ONLY
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
 ] as const;
 
 const MODEL_LABELS: Record<string, string> = {
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite',
-  'gemini-3-flash-preview': 'Gemini 3 Flash',
-  'gemini-3.6-flash': 'Gemini 3.6 Flash',
-  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
-  'gemini-3.1-flash-lite-preview': 'Gemini 3.1 Flash Lite Preview',
-  'gemini-2.5-flash': 'Gemini 2.5 Flash',
-  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-3.6-flash': 'Gemini 3.6 Flash',
   'gemma-4-31b-it': 'Gemma 4 31B',
   'gemma-4-26b-a4b-it': 'Gemma 4 26B',
 };
@@ -92,15 +89,12 @@ export const SUBJECTS_TASK_MODEL_CONFIG: Record<
     role: 'MODEL_A_RESEARCH_SYLLABUS',
     name: 'Model A · Research & Syllabus Analysis',
     description: 'Identifies verified syllabus topics, learning objectives, and textbook source scope.',
-    primaryModelId: 'gemini-3.8-flash',
+    primaryModelId: 'gemini-3.5-flash-lite',
     fallbackModelIds: [
-      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-3.8-flash',
       'gemini-4-hydrogen',
       'gemini-3.6-flash',
-      'gemini-3.1-flash-lite',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
       'gemma-4-31b-it',
       'gemma-4-26b-a4b-it',
     ],
@@ -110,15 +104,12 @@ export const SUBJECTS_TASK_MODEL_CONFIG: Record<
     role: 'MODEL_B_EDUCATIONAL_CONTENT',
     name: 'Model B · Detailed Educational Content',
     description: 'Generates comprehensive step-by-step explanations, derivations, diagrams & secondary details.',
-    primaryModelId: 'gemini-4-hydrogen',
+    primaryModelId: 'gemini-3.5-flash-lite',
     fallbackModelIds: [
-      'gemini-3.8-flash',
-      'gemini-3-flash-preview',
-      'gemini-3.6-flash',
       'gemini-3.1-flash-lite',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.6-flash',
       'gemma-4-31b-it',
       'gemma-4-26b-a4b-it',
     ],
@@ -128,15 +119,12 @@ export const SUBJECTS_TASK_MODEL_CONFIG: Record<
     role: 'MODEL_C_STRUCTURED_EXTRACTION',
     name: 'Model C · Structured Extraction',
     description: 'Extracts exhaustive topic-wise key points, syllabus topic maps, and quick revision sheets.',
-    primaryModelId: 'gemini-3.8-flash',
+    primaryModelId: 'gemini-3.1-flash-lite',
     fallbackModelIds: [
-      'gemini-4-hydrogen',
-      'gemini-3-flash-preview',
-      'gemini-3.6-flash',
-      'gemini-3.1-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.6-flash',
       'gemma-4-31b-it',
       'gemma-4-26b-a4b-it',
     ],
@@ -146,15 +134,12 @@ export const SUBJECTS_TASK_MODEL_CONFIG: Record<
     role: 'MODEL_D_QUESTION_GENERATION',
     name: 'Model D · Question & Assessment Generation',
     description: 'Creates exam-oriented Q&A, clearly labeled AI practice predictions, and chapter MCQs.',
-    primaryModelId: 'gemini-3-flash-preview',
+    primaryModelId: 'gemini-3.5-flash-lite',
     fallbackModelIds: [
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3.6-flash',
       'gemini-3.1-flash-lite',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.6-flash',
       'gemma-4-31b-it',
       'gemma-4-26b-a4b-it',
     ],
@@ -164,15 +149,12 @@ export const SUBJECTS_TASK_MODEL_CONFIG: Record<
     role: 'MODEL_E_INDEPENDENT_VERIFICATION',
     name: 'Model E · Independent Quality Verification',
     description: 'Audits generated sections using a distinct model for syllabus coverage, accuracy & completeness.',
-    primaryModelId: 'gemini-3.6-flash',
+    primaryModelId: 'gemini-3.1-flash-lite',
     fallbackModelIds: [
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3-flash-preview',
-      'gemini-3.1-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.6-flash',
       'gemma-4-31b-it',
       'gemma-4-26b-a4b-it',
     ],
@@ -284,13 +266,38 @@ export function getModelFallbackHealth(): Array<{
 const inFlightSections = new Map<string, Promise<ChapterSectionRecord>>();
 const inFlightChapters = new Set<string>();
 let activeInteractiveRequests = 0;
+let liveUserActivityUntilMs = 0;
+
+/**
+ * Called by live student endpoints (AI Chat, Smartboard, Quiz Generation, Image Extract)
+ * so background Subjects Autopilot pauses for 15 seconds and real students always get instant speed.
+ */
+export function markLiveUserActivity(pauseWindowMs = 15_000): void {
+  const nextUntil = Date.now() + Math.max(0, pauseWindowMs);
+  if (nextUntil > liveUserActivityUntilMs) {
+    liveUserActivityUntilMs = nextUntil;
+  }
+}
+
+export function clearLiveUserActivityForTests(): void {
+  liveUserActivityUntilMs = 0;
+}
+
+export function getLiveUserActivityRemainingMs(): number {
+  return Math.max(0, liveUserActivityUntilMs - Date.now());
+}
 
 export function hasInteractiveGenerationActive(): boolean {
-  return activeInteractiveRequests > 0 || inFlightChapters.size > 0;
+  return (
+    activeInteractiveRequests > 0 ||
+    inFlightChapters.size > 0 ||
+    Date.now() < liveUserActivityUntilMs
+  );
 }
 
 export function markInteractiveGenerationStart(): () => void {
   activeInteractiveRequests += 1;
+  markLiveUserActivity(15_000);
   let released = false;
   return () => {
     if (released) return;

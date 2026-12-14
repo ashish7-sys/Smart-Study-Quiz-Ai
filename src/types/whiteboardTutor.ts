@@ -107,6 +107,24 @@ export interface HighlightElementCommand {
   triggerPhrase?: string;
 }
 
+export type QuestionHighlightStyle = 'circle' | 'underline' | 'highlight';
+
+export interface HighlightQuestionPartCommand {
+  type: 'highlight_question_part';
+  id?: string;
+  targetText: string;
+  style?: QuestionHighlightStyle;
+  color?: string;
+}
+
+export interface DrawArrowCommand {
+  type: 'draw_arrow';
+  id?: string;
+  fromLabel: string;
+  toLabel: string;
+  color?: string;
+}
+
 export type WhiteboardDrawCommand =
   | ClearBoardCommand
   | SetQuestionTextCommand
@@ -115,7 +133,9 @@ export type WhiteboardDrawCommand =
   | WriteTextCommand
   | WriteFormulaStepCommand
   | WriteBoardLineCommand
-  | HighlightElementCommand;
+  | HighlightElementCommand
+  | HighlightQuestionPartCommand
+  | DrawArrowCommand;
 
 export interface WhiteboardStudentContext {
   studentName?: string;

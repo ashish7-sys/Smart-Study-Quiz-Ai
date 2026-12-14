@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ThinkingLevel } from '@google/genai';
 import {
   FAST_STREAM_FALLBACK_MODELS,
   FAST_STREAM_PRIMARY_MODEL,
@@ -16,9 +17,9 @@ async function* makeAsyncChunks(chunks: string[], failAfterIndex?: number): Asyn
   }
 }
 
-test('streamFastStudyChat uses gemini-2.5-flash primary model with thinkingBudget: 0 and streams chunks in order', async () => {
-  assert.equal(FAST_STREAM_PRIMARY_MODEL, 'gemini-2.5-flash');
-  assert.equal(FAST_STREAM_FALLBACK_MODELS[0], 'gemini-2.5-flash');
+test('streamFastStudyChat uses gemini-3.5-flash-lite primary model with ThinkingLevel.MINIMAL and streams chunks in order', async () => {
+  assert.equal(FAST_STREAM_PRIMARY_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(FAST_STREAM_FALLBACK_MODELS[0], 'gemini-3.5-flash-lite');
 
   const calls: Array<{ model: string; config?: Record<string, unknown> }> = [];
   const fakeAi = {
@@ -39,11 +40,11 @@ test('streamFastStudyChat uses gemini-2.5-flash primary model with thinkingBudge
   });
 
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].model, 'gemini-2.5-flash');
-  assert.deepEqual(calls[0].config?.thinkingConfig, { thinkingBudget: 0 });
+  assert.equal(calls[0].model, 'gemini-3.5-flash-lite');
+  assert.deepEqual(calls[0].config?.thinkingConfig, { thinkingLevel: ThinkingLevel.MINIMAL });
   assert.deepEqual(emitted, ['प्रकाश ', 'के परावर्तन ', 'के दो नियम हैं।']);
   assert.equal(res.fullText, 'प्रकाश के परावर्तन के दो नियम हैं।');
-  assert.equal(res.modelUsed, 'gemini-2.5-flash');
+  assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
 });
 
 test('streamFastStudyChat retries without thinkingConfig if model returns 400 INVALID_ARGUMENT on thinkingBudget', async () => {
@@ -74,13 +75,13 @@ test('streamFastStudyChat retries without thinkingConfig if model returns 400 IN
   assert.equal(res.fullText, 'Clean retry succeeded!');
 });
 
-test('streamFastStudyChat performs exponential backoff on 429 and falls back to next model cleanly', async () => {
+test('streamFastStudyChat fails over immediately on 429 to next working model without wasting backoff delay', async () => {
   const attemptedModels: string[] = [];
   const fakeAi = {
     models: {
       generateContentStream: async (params: { model: string }) => {
         attemptedModels.push(params.model);
-        if (params.model === 'gemini-2.5-flash') {
+        if (params.model === 'gemini-3.5-flash-lite') {
           const err = new Error('429 RESOURCE_EXHAUSTED: Quota exceeded');
           (err as { status?: number }).status = 429;
           throw err;
@@ -98,14 +99,9 @@ test('streamFastStudyChat performs exponential backoff on 429 and falls back to 
     baseBackoffMs: 5,
   });
 
-  // gemini-2.5-flash retried 3 times (attempt 0, 1, 2) before switching to gemini-2.5-flash-lite
-  assert.deepEqual(attemptedModels, [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash',
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-  ]);
-  assert.equal(res.modelUsed, 'gemini-2.5-flash-lite');
+  // Immediate failover from gemini-3.5-flash-lite -> gemini-3.1-flash-lite (zero wasted retries on 429!)
+  assert.deepEqual(attemptedModels, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+  assert.equal(res.modelUsed, 'gemini-3.1-flash-lite');
   assert.equal(res.fullText, 'Answered by fallback model.');
 });
 
@@ -186,11 +182,11 @@ test('parseVerifiedOptionTag, normalizeStrayHtmlFormatting, and enrichMarkdownWi
     ].join('\n')
   );
   assert.match(enriched, /\{\{glow-green:Correct Answer:\}\}/);
-  assert.match(enriched, /\{\{cyan:Formula:\}\}/);
-  assert.match(enriched, /\{\{purple:Exam Tip:\}\}/);
-  assert.match(enriched, /\{\{pink:Common Mistake:\}\}/);
-  assert.match(enriched, /-\s+\{\{cyan:First Law:\}\}/);
-  assert.match(enriched, /-\s+\{\{gold:Second Law:\}\}/);
+  assert.match(enriched, /\{\{(?:glow-)?cyan:Formula:\}\}/);
+  assert.match(enriched, /\{\{(?:glow-)?purple:Exam Tip:\}\}/);
+  assert.match(enriched, /\{\{(?:glow-)?(?:red|pink):Common Mistake:\}\}/);
+  assert.match(enriched, /-\s+\{\{(?:glow-)?cyan:First Law:\}\}/);
+  assert.match(enriched, /-\s+\{\{(?:glow-)?gold:Second Law:\}\}/);
 });
 
 

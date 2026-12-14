@@ -66,6 +66,7 @@ import {
 } from './services/firestoreSync';
 import { isFirestoreQuotaPaused } from './utils/firestoreQuotaGuard';
 import { shouldBypassAuthForEmbeddedSmartboard } from './utils/smartboardEmbedGuard';
+import { isDeviceAssistantPopup } from './utils/assistantMode';
 import { computeSpacedRepetition, evaluateCbtQuiz } from './utils/quizLogic';
 import {
   captureFrameFromVideoElement,
@@ -365,6 +366,13 @@ function StudyQuizMainApp() {
       if (quantumSwapTimerRef.current !== null) window.clearTimeout(quantumSwapTimerRef.current);
       if (quantumEndTimerRef.current !== null) window.clearTimeout(quantumEndTimerRef.current);
     };
+  }, []);
+
+  // Silent non-blocking backend warmup ping on app mount so Render/Cloud Run wakes before user opens Smartboard or AI Chat
+  useEffect(() => {
+    const apiBase = getActiveApiBaseUrl();
+    const healthUrl = apiBase ? `${apiBase.replace(/\/+$/, '')}/api/health` : '/api/health';
+    fetch(healthUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
   }, []);
 
   const triggerQuantumTransition = useCallback((theme: QuantumThemeKey, onSwap: () => void) => {
@@ -4128,6 +4136,7 @@ function StudyQuizMainApp() {
   // or inside the Android Device Assistant Smartboard overlay WebView
   const showAuthScreen =
     !shouldBypassAuthForEmbeddedSmartboard() &&
+    !isDeviceAssistantPopup() &&
     !isChallengeFlowActive &&
     authReady &&
     !hasOptimisticOrLiveSession &&

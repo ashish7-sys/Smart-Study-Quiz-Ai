@@ -582,13 +582,43 @@ export function SubjectsWorkspace({
     return () => unsub();
   }, [needsClassSelection, classId, boardId, classLabel]);
 
-  // Poll continuous autonomous generator & sync newly generated chapters live across all devices
+  // Poll continuous autonomous generator + Real-Time Backend Delta Sync (mount & every 20s) merged with Firestore
   useEffect(() => {
     let cancelled = false;
     let latestSnapshotSections: ChapterSectionRecord[] = [];
     let cloudDripInFlight = false;
+    let lastCloudDripAtMs = 0;
+    let deltaSyncInFlight = false;
+    let lastManifestHash = '';
+
+    const mergeLocalProgressIntoView = () => {
+      const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
+        classId,
+        boardId,
+        classLabel,
+      });
+      setChapterProgressMap((prev) => {
+        let changed = false;
+        const merged = { ...prev };
+        for (const [chId, locProg] of Object.entries(enrichedLocal.chapterProgress)) {
+          const cur = merged[chId];
+          if (
+            !cur ||
+            locProg.savedSections > cur.savedSections ||
+            (locProg.savedSections === cur.savedSections &&
+              locProg.verifiedSections > cur.verifiedSections)
+          ) {
+            merged[chId] = locProg;
+            changed = true;
+          }
+        }
+        return changed ? merged : prev;
+      });
+    };
 
     const dripSyncUnsyncedSectionsToCloud = async () => {
+      // Ultra-low-write Firestore drip: max once every 60s, max 5 genuinely unsynced sections per cycle
+      if (Date.now() - lastCloudDripAtMs < 60_000) return;
       const cachedSections = localOfflineStore.listAllCachedChapterSections({ boardId, classId });
       const combinedMap = new Map<string, ChapterSectionRecord>();
       for (const s of cachedSections) {
@@ -609,10 +639,8 @@ export function SubjectsWorkspace({
         return;
       }
       cloudDripInFlight = true;
+      lastCloudDripAtMs = Date.now();
       try {
-        // Upload genuinely unsynced sections (re-verifying gzip_b64 -> plain V3 once via v4 stamp key)
-        // and stop automatically at 50% of Firestore's daily write quota (20,000 KiB/day)
-        // so normal app logins/quizzes always stay fast while ALL subjects reach every app version!
         const SYNC_STAMP_KEY = 'studyquiz_subj_cloud_synced_v4_plain';
         let syncedMap: Record<string, string> = {};
         try {
@@ -628,7 +656,7 @@ export function SubjectsWorkspace({
         const unsyncedBatch = candidates
           .filter((sec) => sec?.content?.trim().length >= 40 && syncedMap[sec.id] !== stampOf(sec))
           .sort((a, b) => Date.parse(b.updatedAt || '0') - Date.parse(a.updatedAt || '0'))
-          .slice(0, 10);
+          .slice(0, 5);
 
         let changed = false;
         for (const sec of unsyncedBatch) {
@@ -657,35 +685,106 @@ export function SubjectsWorkspace({
       }
     };
 
-    const syncLatestSnapshot = async () => {
+    const syncDeltaFromBackendManifest = async (forceCheck = false) => {
+      if (cancelled || deltaSyncInFlight) return;
+      deltaSyncInFlight = true;
       try {
-        const snap = await api.getSubjectsLibrarySnapshot({ boardId, classId, limit: 2500 });
-        if (cancelled || !snap?.sections?.length) return;
-        latestSnapshotSections = snap.sections;
-        localOfflineStore.saveCachedChapterSections(snap.sections);
-        const enrichedLocal = localOfflineStore.buildLocalSubjectsSyllabus({
-          classId,
-          boardId,
-          classLabel,
-        });
-        setChapterProgressMap((prev) => {
-          const merged = { ...prev };
-          for (const [chId, locProg] of Object.entries(enrichedLocal.chapterProgress)) {
-            const cur = merged[chId];
-            if (
-              !cur ||
-              locProg.savedSections > cur.savedSections ||
-              (locProg.savedSections === cur.savedSections &&
-                locProg.verifiedSections > cur.verifiedSections)
-            ) {
-              merged[chId] = locProg;
+        await localOfflineStore.ensureSeedHydrated();
+        const manifest = await api.getSubjectsSyncManifest();
+        if (cancelled || !manifest) return;
+
+        // Immediately merge backend autopilot + live total count so every device (logged-in OR guest) sees 398+/595 live!
+        if (manifest.autopilot) {
+          const remoteAuto = manifest.autopilot;
+          const localAuto = localOfflineStore.getLocalAutopilotStatus('bseb', 'class-10');
+          const bestCompleted = Math.max(
+            remoteAuto.completedSections,
+            manifest.totalCompletedSections,
+            localAuto.completedSections
+          );
+          const totalQueued = Math.max(
+            remoteAuto.totalQueuedSections,
+            localAuto.totalQueuedSections,
+            bestCompleted
+          );
+          const bsebRemote = Number(manifest.boardCounts?.bseb || 0);
+          const bestPriorityCompleted = Math.max(
+            remoteAuto.priorityBoardCompleted,
+            localAuto.priorityBoardCompleted,
+            bsebRemote > 0 ? Math.min(remoteAuto.priorityBoardTotal || bsebRemote, bsebRemote) : 0
+          );
+          const priorityTotal = Math.max(remoteAuto.priorityBoardTotal, localAuto.priorityBoardTotal);
+          setAutopilotStatus({
+            ...remoteAuto,
+            completedSections: bestCompleted,
+            totalQueuedSections: totalQueued,
+            remainingSections: Math.max(0, totalQueued - bestCompleted),
+            completionPercent: totalQueued > 0 ? Math.round((bestCompleted / totalQueued) * 100) : 0,
+            priorityBoardCompleted: bestPriorityCompleted,
+            priorityBoardTotal: priorityTotal,
+            priorityBoardPercent:
+              priorityTotal > 0 ? Math.round((bestPriorityCompleted / priorityTotal) * 100) : 0,
+          });
+        }
+
+        // Skip diffing only if manifest hash is unchanged AND not a forced initial check
+        if (!forceCheck && lastManifestHash && manifest.versionHash === lastManifestHash) {
+          return;
+        }
+        lastManifestHash = manifest.versionHash;
+
+        // Compare local device cache against backend manifest by chapterKey
+        const allLocalSections = localOfflineStore.listAllCachedChapterSections();
+        const localByChapter = new Map<string, { count: number; maxUpdatedAt: number }>();
+        for (const sec of allLocalSections) {
+          if (!sec?.content || sec.content.trim().length < 40) continue;
+          const chKey = buildChapterRecordKey({
+            classId: sec.classId,
+            boardId: sec.boardId,
+            subjectId: sec.subjectId,
+            partId: sec.partId,
+            chapterId: sec.chapterId,
+          });
+          const ts = Date.parse(sec.updatedAt || '') || 0;
+          const cur = localByChapter.get(chKey) || { count: 0, maxUpdatedAt: 0 };
+          cur.count += 1;
+          if (ts > cur.maxUpdatedAt) cur.maxUpdatedAt = ts;
+          localByChapter.set(chKey, cur);
+        }
+
+        const missingOrStaleKeys: string[] = [];
+        for (const remoteCh of manifest.chapters) {
+          const localInfo = localByChapter.get(remoteCh.chapterKey);
+          const remoteCount = Number(remoteCh.completedCount ?? remoteCh.completedSections ?? 0);
+          if (
+            !localInfo ||
+            localInfo.count < remoteCount ||
+            (remoteCh.updatedAt > 0 && localInfo.maxUpdatedAt + 2000 < remoteCh.updatedAt)
+          ) {
+            missingOrStaleKeys.push(remoteCh.chapterKey);
+          }
+        }
+
+        if (missingOrStaleKeys.length > 0) {
+          const pulledAll: ChapterSectionRecord[] = [];
+          const BATCH_SIZE = 25;
+          for (let i = 0; i < missingOrStaleKeys.length && !cancelled; i += BATCH_SIZE) {
+            const batch = missingOrStaleKeys.slice(i, i + BATCH_SIZE);
+            const pullRes = await api.pullSubjectsSyncChapters(batch);
+            if (pullRes.sections.length > 0) {
+              pulledAll.push(...pullRes.sections);
             }
           }
-          return merged;
-        });
-        void dripSyncUnsyncedSectionsToCloud();
+          if (!cancelled && pulledAll.length > 0) {
+            latestSnapshotSections = pulledAll;
+            mergeLocalProgressIntoView();
+            void dripSyncUnsyncedSectionsToCloud();
+          }
+        }
       } catch {
-        // Non-blocking
+        // Non-blocking fallback
+      } finally {
+        deltaSyncInFlight = false;
       }
     };
 
@@ -701,20 +800,27 @@ export function SubjectsWorkspace({
         if (grew) {
           void refreshSyllabus();
         }
-        void syncLatestSnapshot();
+        void syncDeltaFromBackendManifest(true);
       } else {
-        // Steadily continue uploading remaining unsynced chapters (Science, Social Science, Hindi, etc.) within 50% daily budget
         void dripSyncUnsyncedSectionsToCloud();
       }
       lastAutopilotCompletedRef.current = status.completedSections;
     };
+
+    void syncDeltaFromBackendManifest(true);
     void pollAutopilot();
-    const timer = window.setInterval(() => {
+
+    const deltaTimer = window.setInterval(() => {
+      void syncDeltaFromBackendManifest(false);
+    }, 20_000);
+    const autopilotTimer = window.setInterval(() => {
       void pollAutopilot();
-    }, 6_000);
+    }, 10_000);
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(deltaTimer);
+      window.clearInterval(autopilotTimer);
     };
   }, [boardId, classId, classLabel, firebaseUser, refreshSyllabus]);
 
@@ -1855,7 +1961,7 @@ export function SubjectsWorkspace({
                         </span>
                         {autopilotStatus.dailyBudget && (
                           <span className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
-                            Daily 50% Cap: {autopilotStatus.dailyBudget.usedChapters}/{autopilotStatus.dailyBudget.halfLimitChapters} ch
+                            Today: {autopilotStatus.dailyBudget.usedChapters} ch
                           </span>
                         )}
                       </div>

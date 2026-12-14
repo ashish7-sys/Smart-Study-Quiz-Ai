@@ -37,6 +37,10 @@ import {
 } from '../src/types/subjectsV3.ts';
 import { containsAsciiDiagram, sanitizeInlineSvg } from '../src/utils/svgDiagramUtils.ts';
 import { auditAndCleanChapterMarkdown } from './chapterContentQualityGuard.ts';
+import {
+  subjectsGlobalSyncEngine,
+  type SubjectsGlobalSyncEngine,
+} from './subjectsCloudSync.ts';
 
 const SUBJECTS_DB_SCHEMA_VERSION = SUBJECTS_SCHEMA_VERSION;
 const MAX_VERSION_HISTORY = 5;
@@ -175,15 +179,27 @@ export function computeChapterProgress(
 export class SubjectsContentStore {
   private readonly dbFilePath: string;
   private readonly seedFilePath: string | null;
+  private readonly syncEngine: SubjectsGlobalSyncEngine | null;
   private cache: SubjectsDatabaseFile | null = null;
 
   constructor(
     dataDir: string = DEFAULT_DATA_DIR,
     fileName = 'subjects-content.db.json',
-    seedFilePath: string | null = path.resolve(process.cwd(), 'public', 'subjects-seed.json')
+    seedFilePath: string | null = path.resolve(process.cwd(), 'public', 'subjects-seed.json'),
+    syncEngine?: SubjectsGlobalSyncEngine | null
   ) {
     this.dbFilePath = path.resolve(dataDir, fileName);
     this.seedFilePath = seedFilePath ? path.resolve(seedFilePath) : null;
+    if (syncEngine !== undefined) {
+      this.syncEngine = syncEngine;
+    } else {
+      // Only attach the global singleton when running against the default production data dir
+      this.syncEngine =
+        path.resolve(dataDir) === path.resolve(DEFAULT_DATA_DIR) &&
+        fileName === 'subjects-content.db.json'
+          ? subjectsGlobalSyncEngine
+          : null;
+    }
   }
 
   private ensureDir(): void {
@@ -459,9 +475,11 @@ export class SubjectsContentStore {
 
     if (!fs.existsSync(this.dbFilePath)) {
       this.cache = createEmptyDb();
+      this.hydrateFromRepoSyncEngineIfPresent(this.cache);
       this.hydrateFromPublicSeedIfPresent(this.cache);
       this.upgradeQualityOfStoredSections(this.cache);
       this.persist(this.cache);
+      this.pushLoadedSectionsToSyncEngine(this.cache);
       return this.cache;
     }
 
@@ -491,20 +509,65 @@ export class SubjectsContentStore {
             : {},
       };
       const purged = this.purgeLegacyChaptersBelowVersion(hydrated, SUBJECTS_DB_SCHEMA_VERSION);
+      const repoMerged = this.hydrateFromRepoSyncEngineIfPresent(hydrated);
       const seedMerged = this.hydrateFromPublicSeedIfPresent(hydrated);
       const recovered = this.recoverStaleInFlightStates(hydrated);
       const upgraded = this.upgradeQualityOfStoredSections(hydrated);
       this.cache = hydrated;
-      if (purged || recovered || seedMerged || upgraded) {
+      if (purged || recovered || repoMerged || seedMerged || upgraded) {
         this.persist(hydrated);
       }
+      this.pushLoadedSectionsToSyncEngine(hydrated);
       return this.cache;
     } catch {
       this.cache = createEmptyDb();
+      this.hydrateFromRepoSyncEngineIfPresent(this.cache);
       this.hydrateFromPublicSeedIfPresent(this.cache);
       this.upgradeQualityOfStoredSections(this.cache);
       this.persist(this.cache);
+      this.pushLoadedSectionsToSyncEngine(this.cache);
       return this.cache;
+    }
+  }
+
+  private hydrateFromRepoSyncEngineIfPresent(db: SubjectsDatabaseFile): boolean {
+    if (!this.syncEngine) return false;
+    try {
+      const repoSections = this.syncEngine.getAllSectionRecords();
+      if (!repoSections.length) return false;
+      let merged = false;
+      for (const sec of repoSections) {
+        if (!sec?.id || !sec.id.startsWith('v3__')) continue;
+        if (!isMeaningfulV3SectionContent(sec.content)) continue;
+        const existing = db.sections[sec.id];
+        if (!existing || !isMeaningfulV3SectionContent(existing.content)) {
+          db.sections[sec.id] = {
+            ...sec,
+            schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
+          };
+          merged = true;
+        }
+      }
+      return merged;
+    } catch {
+      return false;
+    }
+  }
+
+  private pushLoadedSectionsToSyncEngine(db: SubjectsDatabaseFile): void {
+    if (!this.syncEngine) return;
+    try {
+      const validSections = Object.values(db.sections).filter(
+        (rec) =>
+          Boolean(rec?.id?.startsWith('v3__')) &&
+          isMeaningfulV3SectionContent(rec.content) &&
+          (rec.status === 'SAVED' || rec.status === 'VERIFIED' || rec.status === 'NEEDS_REVIEW')
+      );
+      if (validSections.length > 0) {
+        this.syncEngine.importSectionRecords(validSections, true);
+      }
+    } catch {
+      // Non-fatal
     }
   }
 
@@ -795,6 +858,7 @@ export class SubjectsContentStore {
 
     db.sections[id] = saved;
     this.persist(db);
+    this.syncEngine?.upsertChapterSectionRecord(saved, true);
     return { record: saved, skippedBecauseVerified: false };
   }
 
@@ -829,6 +893,7 @@ export class SubjectsContentStore {
     };
     db.sections[sectionId] = updated;
     this.persist(db);
+    this.syncEngine?.upsertChapterSectionRecord(updated, true);
     return updated;
   }
 
@@ -864,6 +929,7 @@ export class SubjectsContentStore {
       schemaVersion: SUBJECTS_DB_SCHEMA_VERSION,
     };
     this.persist(db);
+    this.syncEngine?.upsertChapterSectionRecord(db.sections[incoming.id], false);
     return db.sections[incoming.id];
   }
 
@@ -996,6 +1062,38 @@ export class SubjectsContentStore {
     fs.renameSync(tmpPath, targetPath);
 
     return { count: sections.length, filePath: targetPath };
+  }
+
+  /**
+   * Exports both public/subjects-seed.json (Android/web offline seed, NO .gz sibling)
+   * and server/data/subjects_v3_seed.json (tracked repo delta-sync snapshot).
+   */
+  public exportAllSeedSnapshots(): {
+    publicSeedCount: number;
+    publicSeedPath: string;
+    repoSeedChapters: number;
+    repoSeedSections: number;
+    repoSeedPath: string | null;
+  } {
+    const publicRes = this.exportPublicSeedSnapshot();
+    let repoSeedChapters = 0;
+    let repoSeedSections = 0;
+    let repoSeedPath: string | null = null;
+    if (this.syncEngine) {
+      const savedSections = this.listSavedSections();
+      this.syncEngine.importSectionRecords(savedSections, false);
+      const repoRes = this.syncEngine.saveSeedNow();
+      repoSeedChapters = repoRes.chapterCount;
+      repoSeedSections = repoRes.sectionCount;
+      repoSeedPath = repoRes.filePath;
+    }
+    return {
+      publicSeedCount: publicRes.count,
+      publicSeedPath: publicRes.filePath,
+      repoSeedChapters,
+      repoSeedSections,
+      repoSeedPath,
+    };
   }
 
   public getStorageStats(): {

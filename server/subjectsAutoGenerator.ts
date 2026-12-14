@@ -87,18 +87,21 @@ export interface SubjectsAutopilotStatus {
   modelsHealth: ReturnType<typeof getModelFallbackHealth>;
 }
 
-const DAILY_FULL_CHAPTER_LIMIT = Math.max(
-  4,
-  Number(process.env.SUBJECTS_DAILY_CHAPTER_LIMIT || 50) || 50
+// Continuous unblocked Autopilot pacing & telemetry:
+// No artificial 25-chapter freeze! Generation paces safely at 1 chapter every 7s across our
+// high-quota Flash-Lite + Flash + Live One-Shot overflow pool while yielding 15s to live student traffic.
+export const AUTOPILOT_PACE_INTERVAL_MS = Math.max(
+  6_000,
+  Math.min(8_000, Number(process.env.SUBJECTS_AUTOPILOT_PACE_MS || 7_000) || 7_000)
 );
-const DAILY_FULL_REQUEST_LIMIT = Math.max(
-  10,
-  Number(process.env.SUBJECTS_DAILY_REQUEST_LIMIT || 160) || 160
+const TELEMETRY_CHAPTER_BUDGET_REF = Math.max(
+  100,
+  Number(process.env.SUBJECTS_DAILY_CHAPTER_LIMIT || 500) || 500
 );
-// Stop background autopilot at 50% of daily limit so the other 50% is ALWAYS reserved
-// for interactive quizzes, Smartboard, chat, and normal Firestore operations.
-const HALF_DAILY_CHAPTER_LIMIT = Math.max(2, Math.floor(DAILY_FULL_CHAPTER_LIMIT / 2));
-const HALF_DAILY_REQUEST_LIMIT = Math.max(4, Math.floor(DAILY_FULL_REQUEST_LIMIT / 2));
+const TELEMETRY_REQUEST_BUDGET_REF = Math.max(
+  200,
+  Number(process.env.SUBJECTS_DAILY_REQUEST_LIMIT || 2000) || 2000
+);
 
 interface PersistedDailyBudgetFile {
   dayKey: string;
@@ -174,7 +177,7 @@ class SubjectsAutonomousGenerator {
   private currentTask: SubjectsAutopilotStatus['currentTask'] = null;
   private lastCompletedTask: SubjectsAutopilotStatus['lastCompletedTask'] = null;
   private cooldownUntil: string | null = null;
-  private lastMessage = 'Ready to generate & sync syllabus chapters within 50% daily budget.';
+  private lastMessage = 'Ready for continuous background curriculum generation & global delta sync.';
   private seedExportedCount = 0;
   private seedExportedAt: string | null = null;
   private seedExportTimer: NodeJS.Timeout | null = null;
@@ -244,22 +247,14 @@ class SubjectsAutonomousGenerator {
     }
   }
 
-  private isHalfDailyLimitReached(): boolean {
-    this.ensureTodayBudgetFresh();
-    return (
-      this.dailyUsage.usedChapters >= HALF_DAILY_CHAPTER_LIMIT ||
-      this.dailyUsage.usedRequests >= HALF_DAILY_REQUEST_LIMIT
-    );
-  }
-
   private getDailyBudgetSnapshot(): SubjectsAutopilotDailyBudget {
     this.ensureTodayBudgetFresh();
     return {
       dayKey: this.dailyUsage.dayKey,
       usedChapters: this.dailyUsage.usedChapters,
-      halfLimitChapters: HALF_DAILY_CHAPTER_LIMIT,
+      halfLimitChapters: TELEMETRY_CHAPTER_BUDGET_REF,
       usedRequests: this.dailyUsage.usedRequests,
-      halfLimitRequests: HALF_DAILY_REQUEST_LIMIT,
+      halfLimitRequests: TELEMETRY_REQUEST_BUDGET_REF,
       nextRefreshAt: new Date(computeNextPacificMidnightMs()).toISOString(),
     };
   }
@@ -274,10 +269,10 @@ class SubjectsAutonomousGenerator {
 
   public exportSeedNow(): { count: number; filePath: string } {
     try {
-      const res = subjectsStore.exportPublicSeedSnapshot();
-      this.seedExportedCount = res.count;
+      const res = subjectsStore.exportAllSeedSnapshots();
+      this.seedExportedCount = Math.max(res.publicSeedCount, res.repoSeedSections);
       this.seedExportedAt = new Date().toISOString();
-      return res;
+      return { count: this.seedExportedCount, filePath: res.repoSeedPath || res.publicSeedPath };
     } catch {
       return { count: this.seedExportedCount, filePath: '' };
     }
@@ -325,14 +320,9 @@ class SubjectsAutonomousGenerator {
     }
 
     this.running = true;
-    if (this.isHalfDailyLimitReached()) {
-      this.state = 'limit_reached';
-      this.cooldownUntil = new Date(computeNextPacificMidnightMs()).toISOString();
-      this.lastMessage = `Half daily limit used (${this.dailyUsage.usedChapters}/${HALF_DAILY_CHAPTER_LIMIT} chapters · 50% reserved for normal app use). Waiting for daily limit to refresh.`;
-    } else {
-      this.state = 'running';
-      this.lastMessage = 'Starting chapter generation within 50% daily budget...';
-    }
+    this.state = 'running';
+    this.cooldownUntil = null;
+    this.lastMessage = 'Continuous multi-model curriculum generation active (paced safely at 7s/chapter)...';
 
     void this.loop();
   }
@@ -347,26 +337,13 @@ class SubjectsAutonomousGenerator {
 
   private async loop(): Promise<void> {
     try {
-      // Export any already-saved content to seed snapshot on startup
+      // Export any already-saved content to both repo & public seed snapshots on startup
       this.exportSeedNow();
 
       while (!this.paused) {
-        // Yield politely if a user just clicked Generate interactively so their chapter finishes first
+        // Yield politely whenever a live student chat/quiz/smartboard or interactive generation is running (15s priority window)
         if (hasInteractiveGenerationActive()) {
-          await this.sleepInterruptible(1500);
-          continue;
-        }
-
-        // Enforce 50% daily budget cap: stop making background AI requests once half daily budget
-        // is used, wait cleanly until midnight Pacific, then resume automatically next day.
-        if (this.isHalfDailyLimitReached()) {
-          const nextResetMs = computeNextPacificMidnightMs();
-          this.state = 'limit_reached';
-          this.currentTask = null;
-          this.cooldownUntil = new Date(nextResetMs).toISOString();
-          this.lastMessage = `50% daily generation budget used (${this.dailyUsage.usedChapters}/${HALF_DAILY_CHAPTER_LIMIT} chapters, ${this.dailyUsage.usedRequests}/${HALF_DAILY_REQUEST_LIMIT} requests) — reserving 50% for normal app usage. Auto-resumes on daily refresh.`;
-          // Poll every 60s without issuing ANY AI requests until the new Pacific day begins
-          await this.sleepInterruptible(60_000);
+          await this.sleepInterruptible(2000);
           continue;
         }
 
@@ -444,26 +421,19 @@ class SubjectsAutonomousGenerator {
             this.exportSeedNow();
           }
 
-          // Gentle pacing pause between chapters
-          await this.sleepInterruptible(1200);
+          // Gentle 7-second continuous pacing pause between chapters so free-tier RPM stays green
+          await this.sleepInterruptible(AUTOPILOT_PACE_INTERVAL_MS);
         } catch (err) {
           if (err instanceof AllModelsCoolingDownError) {
             this.consecutiveQuotaCooldowns += 1;
             this.currentTask = null;
-            if (this.consecutiveQuotaCooldowns >= 2) {
-              // Stop hammering models when daily quota is tight; wait for refresh cleanly
-              const nextResetMs = computeNextPacificMidnightMs();
-              this.state = 'limit_reached';
-              this.cooldownUntil = new Date(nextResetMs).toISOString();
-              this.lastMessage =
-                'AI models reached quota cooldown — waiting for limit to refresh so normal app features stay fast.';
-              await this.sleepInterruptible(5 * 60_000);
-              continue;
-            }
-            const waitMs = Math.min(120_000, Math.max(20_000, err.retryAfterMs));
+            const waitMs = Math.min(
+              120_000,
+              Math.max(45_000, err.retryAfterMs * Math.min(2, this.consecutiveQuotaCooldowns))
+            );
             this.state = 'cooling_down';
             this.cooldownUntil = new Date(Date.now() + waitMs).toISOString();
-            this.lastMessage = `Waiting for AI rate limit to refresh (${Math.ceil(waitMs / 1000)}s)...`;
+            this.lastMessage = `Models briefly cooling down — auto-resuming in ${Math.ceil(waitMs / 1000)}s...`;
             await this.sleepInterruptible(waitMs);
             continue;
           }

@@ -123,9 +123,10 @@ export function autoHighlightQuestionForBoard(question: string): string {
   const palette = ['gold', 'cyan', 'pink', 'green'];
   let idx = 0;
 
-  // Highlight equations, fractions, numbers+units, key math/science verbs & target words
+  // Highlight equations, parenthesized powers, fractions, numbers+units, key math/science verbs & target words
+  // Never wrap standalone exponent/subscript digits immediately following `^` or `_` (which would break `^{{color:2}}`)
   return trimmed.replace(
-    /(\b(?:find|prove|show|solve|calculate|evaluate|simplify|determine|derive|draw|explain|value\s+of|prove\s+that|सिद्ध\s*करें|ज्ञात\s*करें|मान\s*निकालें|हल\s*करें|बताओ|समझाओ)\b|\b\d+(?:\.\d+)?\s*(?:cm|m|km|kg|g|s|ms|m\/s|m\/s\^?2|N|J|W|V|A|Ω|Hz|°|deg|mol|L|ml|%|rad)?\b(?:\s*\/\s*\d+(?:\.\d+)?)?|[a-zA-Z]\^\d+|\b(?:sin|cos|tan|sec|cosec|cot|log|lim|det|matrix|determinant|pythagoras|theorem|triangle|circle|lens|mirror|ohm|newton|kirchhoff|gauss)\b)/gi,
+    /(\b(?:find|prove|show|solve|calculate|evaluate|simplify|determine|derive|draw|explain|value\s+of|prove\s+that|सिद्ध\s*करें|ज्ञात\s*करें|मान\s*निकालें|हल\s*करें|बताओ|समझाओ)\b|\([^()]{1,24}\)\^\d+|[a-zA-Z]\^\d+|(?<![\^_])\b\d+(?:\.\d+)?\s*(?:cm|m|km|kg|g|s|ms|m\/s|m\/s\^?2|N|J|W|V|A|Ω|Hz|°|deg|mol|L|ml|%|rad)?\b(?:\s*\/\s*\d+(?:\.\d+)?)?|\b(?:sin|cos|tan|sec|cosec|cot|log|lim|det|matrix|determinant|pythagoras|theorem|triangle|circle|lens|mirror|ohm|newton|kirchhoff|gauss)\b)/gi,
     (match) => {
       const color = palette[idx % palette.length];
       idx += 1;

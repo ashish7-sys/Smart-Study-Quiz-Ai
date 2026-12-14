@@ -13,10 +13,12 @@ import {
   type EnhancedDiagramResult,
 } from '../utils/diagramImageProcessor';
 import type {
+  DrawArrowCommand,
   DrawShapeCommand,
   DrawTriangleCommand,
   HighlightAnnotationStyle,
   HighlightElementCommand,
+  HighlightQuestionPartCommand,
   WhiteboardDrawCommand,
   WhiteboardPreparedSolution,
   WhiteboardViewMode,
@@ -65,6 +67,173 @@ export function ensureVibrantDarkBoardColor(raw?: string, index = 0): string {
     return `#${hex}`;
   }
   return raw;
+}
+
+const QUESTION_MARKER_COLORS: Record<string, string> = {
+  cyan: '#38bdf8',
+  amber: '#fbbf24',
+  fuchsia: '#f472b6',
+  emerald: '#34d399',
+  purple: '#c084fc',
+  orange: '#fb923c',
+};
+
+function resolveNeonMarkerColor(raw?: string, idx = 0): string {
+  if (!raw) return VIBRANT_PALETTE[idx % VIBRANT_PALETTE.length];
+  const lower = raw.trim().toLowerCase();
+  if (QUESTION_MARKER_COLORS[lower]) return QUESTION_MARKER_COLORS[lower];
+  return ensureVibrantDarkBoardColor(raw, idx);
+}
+
+interface QuestionOverlayResult {
+  matchedTargets: Set<string>;
+  nodes: React.ReactNode;
+}
+
+function normalizeSuperscriptsForSearch(raw: string): string {
+  return raw
+    .replace(/²/g, '^2')
+    .replace(/³/g, '^3')
+    .replace(/⁴/g, '^4')
+    .replace(/¹/g, '^1')
+    .replace(/⁰/g, '^0');
+}
+
+function stripFocusColorTags(raw: string): string {
+  return raw.replace(/\{\{(?:glow-)?[a-z]+:([\s\S]*?)\}\}/gi, '$1');
+}
+
+function renderQuestionWithNeonMarkers(
+  questionText: string,
+  markers: HighlightQuestionPartCommand[]
+): QuestionOverlayResult {
+  const matchedTargets = new Set<string>();
+  if (!questionText || markers.length === 0) {
+    return { matchedTargets, nodes: <WhiteboardMathText text={questionText} /> };
+  }
+
+  // Work on clean plain question text (without synthetic {{color:...}} tags) when AI places targeted markers
+  const plainQuestion = stripFocusColorTags(questionText);
+
+  // Prefer the latest markers first (limit to 4 distinct active targets so header stays crisp)
+  const deduped: HighlightQuestionPartCommand[] = [];
+  const seen = new Set<string>();
+  for (let i = markers.length - 1; i >= 0; i -= 1) {
+    const m = markers[i];
+    const key = m.targetText.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(m);
+    if (deduped.length >= 4) break;
+  }
+
+  // Find non-overlapping matches in plainQuestion (supporting both ² and ^2 notation)
+  const lowerQ = plainQuestion.toLowerCase();
+  const normalizedQ = normalizeSuperscriptsForSearch(lowerQ);
+  const spans: Array<{
+    start: number;
+    end: number;
+    marker: HighlightQuestionPartCommand;
+    color: string;
+  }> = [];
+
+  deduped.forEach((marker, idx) => {
+    const target = marker.targetText.trim();
+    if (!target) return;
+    let pos = lowerQ.indexOf(target.toLowerCase());
+    let matchLen = target.length;
+    if (pos < 0) {
+      const normTarget = normalizeSuperscriptsForSearch(target.toLowerCase());
+      const normPos = normalizedQ.indexOf(normTarget);
+      if (normPos >= 0 && normalizedQ.length === lowerQ.length) {
+        pos = normPos;
+        matchLen = normTarget.length;
+      } else if (normPos >= 0) {
+        // Re-try directly against plainQuestion after mapping ^2 -> ² or ² -> ^2
+        const altTarget = target.replace(/²/g, '^2').replace(/³/g, '^3');
+        pos = lowerQ.indexOf(altTarget.toLowerCase());
+        matchLen = altTarget.length;
+      }
+    }
+    if (pos < 0) return;
+    const end = pos + matchLen;
+    const overlaps = spans.some((s) => !(end <= s.start || pos >= s.end));
+    if (overlaps) return;
+    matchedTargets.add(target.toLowerCase());
+    spans.push({
+      start: pos,
+      end,
+      marker,
+      color: resolveNeonMarkerColor(marker.color, idx),
+    });
+  });
+
+  if (spans.length === 0) {
+    return { matchedTargets, nodes: <WhiteboardMathText text={questionText} /> };
+  }
+
+  spans.sort((a, b) => a.start - b.start);
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+
+  spans.forEach((span, idx) => {
+    if (span.start > cursor) {
+      parts.push(
+        <React.Fragment key={`q-pre-${idx}`}>
+          <WhiteboardMathText text={plainQuestion.slice(cursor, span.start)} />
+        </React.Fragment>
+      );
+    }
+    const snippet = plainQuestion.slice(span.start, span.end);
+    const style = span.marker.style || 'circle';
+    parts.push(
+      <span
+        key={`q-mark-${idx}`}
+        data-testid="whiteboard-question-part-marker"
+        data-marker-style={style}
+        className={`relative mx-0.5 inline-flex items-center align-baseline font-extrabold transition-all duration-300 ${
+          style === 'circle'
+            ? 'rounded-full px-2 py-0.5'
+            : style === 'highlight'
+            ? 'rounded-md px-1.5 py-0.5'
+            : 'pb-0.5'
+        }`}
+        style={
+          style === 'circle'
+            ? {
+                border: `2px solid ${span.color}`,
+                backgroundColor: `${span.color}22`,
+                boxShadow: `0 0 12px ${span.color}55`,
+                color: '#ffffff',
+              }
+            : style === 'highlight'
+            ? {
+                backgroundColor: `${span.color}33`,
+                boxShadow: `inset 0 0 0 1px ${span.color}88`,
+                color: '#ffffff',
+              }
+            : {
+                borderBottom: `2.5px solid ${span.color}`,
+                boxShadow: `0 4px 10px -4px ${span.color}`,
+                color: span.color,
+              }
+        }
+      >
+        <WhiteboardMathText text={snippet} />
+      </span>
+    );
+    cursor = span.end;
+  });
+
+  if (cursor < plainQuestion.length) {
+    parts.push(
+      <React.Fragment key="q-tail">
+        <WhiteboardMathText text={plainQuestion.slice(cursor)} />
+      </React.Fragment>
+    );
+  }
+
+  return { matchedTargets, nodes: <>{parts}</> };
 }
 
 interface AnimatedPenPathProps {
@@ -379,6 +548,8 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     diagramCommands,
     formulaSteps,
     highlightCommands,
+    questionHighlights,
+    connectorArrows,
     hasGeometricDiagram,
     commandExtractedQuestion,
     commandSubjectTag,
@@ -389,6 +560,8 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     > = [];
     const steps: WriteFormulaStepCommand[] = [];
     const highlights: HighlightElementCommand[] = [];
+    const qHighlights: HighlightQuestionPartCommand[] = [];
+    const arrows: DrawArrowCommand[] = [];
     let cmdQ = '';
     let cmdSubj = '';
     let cmdBox: [number, number, number, number] | null = null;
@@ -407,6 +580,14 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
         if (cmd.questionText?.trim()) cmdQ = cmd.questionText.trim();
         if (cmd.subjectTag?.trim()) cmdSubj = cmd.subjectTag.trim();
         if (cmd.diagramBox && cmd.diagramBox.length === 4) cmdBox = cmd.diagramBox;
+        continue;
+      }
+      if (cmd.type === 'highlight_question_part') {
+        qHighlights.push(cmd);
+        continue;
+      }
+      if (cmd.type === 'draw_arrow') {
+        arrows.push(cmd);
         continue;
       }
       if (cmd.type === 'write_formula_step') {
@@ -440,6 +621,8 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
       diagramCommands: hasGeom ? diagrams : [],
       formulaSteps: steps,
       highlightCommands: highlights,
+      questionHighlights: qHighlights,
+      connectorArrows: arrows,
       hasGeometricDiagram: hasGeom,
       commandExtractedQuestion: cmdQ,
       commandSubjectTag: cmdSubj,
@@ -560,13 +743,38 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     }
   }, [viewMode]);
 
-  // Smooth notebook auto-scroll downward following the live pen unless user manually scrolled up
-  useEffect(() => {
-    if (viewMode === 'live' && !isScrubbing && !userScrolledUp && boardScrollRef.current) {
-      const el = boardScrollRef.current;
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  const lineElementRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const primaryHighlightedLineId = useMemo(() => {
+    for (const [lineId, hl] of voiceHighlights.entries()) {
+      if (hl.isPrimaryFocus) return lineId;
     }
-  }, [liveNotebookLines.length, effectiveDiagramCommands.length, viewMode, isScrubbing, userScrolledUp]);
+    return null;
+  }, [voiceHighlights]);
+
+  // Smooth notebook auto-scroll: center the active highlighted line or keep the latest pen stroke visible
+  useEffect(() => {
+    if (viewMode !== 'live' || isScrubbing || userScrolledUp || !boardScrollRef.current) return;
+    const container = boardScrollRef.current;
+    if (primaryHighlightedLineId) {
+      const targetEl = lineElementRefs.current.get(primaryHighlightedLineId);
+      if (targetEl) {
+        const targetCenter =
+          targetEl.offsetTop - container.clientHeight / 2 + targetEl.clientHeight / 2;
+        container.scrollTo({ top: Math.max(0, targetCenter), behavior: 'smooth' });
+        return;
+      }
+    }
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+  }, [
+    liveNotebookLines.length,
+    effectiveDiagramCommands.length,
+    connectorArrows.length,
+    primaryHighlightedLineId,
+    viewMode,
+    isScrubbing,
+    userScrolledUp,
+  ]);
 
   const effectiveSubjectTag =
     commandSubjectTag || subjectTag || preparedSolution?.subjectTag || '';
@@ -623,10 +831,31 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     [solutionBlocks]
   );
 
+  const renderedQuestionHeader = useMemo(
+    () => renderQuestionWithNeonMarkers(effectiveHighlightedQuestion, questionHighlights),
+    [effectiveHighlightedQuestion, questionHighlights]
+  );
+
+  const unmatchedQuestionHighlights = useMemo(() => {
+    if (questionHighlights.length === 0) return [];
+    const seen = new Set<string>();
+    const list: HighlightQuestionPartCommand[] = [];
+    for (let i = questionHighlights.length - 1; i >= 0; i -= 1) {
+      const m = questionHighlights[i];
+      const key = m.targetText.trim().toLowerCase();
+      if (!key || seen.has(key) || renderedQuestionHeader.matchedTargets.has(key)) continue;
+      seen.add(key);
+      list.push(m);
+      if (list.length >= 3) break;
+    }
+    return list.reverse();
+  }, [questionHighlights, renderedQuestionHeader.matchedTargets]);
+
   const hasLiveBoardContent =
     shouldDisplayPhotoDiagram ||
     effectiveDiagramCommands.length > 0 ||
-    liveNotebookLines.length > 0;
+    liveNotebookLines.length > 0 ||
+    connectorArrows.length > 0;
 
   return (
     <div
@@ -676,7 +905,28 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
 
           {effectiveHighlightedQuestion ? (
             <div className="whitespace-pre-wrap text-sm font-bold leading-relaxed text-white sm:text-[15px]">
-              <WhiteboardMathText text={effectiveHighlightedQuestion} />
+              {renderedQuestionHeader.nodes}
+              {unmatchedQuestionHighlights.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {unmatchedQuestionHighlights.map((m, i) => {
+                    const c = resolveNeonMarkerColor(m.color, i);
+                    return (
+                      <span
+                        key={`q-focus-pill-${i}`}
+                        data-testid="whiteboard-question-part-marker"
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-extrabold text-white"
+                        style={{
+                          border: `1.5px solid ${c}`,
+                          backgroundColor: `${c}20`,
+                          boxShadow: `0 0 10px ${c}44`,
+                        }}
+                      >
+                        <WhiteboardMathText text={m.targetText} />
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ) : isExtractingImageQuestion ? (
             <div className="flex items-center gap-2 py-1 text-xs font-semibold text-indigo-200/85">
@@ -995,6 +1245,13 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                 return (
                   <div
                     key={`live-line-${line.id}-${idx}`}
+                    ref={(el) => {
+                      if (el) {
+                        lineElementRefs.current.set(line.id, el);
+                      } else {
+                        lineElementRefs.current.delete(line.id);
+                      }
+                    }}
                     data-testid={`whiteboard-live-line-${idx + 1}`}
                     data-voice-highlighted={activeHl ? 'true' : 'false'}
                     className={`relative flex items-start gap-2 rounded-lg transition-colors duration-300 ${
@@ -1103,6 +1360,34 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                   </div>
                 );
               })}
+              {connectorArrows.length > 0 && (
+                <div
+                  data-testid="whiteboard-connector-arrows"
+                  className="mt-2 flex flex-wrap items-center gap-2 border-t border-purple-400/15 pt-2.5"
+                >
+                  {connectorArrows.slice(-4).map((arrow, i) => {
+                    const color = resolveNeonMarkerColor(arrow.color, i);
+                    return (
+                      <div
+                        key={`arrow-${arrow.id || i}`}
+                        data-testid="whiteboard-draw-arrow-pill"
+                        className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-extrabold text-white shadow-sm"
+                        style={{
+                          border: `1.5px solid ${color}88`,
+                          backgroundColor: `${color}18`,
+                          boxShadow: `0 0 12px ${color}33`,
+                        }}
+                      >
+                        <WhiteboardMathText text={arrow.fromLabel} />
+                        <span aria-hidden="true" style={{ color }} className="font-black">
+                          →
+                        </span>
+                        <WhiteboardMathText text={arrow.toLabel} />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

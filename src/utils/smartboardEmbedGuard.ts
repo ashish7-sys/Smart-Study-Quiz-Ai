@@ -12,7 +12,10 @@ export interface SmartboardEmbedEnvLike {
   hasAndroidSmartboardBridge?: boolean;
   hasSmartboardPayload?: boolean;
   hasEmbedFlag?: boolean;
+  hasSessionEmbedFlag?: boolean;
 }
+
+const SESSION_EMBED_KEY = 'sq_hinata_embed_smartboard';
 
 export function isEmbeddedSmartboardEnv(env: SmartboardEmbedEnvLike): boolean {
   const search = String(env.search || '');
@@ -22,6 +25,7 @@ export function isEmbeddedSmartboardEnv(env: SmartboardEmbedEnvLike): boolean {
   if (env.hasAndroidSmartboardBridge) return true;
   if (env.hasSmartboardPayload) return true;
   if (env.hasEmbedFlag) return true;
+  if (env.hasSessionEmbedFlag) return true;
   return false;
 }
 
@@ -32,11 +36,26 @@ export function shouldBypassAuthForEmbeddedSmartboard(): boolean {
     __HINATA_SMARTBOARD_PAYLOAD__?: unknown;
     __HINATA_EMBED_SMARTBOARD__?: unknown;
   };
-  return isEmbeddedSmartboardEnv({
+  let hasSessionFlag = false;
+  try {
+    hasSessionFlag = window.sessionStorage?.getItem(SESSION_EMBED_KEY) === '1';
+  } catch {
+    // ignore storage errors
+  }
+  const detected = isEmbeddedSmartboardEnv({
     search: window.location?.search || '',
     hash: window.location?.hash || '',
     hasAndroidSmartboardBridge: typeof win.AndroidSmartboardBridge !== 'undefined',
     hasSmartboardPayload: typeof win.__HINATA_SMARTBOARD_PAYLOAD__ !== 'undefined',
     hasEmbedFlag: Boolean(win.__HINATA_EMBED_SMARTBOARD__),
+    hasSessionEmbedFlag: hasSessionFlag,
   });
+  if (detected && !hasSessionFlag) {
+    try {
+      window.sessionStorage?.setItem(SESSION_EMBED_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return detected;
 }

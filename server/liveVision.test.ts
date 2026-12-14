@@ -16,10 +16,11 @@ import {
 
 test('LIVE_VISION_MODELS follows exact priority order and excludes translate/transcribe models', () => {
   assert.deepEqual([...LIVE_VISION_MODELS], [
-    'gemini-4-live',
-    'gemini-3.8-live-extended-thinking',
-    'gemini-3.8-live',
-    'gemini-3-flash-live',
+    'models/gemini-2.5-flash-native-audio-preview-12-2025',
+    'models/gemini-3.8-live',
+    'models/gemini-4-live',
+    'models/gemini-3.1-flash-live-preview',
+    'models/gemini-2.5-flash-native-audio-latest',
   ]);
 
   const generalModels = getCandidateLiveModels(false);

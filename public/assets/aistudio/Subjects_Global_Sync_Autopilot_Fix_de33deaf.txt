@@ -1,0 +1,196 @@
+Fix the Subjects Global Library Sync & Continuous Autopilot discrepancy (AI Studio Preview shows `397/595` while the installed Android App shows `336/595` and `LIBRARY SYNCED • IDLE`) without changing our dark purple/navy UI theme:
+
+ROOT CAUSES TO FIX:
+1. Sections generated inside AI Studio's local `subjectsStore` (`336 -> 397`) failed to reach the installed app because (a) AI Studio container disk is separate from Render (`studyquiz-ai-api.onrender.com`), (b) Firestore free-tier write quota was exhausted earlier by chatty per-section/status writes, leaving 61 sections unsynced in local disk only, and (c) the client app caches stale counts (`IDLE`) instead of pulling live delta updates from both Backend API and Firestore.
+2. Autopilot stopped early at `WAITING FOR LIMIT TO REFRESH (25/25 chapters, 27/80 requests)` due to an overly restrictive 50% daily cap.
+
+Implement all 4 production fixes below and wire the provided TypeScript module cleanly into `server/subjectsStore.ts`, `server/subjectsAutoGenerator.ts`, `server.ts`, and `src/components/SubjectsWorkspace.tsx`:
+
+====================================================================
+1. COMMITTED REPO SEED SNAPSHOT + DELTA SYNC ENDPOINTS (`server/subjectsStore.ts`, `server.ts`)
+====================================================================
+- Persist all generated V3 subject sections into a tracked repository JSON snapshot file (`server/data/subjects_v3_seed.json`, gzipped or compact JSON) whenever new sections are saved locally so that every GitHub push / Render deploy immediately carries 100% of already-generated chapters (`397+` sections) with ZERO data loss on Render ephemeral disk restarts!
+- On server startup, merge `server/data/subjects_v3_seed.json` + Firestore cloud docs into memory, AND automatically queue any local-only chapters missing from Firestore into a gentle background flush worker.
+- Expose:
+  - `GET /api/subjects/sync-manifest` -> returns `{ versionHash, totalCompleted, boardCounts, updatedChapters: [{ key, updatedAt, completedSections }] }`
+  - `POST /api/subjects/sync-pull` -> accepts `{ missingOrStaleKeys: string[] }` and returns full compressed chapter payloads in one batch so every user's app updates immediately even if client-side Firestore quota is temporarily throttled.
+
+====================================================================
+2. ULTRA-LOW-WRITE FIRESTORE BATCH SYNC ENGINE (20x FEWER WRITES)
+Create/Update: `server/subjectsCloudSync.ts`
+====================================================================
+STOP writing heartbeats, progress ticks, or separate metadata writes on every single section! Consolidate writes to 1 document per chapter + 1 debounced global manifest update (max once every 60 seconds) so Firestore's 20k/day free tier NEVER runs out:
+
+--- FILE: server/subjectsCloudSync.ts ---
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface ChapterCacheRecord {
+  chapterKey: string; // e.g. "BSEB_10_HINDI_ch07"
+  board: string;
+  className: string;
+  subject: string;
+  chapterId: string;
+  sections: Record<string, any>;
+  completedCount: number;
+  updatedAt: number;
+}
+
+const SEED_DIR = path.resolve(process.cwd(), 'server', 'data');
+const SEED_FILE = path.join(SEED_DIR, 'subjects_v3_seed.json');
+
+export class SubjectsGlobalSyncEngine {
+  private memoryMap = new Map<string, ChapterCacheRecord>();
+  private dirtyCloudKeys = new Set&lt;string&gt;();
+  private seedSaveTimer: ReturnType&lt;typeof setTimeout&gt; | null = null;
+  private cloudFlushTimer: ReturnType&lt;typeof setTimeout&gt; | null = null;
+  private firestoreWriter?: (records: ChapterCacheRecord[]) => Promise<string[]>;
+
+  constructor(firestoreWriter?: (records: ChapterCacheRecord[]) => Promise<string[]>) {
+    this.firestoreWriter = firestoreWriter;
+    this.loadSeedFromRepo();
+  }
+
+  private loadSeedFromRepo() {
+    try {
+      if (!fs.existsSync(SEED_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(SEED_FILE, 'utf8')) as Record<string, ChapterCacheRecord>;
+      for (const [key, rec] of Object.entries(raw)) {
+        if (rec && rec.chapterKey) {
+          this.memoryMap.set(key, rec);
+        }
+      }
+    } catch (err) {
+      console.error('[SubjectsSync] Failed loading repo seed:', err);
+    }
+  }
+
+  public upsertSection(
+    meta: { chapterKey: string; board: string; className: string; subject: string; chapterId: string },
+    sectionId: string,
+    sectionPayload: any,
+    markDirtyForCloud = true
+  ) {
+    const existing = this.memoryMap.get(meta.chapterKey) || {
+      ...meta,
+      sections: {},
+      completedCount: 0,
+      updatedAt: Date.now(),
+    };
+
+    existing.sections[sectionId] = sectionPayload;
+    existing.completedCount = Object.keys(existing.sections).length;
+    existing.updatedAt = Date.now();
+    this.memoryMap.set(meta.chapterKey, existing);
+
+    this.scheduleSeedSave();
+    if (markDirtyForCloud) {
+      this.dirtyCloudKeys.add(meta.chapterKey);
+      this.scheduleCloudFlush(15000); // Batch writes every 15s to protect Firestore quota
+    }
+  }
+
+  public importHydratedRecords(records: ChapterCacheRecord[], markMissingForCloud = false) {
+    for (const rec of records) {
+      const cur = this.memoryMap.get(rec.chapterKey);
+      if (!cur || rec.completedCount > cur.completedCount || rec.updatedAt > cur.updatedAt) {
+        const mergedSections = { ...(cur?.sections || {}), ...(rec.sections || {}) };
+        this.memoryMap.set(rec.chapterKey, {
+          ...rec,
+          sections: mergedSections,
+          completedCount: Object.keys(mergedSections).length,
+        });
+        if (markMissingForCloud) {
+          this.dirtyCloudKeys.add(rec.chapterKey);
+        }
+      }
+    }
+    this.scheduleSeedSave();
+    if (markMissingForCloud && this.dirtyCloudKeys.size > 0) {
+      this.scheduleCloudFlush(5000);
+    }
+  }
+
+  private scheduleSeedSave() {
+    if (this.seedSaveTimer) return;
+    this.seedSaveTimer = setTimeout(() => {
+      this.seedSaveTimer = null;
+      try {
+        if (!fs.existsSync(SEED_DIR)) fs.mkdirSync(SEED_DIR, { recursive: true });
+        const obj: Record<string, ChapterCacheRecord> = {};
+        for (const [k, v] of this.memoryMap.entries()) obj[k] = v;
+        fs.writeFileSync(SEED_FILE, JSON.stringify(obj));
+      } catch (err) {
+        console.error('[SubjectsSync] Repo seed write error:', err);
+      }
+    }, 2500);
+  }
+
+  private scheduleCloudFlush(delayMs: number) {
+    if (!this.firestoreWriter || this.cloudFlushTimer) return;
+    this.cloudFlushTimer = setTimeout(async () => {
+      this.cloudFlushTimer = null;
+      if (!this.firestoreWriter || this.dirtyCloudKeys.size === 0) return;
+
+      // Flush max 20 chapters per batch; retry automatically later if quota exhausted
+      const keysToFlush = Array.from(this.dirtyCloudKeys).slice(0, 20);
+      const batchRecords = keysToFlush
+        .map((k) => this.memoryMap.get(k))
+        .filter((r): r is ChapterCacheRecord => Boolean(r));
+
+      try {
+        const succeededKeys = await this.firestoreWriter(batchRecords);
+        for (const k of succeededKeys) this.dirtyCloudKeys.delete(k);
+        if (this.dirtyCloudKeys.size > 0) {
+          this.scheduleCloudFlush(10000);
+        }
+      } catch (err: any) {
+        // Back off 5 minutes on RESOURCE_EXHAUSTED so server stays healthy and retries automatically
+        const isQuota = String(err?.message || err).includes('RESOURCE_EXHAUSTED');
+        this.scheduleCloudFlush(isQuota ? 300000 : 30000);
+      }
+    }, delayMs);
+  }
+
+  public getManifest() {
+    const chapters = Array.from(this.memoryMap.values());
+    const totalCompletedSections = chapters.reduce((acc, c) => acc + c.completedCount, 0);
+    return {
+      totalCompletedSections,
+      pendingCloudFlushCount: this.dirtyCloudKeys.size,
+      chapters: chapters.map((c) => ({
+        chapterKey: c.chapterKey,
+        board: c.board,
+        className: c.className,
+        subject: c.subject,
+        chapterId: c.chapterId,
+        completedCount: c.completedCount,
+        updatedAt: c.updatedAt,
+      })),
+    };
+  }
+
+  public getChaptersByKeys(keys: string[]): ChapterCacheRecord[] {
+    return keys.map((k) => this.memoryMap.get(k)).filter((r): r is ChapterCacheRecord => Boolean(r));
+  }
+}
+--- END FILE ---
+
+- Immediately export/migrate ALL currently generated local sections (`397+` sections in AI Studio's current store) into `server/data/subjects_v3_seed.json` right now during this build so zero generated sections are lost!
+
+====================================================================
+3. CONTINUOUS UNBLOCKED AUTOPILOT GENERATOR (`server/subjectsAutoGenerator.ts`, `server/subjectsAi.ts`)
+====================================================================
+- Remove the artificial `25 chapters / 50% cap` bottleneck (`WAITING FOR LIMIT TO REFRESH`) that freezes generation all day!
+- Instead, run continuous background generation safely paced at 1 section every `6–8 seconds` using our verified high-quota model waterfall:
+  1. `gemini-3.5-flash-lite` (15 RPM / 250K TPM) & `gemini-3.1-flash-lite` (15 RPM / 250K TPM)
+  2. `gemini-3.8-flash` -> `gemini-4-hydrogen` -> `gemini-3.6-flash`
+  3. Live One-Shot high-TPM helper (`gemini-2.5-flash-native-audio-preview-12-2025` with Unlimited RPM & 1M TPM) as automatic overflow fallback whenever REST models return `429`!
+- Auto-start the background Autopilot worker on server boot whenever ungenerated syllabus sections remain, while always pausing 15 seconds if a live student chat/quiz request is actively running so real users always get priority speed.
+
+====================================================================
+4. REAL-TIME APP DELTA SYNC FOR ALL USERS (`src/components/SubjectsWorkspace.tsx`, `src/services/firestoreSync.ts`)
+====================================================================
+- Never rely solely on local offline cache or Firestore reads (which can lag if Firestore quota hits daily limit).
+• When SubjectsWorkspace.tsx mounts (and every 20 seconds while viewing Subjects), fetch GET /api/subjects/sync-manifest from the backend API, compare completedCount / updatedAt against local device cache (localOfflineStore), and pull any newer chapters via POST /api/subjects/sync-pull.
+• Merge Backend API manifest + Firestore shared library so EVERY logged-in or guest user's Android app immediately reflects the exact latest count (397/595 -> 595/595) and newly generated chapters in real time across all devices!
