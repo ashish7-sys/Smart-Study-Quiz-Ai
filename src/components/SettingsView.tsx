@@ -37,6 +37,10 @@ import {
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
 import { LearnAboutModal } from './LearnAboutModal';
+import {
+  DEFAULT_NEON_WAVE_SETTINGS,
+  type NeonWaveSettings,
+} from '../utils/neonWaveSettings';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -60,6 +64,8 @@ interface SettingsViewProps {
   checkingForUpdate: boolean;
   updateStatusMessage: string | null;
   onCheckForUpdates: () => Promise<void>;
+  neonWaveSettings?: NeonWaveSettings;
+  onUpdateNeonWaveSettings?: (patch: Partial<NeonWaveSettings>) => void;
 }
 
 export function SettingsView({
@@ -80,6 +86,8 @@ export function SettingsView({
   checkingForUpdate,
   updateStatusMessage,
   onCheckForUpdates,
+  neonWaveSettings = DEFAULT_NEON_WAVE_SETTINGS,
+  onUpdateNeonWaveSettings,
 }: SettingsViewProps) {
   const isNative = isNativeHinataAssistantAvailable();
   const initialParsed = parseProfileClassAndBoard(stats?.studentClass);
@@ -788,6 +796,180 @@ export function SettingsView({
 
           <div className="mt-4 flex items-center justify-between rounded-2xl border border-slate-200/70 bg-slate-50/60 px-3.5 py-2.5 text-[11px] text-slate-600 dark:border-purple-500/20 dark:bg-[#0d0a26]/70 dark:text-indigo-200/80">
             <span>You can also share or unshare individual quizzes anytime from My Quizzes.</span>
+          </div>
+        </section>
+
+        {/* NEON WAVE TOUCH SETTINGS CARD */}
+        <section
+          data-radius="24"
+          className="glow-target glass-card rounded-3xl border border-purple-500/20 p-5 sm:p-6 lg:col-span-12"
+        >
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-500/20 via-fuchsia-500/20 to-amber-500/20 text-cyan-500 dark:text-cyan-300">
+                <Sparkles className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                  Neon Wave Touch
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-indigo-200/75">
+                  All-color 60fps touch light waves &amp; LED button borders (paused automatically inside Quiz Mode)
+                </p>
+              </div>
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-xs font-bold text-slate-900 dark:border-purple-500/25 dark:bg-[#0d0a26] dark:text-white">
+              <span>{neonWaveSettings.enabled ? 'Enabled' : 'Off'}</span>
+              <input
+                type="checkbox"
+                aria-label="Enable Neon Wave Touch"
+                checked={neonWaveSettings.enabled}
+                onChange={(e) => onUpdateNeonWaveSettings?.({ enabled: e.target.checked })}
+                className="h-4 w-4 accent-cyan-400"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label
+                  htmlFor="neon-wave-speed"
+                  className="font-bold text-slate-900 dark:text-white"
+                >
+                  Wave Speed
+                </label>
+                <span className="font-mono text-xs font-bold tabular-nums text-cyan-600 dark:text-cyan-300">
+                  {Math.round(neonWaveSettings.speed)} px/s
+                </span>
+              </div>
+              <input
+                id="neon-wave-speed"
+                type="range"
+                min={260}
+                max={1000}
+                step={20}
+                value={neonWaveSettings.speed}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({ speed: Number(e.target.value) })
+                }
+                className="w-full accent-cyan-400 disabled:opacity-45"
+              />
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label
+                  htmlFor="neon-wave-width"
+                  className="font-bold text-slate-900 dark:text-white"
+                >
+                  Wave Width
+                </label>
+                <span className="font-mono text-xs font-bold tabular-nums text-fuchsia-600 dark:text-fuchsia-300">
+                  {Math.round(neonWaveSettings.waveWidth)} px
+                </span>
+              </div>
+              <input
+                id="neon-wave-width"
+                type="range"
+                min={40}
+                max={160}
+                step={4}
+                value={neonWaveSettings.waveWidth}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({ waveWidth: Number(e.target.value) })
+                }
+                className="w-full accent-fuchsia-400 disabled:opacity-45"
+              />
+            </div>
+
+            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label
+                  htmlFor="neon-wave-intensity"
+                  className="font-bold text-slate-900 dark:text-white"
+                >
+                  Glow Intensity
+                </label>
+                <span className="font-mono text-xs font-bold tabular-nums text-amber-600 dark:text-amber-300">
+                  {Math.round(neonWaveSettings.glowIntensity * 100)}%
+                </span>
+              </div>
+              <input
+                id="neon-wave-intensity"
+                type="range"
+                min={50}
+                max={180}
+                step={5}
+                value={Math.round(neonWaveSettings.glowIntensity * 100)}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({
+                    glowIntensity: Number(e.target.value) / 100,
+                  })
+                }
+                className="w-full accent-amber-400 disabled:opacity-45"
+              />
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">Continuous Drag Trail</p>
+                <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">
+                  Stream neon ripples while swiping
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={neonWaveSettings.dragTrail}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({ dragTrail: e.target.checked })
+                }
+                className="h-4 w-4 accent-cyan-400 disabled:opacity-45"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">Tap Sound</p>
+                <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">
+                  Soft synth chime on tap
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={neonWaveSettings.sound}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({ sound: e.target.checked })
+                }
+                className="h-4 w-4 accent-fuchsia-400 disabled:opacity-45"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs dark:border-purple-500/20 dark:bg-[#0d0a26]">
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">Auto Pulse Demo</p>
+                <p className="text-[11px] text-slate-500 dark:text-indigo-200/70">
+                  Periodic ambient pulse on cards
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={neonWaveSettings.autoPulse}
+                disabled={!neonWaveSettings.enabled}
+                onChange={(e) =>
+                  onUpdateNeonWaveSettings?.({ autoPulse: e.target.checked })
+                }
+                className="h-4 w-4 accent-amber-400 disabled:opacity-45"
+              />
+            </label>
           </div>
         </section>
 

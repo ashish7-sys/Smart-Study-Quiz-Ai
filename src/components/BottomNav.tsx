@@ -58,9 +58,10 @@ export function BottomNav({
         {/* 1. Home */}
         <button
           type="button"
+          data-radius="16"
           onClick={onSelectHome}
           aria-current={activeTab === 'home' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
+          className={`glow-target flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'home'
               ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
@@ -75,9 +76,10 @@ export function BottomNav({
         {/* 2. My Quizzes */}
         <button
           type="button"
+          data-radius="16"
           onClick={onSelectQuizzes}
           aria-current={activeTab === 'quizzes' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
+          className={`glow-target flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'quizzes'
               ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
@@ -93,6 +95,7 @@ export function BottomNav({
         <div className="relative flex items-center justify-center">
           <button
             type="button"
+            data-radius="999"
             onClick={() => {
               onDismissTooltip();
               onTriggerQuestionFinder();
@@ -107,7 +110,7 @@ export function BottomNav({
                 ? 'AI Question Finder Active — Tap to control'
                 : 'Activate Floating AI Question Finder'
             }
-            className="group relative -mt-7 flex h-15 w-15 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
+            className="glow-target group relative -mt-7 flex h-15 w-15 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
           >
             {/* Outer Neon Ring */}
             <span
@@ -139,9 +142,10 @@ export function BottomNav({
         {/* 4. Weak Bank */}
         <button
           type="button"
+          data-radius="16"
           onClick={onSelectWeakBank}
           aria-current={activeTab === 'weak' ? 'page' : undefined}
-          className={`relative flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
+          className={`glow-target relative flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'weak'
               ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'
@@ -163,9 +167,10 @@ export function BottomNav({
         {/* 5. Settings */}
         <button
           type="button"
+          data-radius="16"
           onClick={onSelectSettings}
           aria-current={activeTab === 'settings' ? 'page' : undefined}
-          className={`flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
+          className={`glow-target flex min-h-[48px] flex-col items-center justify-center rounded-2xl px-2 py-1 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-rose-400/80 ${
             activeTab === 'settings'
               ? 'nav-selected-red-glow'
               : 'text-slate-500 hover:text-slate-900 dark:text-indigo-200/70 dark:hover:text-white'

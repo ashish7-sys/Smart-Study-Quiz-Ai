@@ -164,6 +164,8 @@ if (typeof window !== 'undefined') {
   window.setTimeout(() => warmUpAiServerInBackground(), 600);
 }
 
+import { normalizeRemoteHttpBase, resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+
 function getEmbeddedAndroidApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
   try {
@@ -171,16 +173,19 @@ function getEmbeddedAndroidApiBaseUrl(): string {
       __HINATA_API_BASE__?: string;
       AndroidSmartboardBridge?: { getApiBaseUrl?: () => string };
     };
-    const fromGlobal = typeof win.__HINATA_API_BASE__ === 'string' ? win.__HINATA_API_BASE__.trim() : '';
-    if (fromGlobal && /^https:\/\//i.test(fromGlobal)) {
-      return fromGlobal.replace(/\/+$/, '');
+    const fromGlobal =
+      typeof win.__HINATA_API_BASE__ === 'string'
+        ? normalizeRemoteHttpBase(win.__HINATA_API_BASE__)
+        : '';
+    if (fromGlobal) {
+      return fromGlobal;
     }
     const fromBridge =
       typeof win.AndroidSmartboardBridge?.getApiBaseUrl === 'function'
-        ? String(win.AndroidSmartboardBridge.getApiBaseUrl() || '').trim()
+        ? normalizeRemoteHttpBase(String(win.AndroidSmartboardBridge.getApiBaseUrl() || ''))
         : '';
-    if (fromBridge && /^https:\/\//i.test(fromBridge)) {
-      return fromBridge.replace(/\/+$/, '');
+    if (fromBridge) {
+      return fromBridge;
     }
   } catch {
     // ignore bridge read errors
@@ -195,25 +200,50 @@ function isNativeOrEmbeddedAndroidWebView(): boolean {
     AndroidSmartboardBridge?: unknown;
     __HINATA_EMBED_SMARTBOARD__?: unknown;
   };
-  return Boolean(win.AndroidSmartboardBridge || win.__HINATA_EMBED_SMARTBOARD__);
+  let sessionEmbed = false;
+  try {
+    sessionEmbed = window.sessionStorage?.getItem('sq_hinata_embed_smartboard') === '1';
+  } catch {
+    sessionEmbed = false;
+  }
+  const searchOrHash = `${window.location?.search || ''} ${window.location?.hash || ''}`;
+  const isBareLocalhost =
+    (window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1') &&
+    !window.location?.port;
+  return Boolean(
+    win.AndroidSmartboardBridge ||
+      win.__HINATA_EMBED_SMARTBOARD__ ||
+      sessionEmbed ||
+      /embedSmartboard=1/i.test(searchOrHash) ||
+      isBareLocalhost
+  );
 }
 
 export function getActiveApiBaseUrl(): string {
   const embeddedBase = getEmbeddedAndroidApiBaseUrl();
   if (embeddedBase) return embeddedBase;
   if (typeof window !== 'undefined') {
-    const custom = window.localStorage.getItem(CUSTOM_API_URL_KEY)?.trim().replace(/\/+$/, '');
+    const custom = normalizeRemoteHttpBase(window.localStorage.getItem(CUSTOM_API_URL_KEY));
     if (custom && !isKnownDefaultOrFallbackUrl(custom)) return custom;
   }
-  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  if (ENV_API_BASE_URL) {
+    const cleanEnv = normalizeRemoteHttpBase(ENV_API_BASE_URL);
+    if (cleanEnv) return cleanEnv;
+  }
 
   // Installed Capacitor Android APKs & Hinata Overlay Smartboard WebViews (running on https://localhost without Express)
   // use the verified working remote server or production API.
   if (isNativeOrEmbeddedAndroidWebView()) {
-    if (workingRemoteBaseUrl) return workingRemoteBaseUrl;
-    return FALLBACK_PRODUCTION_API_URL;
+    if (workingRemoteBaseUrl && !isLocalhostUrlSafe(workingRemoteBaseUrl)) {
+      return workingRemoteBaseUrl;
+    }
+    return resolveSmartboardBackendHttpUrl({ activeApiBase: FALLBACK_PRODUCTION_API_URL }) || FALLBACK_PRODUCTION_API_URL;
   }
   return '';
+}
+
+function isLocalhostUrlSafe(url: string): boolean {
+  return !normalizeRemoteHttpBase(url);
 }
 
 export function getCandidateApiBaseUrls(primaryBase?: string): string[] {
@@ -3394,6 +3424,7 @@ export const api = {
 
   async prepareWhiteboardSolution(params: {
     prompt: string;
+    userInstruction?: string;
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
     preExtracted?: {
@@ -3406,15 +3437,24 @@ export const api = {
     } | null;
   }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
     if (!canReachExpressBackend()) return null;
+    const endpoints = ['/api/smartboard/steps-solution', '/api/whiteboard/prepare-solution'];
+    const firstImg = params.images?.[0];
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const endpoint = endpoints[attempt] || endpoints[0];
       try {
         const res = await fetchJsonWithTimeout<{
           solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
         }>(
-          '/api/whiteboard/prepare-solution',
+          endpoint,
           {
             method: 'POST',
-            body: JSON.stringify(params),
+            body: JSON.stringify({
+              ...params,
+              question: params.preExtracted?.extractedQuestion || params.prompt,
+              userInstruction: params.userInstruction || '',
+              imageBase64: firstImg?.data,
+              imageMimeType: firstImg?.mimeType,
+            }),
           },
           42_000
         );
@@ -3423,7 +3463,7 @@ export const api = {
         // Retry once after brief backoff to absorb Cloud Run / Render cold starts
       }
       if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 900));
       }
     }
     return null;

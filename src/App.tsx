@@ -108,6 +108,12 @@ import { attachCurriculumScopeToQuiz } from './utils/quizCurriculumMatcher';
 import { extractChallengeCodeFromUrl, type ChallengeReleaseInfo } from './types/challenge';
 import { ChallengeEntryGate } from './components/ChallengeEntryGate';
 import { BrowserDownloadAppModal } from './components/BrowserDownloadAppModal';
+import { NeonWaveTouchOverlay } from './components/NeonWaveTouchOverlay';
+import {
+  loadNeonWaveSettings,
+  saveNeonWaveSettings,
+  type NeonWaveSettings,
+} from './utils/neonWaveSettings';
 
 const QUANTUM_DURATION_MS = 2000;
 const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
@@ -124,37 +130,55 @@ const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
   flashcards: 'magenta',
 };
 
+import {
+  awaitWithTimeout,
+  createTabPreloader,
+} from './utils/tabPreloader';
+
 // Code-split heavy secondary views & modals to reduce initial WebView cold-boot JS parse time (AUD-017)
+const loadStudyCaptureWorkspace = () =>
+  import('./components/StudyCaptureWorkspace').then((m) => ({ default: m.StudyCaptureWorkspace }));
+const loadVideoLinkStudyView = () =>
+  import('./components/VideoLinkStudyView').then((m) => ({ default: m.VideoLinkStudyView }));
+const loadQuizRunner = () =>
+  import('./components/QuizRunner').then((m) => ({ default: m.QuizRunner }));
+const loadFlashcardsView = () =>
+  import('./components/FlashcardsView').then((m) => ({ default: m.FlashcardsView }));
+const loadWeakBankView = () =>
+  import('./components/WeakBankView').then((m) => ({ default: m.WeakBankView }));
+const loadAnalyticsDashboard = () =>
+  import('./components/AnalyticsDashboard').then((m) => ({ default: m.AnalyticsDashboard }));
+const loadSettingsView = () =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }));
+const loadAiStudyChatView = () =>
+  import('./components/AiStudyChatView').then((m) => ({ default: m.AiStudyChatView }));
+const loadSubjectsWorkspace = () =>
+  import('./components/SubjectsWorkspace').then((m) => ({ default: m.SubjectsWorkspace }));
+
+const { preloadTab } = createTabPreloader({
+  capture: loadStudyCaptureWorkspace,
+  video: loadVideoLinkStudyView,
+  quiz: loadQuizRunner,
+  flashcards: loadFlashcardsView,
+  weak: loadWeakBankView,
+  analytics: loadAnalyticsDashboard,
+  settings: loadSettingsView,
+  chat: loadAiStudyChatView,
+  subjects: loadSubjectsWorkspace,
+});
+
 const EmbeddedSmartboardOverlayHost = lazy(() =>
   import('./components/EmbeddedSmartboardOverlayHost')
 );
-const StudyCaptureWorkspace = lazy(() =>
-  import('./components/StudyCaptureWorkspace').then((m) => ({ default: m.StudyCaptureWorkspace }))
-);
-const VideoLinkStudyView = lazy(() =>
-  import('./components/VideoLinkStudyView').then((m) => ({ default: m.VideoLinkStudyView }))
-);
-const QuizRunner = lazy(() =>
-  import('./components/QuizRunner').then((m) => ({ default: m.QuizRunner }))
-);
-const FlashcardsView = lazy(() =>
-  import('./components/FlashcardsView').then((m) => ({ default: m.FlashcardsView }))
-);
-const WeakBankView = lazy(() =>
-  import('./components/WeakBankView').then((m) => ({ default: m.WeakBankView }))
-);
-const AnalyticsDashboard = lazy(() =>
-  import('./components/AnalyticsDashboard').then((m) => ({ default: m.AnalyticsDashboard }))
-);
-const SettingsView = lazy(() =>
-  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
-);
-const AiStudyChatView = lazy(() =>
-  import('./components/AiStudyChatView').then((m) => ({ default: m.AiStudyChatView }))
-);
-const SubjectsWorkspace = lazy(() =>
-  import('./components/SubjectsWorkspace').then((m) => ({ default: m.SubjectsWorkspace }))
-);
+const StudyCaptureWorkspace = lazy(loadStudyCaptureWorkspace);
+const VideoLinkStudyView = lazy(loadVideoLinkStudyView);
+const QuizRunner = lazy(loadQuizRunner);
+const FlashcardsView = lazy(loadFlashcardsView);
+const WeakBankView = lazy(loadWeakBankView);
+const AnalyticsDashboard = lazy(loadAnalyticsDashboard);
+const SettingsView = lazy(loadSettingsView);
+const AiStudyChatView = lazy(loadAiStudyChatView);
+const SubjectsWorkspace = lazy(loadSubjectsWorkspace);
 const AdminVaultModal = lazy(() =>
   import('./components/AdminVaultModal').then((m) => ({ default: m.AdminVaultModal }))
 );
@@ -181,6 +205,10 @@ import {
   getInstalledAppVersion,
   type AppUpdateReleaseInfo,
 } from './services/appUpdater';
+import {
+  reloadAppliedOtaBundleNow,
+  scheduleStartupOtaWebUpdate,
+} from './services/otaWebUpdater';
 
 const PROFILE_ONBOARDED_PREFIX = 'studyquiz_profile_onboarded_';
 const TOOLTIP_DISMISSED_KEY = 'studyquiz_finder_tooltip_dismissed';
@@ -283,6 +311,16 @@ function StudyQuizMainApp() {
   quizzesRef.current = quizzes;
   const [stats, setStats] = useState<StudyProfileStats | null>(() => initialBootstrap.stats);
   const [settings, setSettings] = useState<AppSettings>(() => initialBootstrap.settings);
+  const [neonWaveSettings, setNeonWaveSettings] = useState<NeonWaveSettings>(() =>
+    loadNeonWaveSettings()
+  );
+  const updateNeonWaveSettings = useCallback((patch: Partial<NeonWaveSettings>) => {
+    setNeonWaveSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveNeonWaveSettings(next);
+      return next;
+    });
+  }, []);
   const [loading, setLoading] = useState(() => !initialBootstrap.session);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -356,6 +394,7 @@ function StudyQuizMainApp() {
   const [quantumRunId, setQuantumRunId] = useState(0);
   const quantumSwapTimerRef = useRef<number | null>(null);
   const quantumEndTimerRef = useRef<number | null>(null);
+  const quantumSeqRef = useRef(0);
   const bootSplashGoneRef = useRef(bootSplashGone);
   bootSplashGoneRef.current = bootSplashGone;
   const activeTabRef = useRef(activeTab);
@@ -363,10 +402,29 @@ function StudyQuizMainApp() {
 
   useEffect(() => {
     return () => {
+      quantumSeqRef.current += 1;
       if (quantumSwapTimerRef.current !== null) window.clearTimeout(quantumSwapTimerRef.current);
       if (quantumEndTimerRef.current !== null) window.clearTimeout(quantumEndTimerRef.current);
     };
   }, []);
+
+  // Gently warm primary secondary sections after startup splash finishes so transitions open immediately
+  useEffect(() => {
+    if (!bootSplashGone) return;
+    let cancelled = false;
+    const warmTabs: WorkspaceTab[] = ['chat', 'capture', 'settings', 'subjects', 'weak', 'flashcards', 'quiz', 'analytics', 'video'];
+    const timers: number[] = [];
+    warmTabs.forEach((tab, idx) => {
+      const tid = window.setTimeout(() => {
+        if (!cancelled) void preloadTab(tab);
+      }, 900 + idx * 350);
+      timers.push(tid);
+    });
+    return () => {
+      cancelled = true;
+      timers.forEach((tid) => window.clearTimeout(tid));
+    };
+  }, [bootSplashGone]);
 
   // Silent non-blocking backend warmup ping on app mount so Render/Cloud Run wakes before user opens Smartboard or AI Chat
   useEffect(() => {
@@ -375,49 +433,66 @@ function StudyQuizMainApp() {
     fetch(healthUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
   }, []);
 
-  const triggerQuantumTransition = useCallback((theme: QuantumThemeKey, onSwap: () => void) => {
-    if (quantumSwapTimerRef.current !== null) {
-      window.clearTimeout(quantumSwapTimerRef.current);
-      quantumSwapTimerRef.current = null;
-    }
-    if (quantumEndTimerRef.current !== null) {
-      window.clearTimeout(quantumEndTimerRef.current);
-      quantumEndTimerRef.current = null;
-    }
+  const triggerQuantumTransition = useCallback(
+    (targetTab: WorkspaceTab, theme: QuantumThemeKey, onSwap: () => void) => {
+      const seq = ++quantumSeqRef.current;
+      if (quantumSwapTimerRef.current !== null) {
+        window.clearTimeout(quantumSwapTimerRef.current);
+        quantumSwapTimerRef.current = null;
+      }
+      if (quantumEndTimerRef.current !== null) {
+        window.clearTimeout(quantumEndTimerRef.current);
+        quantumEndTimerRef.current = null;
+      }
 
-    if (!bootSplashGoneRef.current) {
-      onSwap();
-      return;
-    }
+      // Start loading the target view chunk immediately during implode (zero blank Suspense after animation)
+      const chunkReady = preloadTab(targetTab);
 
-    setQuantumTheme(theme);
-    setQuantumPhase('implode');
-    setQuantumActive(true);
-    setQuantumRunId((id) => id + 1);
+      if (!bootSplashGoneRef.current) {
+        onSwap();
+        return;
+      }
 
-    const swapDelay = Math.round(QUANTUM_DURATION_MS * 0.46);
-    quantumSwapTimerRef.current = window.setTimeout(() => {
-      quantumSwapTimerRef.current = null;
-      onSwap();
-      setQuantumPhase('materialize');
-    }, swapDelay);
+      setQuantumTheme(theme);
+      setQuantumPhase('implode');
+      setQuantumActive(true);
+      setQuantumRunId((id) => id + 1);
 
-    quantumEndTimerRef.current = window.setTimeout(() => {
-      quantumEndTimerRef.current = null;
-      setQuantumPhase('idle');
-      setQuantumActive(false);
-    }, QUANTUM_DURATION_MS + 60);
-  }, []);
+      const swapDelay = Math.round(QUANTUM_DURATION_MS * 0.46);
+      const minSwapWait = new Promise<void>((resolve) => {
+        quantumSwapTimerRef.current = window.setTimeout(() => {
+          quantumSwapTimerRef.current = null;
+          resolve();
+        }, swapDelay);
+      });
+
+      void Promise.all([minSwapWait, awaitWithTimeout(chunkReady, 3500)]).then(() => {
+        if (quantumSeqRef.current !== seq) return;
+        onSwap();
+        setQuantumPhase('materialize');
+
+        const materializeDuration = Math.round(QUANTUM_DURATION_MS * 0.54) + 60;
+        quantumEndTimerRef.current = window.setTimeout(() => {
+          if (quantumSeqRef.current !== seq) return;
+          quantumEndTimerRef.current = null;
+          setQuantumPhase('idle');
+          setQuantumActive(false);
+        }, materializeDuration);
+      });
+    },
+    []
+  );
 
   const switchTab = useCallback(
     (targetTab: WorkspaceTab, beforeSwap?: () => void) => {
+      void preloadTab(targetTab);
       const theme = QUANTUM_TAB_THEMES[targetTab];
       if (!theme || targetTab === activeTabRef.current) {
         beforeSwap?.();
         setActiveTab(targetTab);
         return;
       }
-      triggerQuantumTransition(theme, () => {
+      triggerQuantumTransition(targetTab, theme, () => {
         beforeSwap?.();
         setActiveTab(targetTab);
       });
@@ -966,6 +1041,14 @@ function StudyQuizMainApp() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingForUpdate, setCheckingForUpdate] = useState(false);
   const [updateStatusMessage, setUpdateStatusMessage] = useState<string | null>(null);
+  const [otaReadyVersion, setOtaReadyVersion] = useState<string | null>(null);
+
+  // Silent background OTA Live Web-Bundle check (runs 3s after launch so startup stays instant)
+  useEffect(() => {
+    return scheduleStartupOtaWebUpdate((newVersion) => {
+      setOtaReadyVersion(newVersion);
+    }, 3000);
+  }, []);
 
   const pushNotification = useCallback(
     (title: string, message: string, quizIdOrOptions?: string | PushNotificationOptions) => {
@@ -4145,6 +4228,11 @@ function StudyQuizMainApp() {
   return (
     <>
       {bootSplashOverlay}
+      <NeonWaveTouchOverlay
+        disabled={activeTab === 'quiz'}
+        routeKey={activeTab}
+        settings={neonWaveSettings}
+      />
       <QuantumTransitionOverlay
         key={quantumRunId}
         active={quantumActive}
@@ -4169,6 +4257,43 @@ function StudyQuizMainApp() {
           />
         )}
       </Suspense>
+
+      {/* Non-blocking OTA Instant Update Toast (never interrupts active quizzes or Smartboard/chat sessions) */}
+      {otaReadyVersion && activeTab !== 'quiz' && activeTab !== 'chat' && !isChallengeFlowActive && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 z-[120] flex w-[min(92vw,420px)] -translate-x-1/2 items-center justify-between gap-2.5 rounded-2xl border border-indigo-400/35 bg-[#12172E]/95 px-3.5 py-2.5 text-xs text-slate-100 shadow-2xl backdrop-blur-md sm:bottom-5 sm:left-auto sm:right-5 sm:translate-x-0"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-semibold text-white">
+              New instant update ready — applied on next open
+            </p>
+            <p className="truncate text-[11px] text-indigo-300/90">
+              Web bundle v{otaReadyVersion} downloaded silently
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                void reloadAppliedOtaBundleNow();
+              }}
+              className="rounded-lg bg-indigo-500 px-2.5 py-1.5 text-[11px] font-bold text-white transition hover:bg-indigo-400"
+            >
+              Reload Now
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss update notification"
+              onClick={() => setOtaReadyVersion(null)}
+              className="rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Friend Challenge Loading Overlay */}
       {loadingChallengeCode && (
@@ -4543,7 +4668,7 @@ function StudyQuizMainApp() {
 
         {/* Scrollable Workspace Viewport */}
         <main
-          className={`flex-1 overflow-x-hidden ${
+          className={`relative z-10 flex-1 overflow-x-hidden ${
             quantumPhase !== 'idle'
               ? `quantum-stage ${quantumPhase === 'implode' ? 'quantum-implode' : 'quantum-materialize'}`
               : activeTab === 'chat'
@@ -4618,31 +4743,29 @@ function StudyQuizMainApp() {
           <Suspense
             fallback={
               <div
-                className="relative min-h-[72vh] w-full bg-[#020617]/80"
+                className="flex min-h-[72vh] w-full flex-col items-center justify-center gap-3 text-indigo-100"
                 role="status"
                 aria-live="polite"
                 aria-label="Opening workspace..."
               >
-                <QuantumTransitionOverlay
-                  active={bootSplashGone && !quantumActive}
-                  theme={QUANTUM_TAB_THEMES[activeTab] ?? 'cyan'}
-                  durationMs={QUANTUM_DURATION_MS}
-                />
+                <Loader2 className="h-7 w-7 animate-spin text-cyan-400" aria-hidden="true" />
+                <p className="text-xs font-semibold tracking-wide text-indigo-200/85">
+                  Opening section...
+                </p>
               </div>
             }
           >
           {loading ? (
             <div
-              className="relative min-h-[72vh] w-full bg-[#020617]/80"
+              className="flex min-h-[72vh] w-full flex-col items-center justify-center gap-3 text-indigo-100"
               role="status"
               aria-live="polite"
               aria-label="Loading your study workspace..."
             >
-              <QuantumTransitionOverlay
-                active={bootSplashGone}
-                theme="cyan"
-                durationMs={QUANTUM_DURATION_MS}
-              />
+              <Loader2 className="h-7 w-7 animate-spin text-cyan-400" aria-hidden="true" />
+              <p className="text-xs font-semibold tracking-wide text-indigo-200/85">
+                Loading your study workspace...
+              </p>
             </div>
           ) : loadError ? (
             <div className="mx-auto max-w-lg px-6 py-16 text-center">
@@ -4850,6 +4973,8 @@ function StudyQuizMainApp() {
               checkingForUpdate={checkingForUpdate}
               updateStatusMessage={updateStatusMessage}
               onCheckForUpdates={handleManualCheckForUpdates}
+              neonWaveSettings={neonWaveSettings}
+              onUpdateNeonWaveSettings={updateNeonWaveSettings}
             />
           ) : activeTab === 'quiz' && (ephemeralWeakQuiz || activeQuiz) ? (
             <QuizRunner

@@ -23,7 +23,13 @@ import {
 } from 'lucide-react';
 import { api, getActiveApiBaseUrl } from '../services/api';
 import { saveWhiteboardSolution } from '../services/whiteboardSolutionsStore';
+import {
+  resolveSmartboardBackendHttpUrl,
+  resolveSmartboardWsUrl,
+  wakeBackendHealth,
+} from '../utils/apiBase';
 import { compressImageForAi } from '../utils/imageCompress';
+import { separateImagePromptInstruction } from '../utils/smartboardInstruction';
 import { VoicePacedBoardQueue, type QueuedBoardActionType } from '../utils/whiteboardActionQueue';
 import { WhiteboardTutorCanvas } from './WhiteboardTutorCanvas';
 import { WhiteboardMathText } from './WhiteboardMathText';
@@ -59,28 +65,7 @@ export interface WhiteboardTutorModalProps {
   embeddedInNativeOverlay?: boolean;
 }
 
-function getWhiteboardWsUrl(): string {
-  const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : null;
-  const hinataBase = typeof win?.__HINATA_API_BASE__ === 'string' ? win.__HINATA_API_BASE__.trim() : '';
-  const bridge = win?.AndroidSmartboardBridge as { getApiBaseUrl?: () => string } | undefined;
-  let bridgeBase = '';
-  try {
-    bridgeBase = typeof bridge?.getApiBaseUrl === 'function' ? String(bridge.getApiBaseUrl() || '').trim() : '';
-  } catch {
-    bridgeBase = '';
-  }
-  const apiBase =
-    (hinataBase && /^https?:\/\//i.test(hinataBase) ? hinataBase : '') ||
-    (bridgeBase && /^https?:\/\//i.test(bridgeBase) ? bridgeBase : '') ||
-    getActiveApiBaseUrl();
-  if (apiBase && /^https?:\/\//i.test(apiBase)) {
-    const u = new URL(apiBase);
-    const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${u.host}/ws/whiteboard-tutor`;
-  }
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws/whiteboard-tutor`;
-}
+// WebSocket & HTTP backend resolution is handled cleanly by ../utils/apiBase.ts
 
 function downsampleTo16kPcmBase64(input: Float32Array, inputSampleRate: number): string {
   const targetRate = 16000;
@@ -142,6 +127,7 @@ async function compressImageForLiveSocket(
 
 interface LivePromptBlueprint {
   extractedQuestion?: string;
+  userInstruction?: string;
   diagramDescription?: string;
   diagramBox?: [number, number, number, number] | null;
   hasPhotoDiagram?: boolean;
@@ -298,6 +284,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
   // Refs to prevent unstable props/callbacks from EVER tearing down the WebSocket!
   const wsRef = useRef<WebSocket | null>(null);
+  const lastLiveErrorDetailRef = useRef<string | null>(null);
   const studentContextRef = useRef<WhiteboardStudentContext | undefined>(studentContext);
   const initialPromptRef = useRef(initialPrompt);
   const initialImagesRef = useRef(initialImages);
@@ -337,10 +324,20 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   const completionTriggeredRef = useRef(false);
   const autoContinueCountRef = useRef(0);
   const wsRetryCountRef = useRef(0);
+  const wsAttemptEpochRef = useRef(0);
+  const wakeAbortRef = useRef<AbortController | null>(null);
+  const wsRetryTimerRef = useRef<number | null>(null);
+  const retryScheduledRef = useRef(false);
+  const initialPromptDispatchedRef = useRef(false);
+  const initialPromptSocketsRef = useRef<WeakSet<WebSocket>>(new WeakSet());
+  const connectionPhaseRef = useRef<'idle' | 'connecting' | 'ready' | 'error'>('idle');
+  const embeddedInNativeOverlayRef = useRef(embeddedInNativeOverlay);
   const latestBlueprintRef = useRef<LivePromptBlueprint | undefined>(undefined);
-  const initialPromptSpecRef = useRef<{ text: string; images: WhiteboardInitialImage[] } | null>(
-    null
-  );
+  const initialPromptSpecRef = useRef<{
+    text: string;
+    images: WhiteboardInitialImage[];
+    blueprint?: LivePromptBlueprint;
+  } | null>(null);
   const captionsEndRef = useRef<HTMLDivElement | null>(null);
   const boardActionQueueRef = useRef<VoicePacedBoardQueue | null>(null);
 
@@ -350,6 +347,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   initialImagesRef.current = initialImages;
   savedSolutionRef.current = savedSolution;
   onSolutionSavedRef.current = onSolutionSaved;
+  embeddedInNativeOverlayRef.current = embeddedInNativeOverlay;
   playheadMsRef.current = playheadMs;
 
   useEffect(() => {
@@ -492,7 +490,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             commitLiveDrawCommandRef.current(action.command);
           }
         },
-        { stepDelayMs: 420, ignoreClearBoard: true }
+        { stepDelayMs: 560, ignoreClearBoard: true }
       );
     }
     return boardActionQueueRef.current;
@@ -625,6 +623,16 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   }, []);
 
   const closeSocketOnly = useCallback(() => {
+    wsAttemptEpochRef.current += 1;
+    if (wakeAbortRef.current) {
+      wakeAbortRef.current.abort();
+      wakeAbortRef.current = null;
+    }
+    if (wsRetryTimerRef.current !== null) {
+      window.clearTimeout(wsRetryTimerRef.current);
+      wsRetryTimerRef.current = null;
+    }
+    retryScheduledRef.current = false;
     const ws = wsRef.current;
     wsRef.current = null;
     liveConnectedForSessionRef.current = false;
@@ -739,9 +747,17 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       ws: WebSocket,
       text: string,
       images?: WhiteboardInitialImage[],
-      blueprint?: LivePromptBlueprint
+      blueprint?: LivePromptBlueprint,
+      options?: { isInitialSessionPrompt?: boolean }
     ) => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      if (options?.isInitialSessionPrompt) {
+        if (initialPromptSocketsRef.current.has(ws) || initialPromptDispatchedRef.current) {
+          return;
+        }
+        initialPromptDispatchedRef.current = true;
+        initialPromptSocketsRef.current.add(ws);
+      }
       const trimmed = text.trim();
       const rawImages = (images || []).filter((i) => i?.data).slice(0, 4);
       if (!trimmed && rawImages.length === 0 && !blueprint?.extractedQuestion) return;
@@ -760,14 +776,16 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       if (recordingStartedRef.current) {
         setIsDrawingTurn(true);
       }
-      if (trimmed && !blueprint?.isContinuation) {
+      const cleanedUserInstruction = (blueprint?.userInstruction || '').trim();
+      const captionText = trimmed || cleanedUserInstruction;
+      if (captionText && !blueprint?.isContinuation) {
         const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
         const capEvt: WhiteboardTimelineEvent = {
           id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           tMs,
           kind: 'caption',
           role: 'user',
-          text: trimmed,
+          text: captionText,
         };
         setEvents((prev) => [...prev, capEvt]);
         if (recordingStartedRef.current) {
@@ -781,7 +799,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         JSON.stringify({
           type: 'prompt',
           text: trimmed,
+          userInstruction: cleanedUserInstruction || undefined,
           images: safeImages,
+          imageBase64: safeImages[0]?.data || undefined,
           extractedQuestion: blueprint?.extractedQuestion,
           diagramDescription: blueprint?.diagramDescription,
           diagramBox: blueprint?.diagramBox,
@@ -830,8 +850,14 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             .slice(0, 4)
             .map((img) => compressImageForLiveSocket(img, 1024, 0.78))
         );
+        const bp = latestBlueprintRef.current;
+        const effectiveFallbackPrompt =
+          promptText.trim() || bp?.extractedQuestion || bp?.userInstruction || '';
         const lesson = await api.generateWhiteboardFallback({
-          prompt: promptText,
+          prompt:
+            bp?.userInstruction && effectiveFallbackPrompt !== bp.userInstruction
+              ? `${effectiveFallbackPrompt}\nPreferred Style/Language: ${bp.userInstruction}`
+              : effectiveFallbackPrompt,
           images: safeImgs,
           studentContext: studentContextRef.current,
         });
@@ -845,7 +871,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           setIsPreparingSolution(false);
           setConnectionState('error');
           setIsDrawingTurn(false);
-          setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
+          const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
+          setStatusError(`Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`);
           return;
         }
 
@@ -945,7 +972,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         setIsPreparingSolution(false);
         setConnectionState('error');
         setIsDrawingTurn(false);
-        setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
+        const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
+        setStatusError(`Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`);
       }
     },
     [
@@ -974,359 +1002,442 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             wsRef.current,
             promptOnReady.text,
             promptOnReady.images,
-            promptOnReady.blueprint
+            promptOnReady.blueprint,
+            { isInitialSessionPrompt: true }
           );
         }
         return;
       }
 
       closeSocketOnly();
+      const attemptEpoch = wsAttemptEpochRef.current;
+      const wakeController = new AbortController();
+      wakeAbortRef.current = wakeController;
+      connectionPhaseRef.current = 'connecting';
       setConnectionState('connecting');
       setStatusError(null);
 
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(getWhiteboardWsUrl());
-        wsRef.current = ws;
-      } catch {
-        setConnectionState('error');
-        setStatusError('Could not connect to Interactive Whiteboard Tutor.');
-        return;
-      }
+      const openAfterWake = async () => {
+        const envOverrides = {
+          isEmbeddedOverlay: embeddedInNativeOverlayRef.current,
+          activeApiBase: getActiveApiBaseUrl(),
+        };
+        const backendHttpUrl = resolveSmartboardBackendHttpUrl(envOverrides);
 
-      let sentInitial = false;
+        // Pre-wake Render Free Tier /api/health (up to 2 automatic retries over 15s) before opening WS
+        await wakeBackendHealth(backendHttpUrl, {
+          maxRetries: 2,
+          totalBudgetMs: 15_000,
+          retryDelayMs: 1500,
+          signal: wakeController.signal,
+        });
+        if (wakeAbortRef.current === wakeController) {
+          wakeAbortRef.current = null;
+        }
 
-      ws.onopen = () => {
-        if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
-        ws.send(
-          JSON.stringify({
-            type: 'config',
-            studentContext: studentContextRef.current,
-            voiceName: 'Kore',
-          })
-        );
-      };
+        if (wakeController.signal.aborted || wsAttemptEpochRef.current !== attemptEpoch) {
+          return;
+        }
 
-      ws.onmessage = (evt) => {
-        if (wsRef.current !== ws) return;
+        const wsUrl = resolveSmartboardWsUrl(envOverrides);
+        let ws: WebSocket;
         try {
-          const msg = JSON.parse(String(evt.data || '{}')) as {
-            type?: string;
-            command?: WhiteboardDrawCommand;
-            data?: string;
-            role?: 'user' | 'assistant';
-            text?: string;
-            message?: string;
-            fallbackSuggested?: boolean;
-          };
+          ws = new WebSocket(wsUrl);
+          wsRef.current = ws;
+        } catch {
+          connectionPhaseRef.current = 'error';
+          setConnectionState('error');
+          setStatusError('Could not connect to Interactive Whiteboard Tutor.');
+          return;
+        }
 
-          if (msg.type === 'ready') {
-            setConnectionState('ready');
+        let sentInitial = false;
+        let retryQueuedForThisWs = false;
+
+        const scheduleSingleWsRetry = (): boolean => {
+          if (retryQueuedForThisWs) return true;
+          const writtenLines = countWrittenSolutionLines(eventsRef.current);
+          const spec = promptOnReady || initialPromptSpecRef.current;
+          if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
+            wsRetryCountRef.current += 1;
+            retryQueuedForThisWs = true;
+            retryScheduledRef.current = true;
+            connectionPhaseRef.current = 'connecting';
+            setConnectionState('connecting');
             setStatusError(null);
-            liveConnectedForSessionRef.current = true;
-            onSocketReady?.(ws);
-            if (!sentInitial && promptOnReady) {
-              sentInitial = true;
-              void sendPromptOverSocket(
-                ws,
-                promptOnReady.text,
-                promptOnReady.images,
-                promptOnReady.blueprint
-              );
+            if (wsRetryTimerRef.current !== null) {
+              window.clearTimeout(wsRetryTimerRef.current);
             }
-          } else if (msg.type === 'draw_command' && msg.command) {
-            const cmd = msg.command;
-            // ANTI-GLITCH GUARD: NEVER wipe the board mid-solution when commands already exist!
-            if (cmd.type === 'clear_board') {
-              return;
-            }
-            setStatusError(null);
-            if (cmd.type === 'set_question_text') {
-              // Extracting/setting the question header must NOT start the explanation recording clock!
-              if (cmd.questionText) setActiveQuestion(cmd.questionText);
-              if (cmd.subjectTag) setSubjectTag(cmd.subjectTag);
-              const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
-              const drawEvt: WhiteboardTimelineEvent = {
-                id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                tMs,
-                kind: 'draw_command',
-                command: cmd,
-              };
-              setEvents((prev) => [...prev, drawEvt]);
-              return;
-            }
-            // Real explanation drawing/writing started — route through VoicePacedBoardQueue so strokes pace with voice!
-            cancelTurnWatchdogs();
-            startExplanationRecordingIfNeeded();
-            const queue = getBoardActionQueue();
-            queue.enqueue({
-              id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              type: cmd.type as QueuedBoardActionType,
-              payload: cmd as unknown as Record<string, unknown>,
-              command: cmd,
-            });
-          } else if (msg.type === 'audio' && msg.data) {
-            setStatusError(null);
-            cancelTurnWatchdogs();
-            startExplanationRecordingIfNeeded();
-            const tMs = getCurrentRecordTimestamp();
-            // Estimate duration of 24kHz PCM16 mono chunk
-            const approxBytes = Math.floor((msg.data.length * 3) / 4);
-            const chunkDurMs = Math.max(20, Math.round((approxBytes / 2 / 24000) * 1000));
-            audioChunksRef.current.push({
-              tMs,
-              durationMs: chunkDurMs,
-              pcmBase64: msg.data,
-            });
-            setDurationMs((d) => Math.max(d, tMs + chunkDurMs));
-
-            if (isPausedRef.current || viewModeRef.current !== 'live' || !isAtLiveEdgeRef.current) {
-              // Buffer live audio while paused or viewing Steps/Solution so resuming plays cleanly
-              if (pendingLiveAudioRef.current.length < 240) {
-                pendingLiveAudioRef.current.push(msg.data);
+            wsRetryTimerRef.current = window.setTimeout(() => {
+              wsRetryTimerRef.current = null;
+              retryScheduledRef.current = false;
+              if (wsAttemptEpochRef.current !== attemptEpoch) return;
+              const hadAlreadyDispatched = initialPromptDispatchedRef.current;
+              initialPromptDispatchedRef.current = false;
+              if (onSocketReady && !hadAlreadyDispatched) {
+                connectLiveSocket(undefined, onSocketReady);
+              } else {
+                const latestSpec = initialPromptSpecRef.current || spec;
+                connectLiveSocket({
+                  text: latestSpec.text,
+                  images: latestSpec.images,
+                  blueprint: latestBlueprintRef.current || latestSpec.blueprint,
+                });
               }
-            } else {
-              setPlayheadMs(tMs);
-              playPcm24kNow(msg.data);
-            }
-          } else if (msg.type === 'interrupted') {
-            // ONLY cut off playback when the student's microphone is actually ON!
-            // Prevents spurious VAD/background interruptions from stopping the solution halfway.
-            if (micActiveRef.current) {
-              stopAudioPlayback();
-              setIsDrawingTurn(false);
-            }
-          } else if (msg.type === 'transcript' && msg.text) {
-            const role = msg.role === 'user' ? 'user' : 'assistant';
-            const chunk = msg.text;
-            if (role === 'assistant') {
-              cancelTurnWatchdogs();
-              startExplanationRecordingIfNeeded();
-            }
-            const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
-            setEvents((prev) => {
-              const last = prev[prev.length - 1];
-              if (last && last.kind === 'caption' && last.role === role && tMs - last.tMs < 2400) {
-                return [
-                  ...prev.slice(0, -1),
-                  { ...last, text: `${last.text}${chunk}` },
-                ];
+            }, 1500);
+            return true;
+          }
+          return false;
+        };
+
+        ws.onopen = () => {
+          if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify({
+              type: 'config',
+              studentContext: studentContextRef.current,
+              voiceName: 'Puck',
+            })
+          );
+        };
+
+        ws.onmessage = (evt) => {
+          if (wsRef.current !== ws) return;
+          try {
+            const msg = JSON.parse(String(evt.data || '{}')) as {
+              type?: string;
+              command?: WhiteboardDrawCommand;
+              data?: string;
+              role?: 'user' | 'assistant';
+              text?: string;
+              message?: string;
+              model?: string;
+              code?: number | string | null;
+              reason?: string;
+              fallbackSuggested?: boolean;
+            };
+
+            if (msg.type === 'ready') {
+              lastLiveErrorDetailRef.current = null;
+              retryScheduledRef.current = false;
+              connectionPhaseRef.current = 'ready';
+              setConnectionState('ready');
+              setStatusError(null);
+              liveConnectedForSessionRef.current = true;
+              onSocketReady?.(ws);
+              if (!sentInitial && promptOnReady) {
+                sentInitial = true;
+                void sendPromptOverSocket(
+                  ws,
+                  promptOnReady.text,
+                  promptOnReady.images,
+                  promptOnReady.blueprint,
+                  { isInitialSessionPrompt: true }
+                );
               }
-              return [
-                ...prev,
-                {
-                  id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                  tMs,
-                  kind: 'caption',
-                  role,
-                  text: chunk,
-                },
-              ];
-            });
-            if (recordingStartedRef.current) {
-              setDurationMs((d) => Math.max(d, tMs + 400));
-              if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
-                setPlayheadMs(tMs);
-              }
-            }
-          } else if (msg.type === 'turn_complete') {
-            // IMPORTANT: Gemini 4 Live with NON_BLOCKING tools emits intermediate turn_complete
-            // packets after each tool call BEFORE speaking or moving to the next step!
-            // Debounce turn completion until audio finishes + 3.8s of genuine silence so we NEVER
-            // interrupt the teacher mid-explanation!
-            if (turnIdleTimerRef.current !== null) {
-              window.clearTimeout(turnIdleTimerRef.current);
-            }
-            const audioTailMs =
-              playbackCtxRef.current && playbackCtxRef.current.state !== 'closed'
-                ? Math.max(
-                    0,
-                    Math.round((nextPlayTimeRef.current - playbackCtxRef.current.currentTime) * 1000)
-                  )
-                : 0;
-            const waitMs = Math.min(9000, audioTailMs + 3800);
-
-            turnIdleTimerRef.current = window.setTimeout(() => {
-              turnIdleTimerRef.current = null;
-              if (wsRef.current !== ws) return;
-
-              if (recordingStartedRef.current) {
-                const finalT = getCurrentRecordTimestamp();
-                setDurationMs((d) => Math.max(d, finalT));
-                if (isAtLiveEdgeRef.current && !isPausedRef.current) {
-                  setPlayheadMs(finalT);
-                }
-              }
-
-              // Flush any queued board actions before counting written lines
-              boardActionQueueRef.current?.flush();
-              const writtenLines = countWrittenSolutionLines(eventsRef.current);
-              const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
-
-              if (plannedLines.length > 0 && writtenLines < plannedLines.length) {
-                if (
-                  autoContinueCountRef.current < 2 &&
-                  ws.readyState === WebSocket.OPEN &&
-                  !completionTriggeredRef.current &&
-                  !micActiveRef.current
-                ) {
-                  autoContinueCountRef.current += 1;
-                  const remainingPlanned = plannedLines.slice(writtenLines);
-                  const nextLineNum = writtenLines + 1;
-                  void sendPromptOverSocket(
-                    ws,
-                    `Continue solving immediately from line ${nextLineNum}. Call write_board_line for each remaining step through the final answer while speaking smoothly.`,
-                    [],
-                    {
-                      isContinuation: true,
-                      hasPhotoDiagram: Boolean(questionImageUrlRef.current),
-                      plannedLines: remainingPlanned.map((l, i) => ({
-                        id: l.id,
-                        lineNumber: nextLineNum + i,
-                        kind: l.kind,
-                        text: l.text,
-                      })),
-                      finalAnswer: preparedSolutionRef.current?.finalAnswer,
-                    }
-                  );
-                  return;
-                }
-                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
+            } else if (msg.type === 'draw_command' && msg.command) {
+              const cmd = msg.command;
+              // ANTI-GLITCH GUARD: NEVER wipe the board mid-solution when commands already exist!
+              if (cmd.type === 'clear_board') {
                 return;
               }
+              setStatusError(null);
+              if (cmd.type === 'set_question_text') {
+                // Extracting/setting the question header must NOT start the explanation recording clock!
+                if (cmd.questionText) setActiveQuestion(cmd.questionText);
+                if (cmd.subjectTag) setSubjectTag(cmd.subjectTag);
+                const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
+                const drawEvt: WhiteboardTimelineEvent = {
+                  id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  tMs,
+                  kind: 'draw_command',
+                  command: cmd,
+                };
+                setEvents((prev) => [...prev, drawEvt]);
+                return;
+              }
+              // Real explanation drawing/writing started — route through VoicePacedBoardQueue so strokes pace with voice!
+              cancelTurnWatchdogs();
+              startExplanationRecordingIfNeeded();
+              const queue = getBoardActionQueue();
+              queue.enqueue({
+                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                type: cmd.type as QueuedBoardActionType,
+                payload: cmd as unknown as Record<string, unknown>,
+                command: cmd,
+              });
+            } else if (msg.type === 'audio' && msg.data) {
+              setStatusError(null);
+              cancelTurnWatchdogs();
+              startExplanationRecordingIfNeeded();
+              const tMs = getCurrentRecordTimestamp();
+              // Estimate duration of 24kHz PCM16 mono chunk
+              const approxBytes = Math.floor((msg.data.length * 3) / 4);
+              const chunkDurMs = Math.max(20, Math.round((approxBytes / 2 / 24000) * 1000));
+              audioChunksRef.current.push({
+                tMs,
+                durationMs: chunkDurMs,
+                pcmBase64: msg.data,
+              });
+              setDurationMs((d) => Math.max(d, tMs + chunkDurMs));
 
-              if (writtenLines === 0 && plannedLines.length === 0) {
-                const spec = promptOnReady || initialPromptSpecRef.current;
-                if (spec && !fallbackTriggeredRef.current) {
-                  void runRestFallbackLesson(spec.text, spec.images);
-                  return;
+              if (isPausedRef.current || viewModeRef.current !== 'live' || !isAtLiveEdgeRef.current) {
+                // Buffer live audio while paused or viewing Steps/Solution so resuming plays cleanly
+                if (pendingLiveAudioRef.current.length < 240) {
+                  pendingLiveAudioRef.current.push(msg.data);
+                }
+              } else {
+                setPlayheadMs(tMs);
+                playPcm24kNow(msg.data);
+              }
+            } else if (msg.type === 'interrupted') {
+              // ONLY cut off playback when the student's microphone is actually ON!
+              // Prevents spurious VAD/background interruptions from stopping the solution halfway.
+              if (micActiveRef.current) {
+                stopAudioPlayback();
+                setIsDrawingTurn(false);
+              }
+            } else if (msg.type === 'transcript' && msg.text) {
+              const role = msg.role === 'user' ? 'user' : 'assistant';
+              const chunk = msg.text;
+              if (role === 'assistant') {
+                cancelTurnWatchdogs();
+                startExplanationRecordingIfNeeded();
+              }
+              const tMs = recordingStartedRef.current ? getCurrentRecordTimestamp() : 0;
+              setEvents((prev) => {
+                const last = prev[prev.length - 1];
+                if (last && last.kind === 'caption' && last.role === role && tMs - last.tMs < 2400) {
+                  return [
+                    ...prev.slice(0, -1),
+                    { ...last, text: `${last.text}${chunk}` },
+                  ];
+                }
+                return [
+                  ...prev,
+                  {
+                    id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    tMs,
+                    kind: 'caption',
+                    role,
+                    text: chunk,
+                  },
+                ];
+              });
+              if (recordingStartedRef.current) {
+                setDurationMs((d) => Math.max(d, tMs + 400));
+                if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+                  setPlayheadMs(tMs);
                 }
               }
+            } else if (msg.type === 'turn_complete') {
+              // IMPORTANT: Gemini 4 Live with NON_BLOCKING tools emits intermediate turn_complete
+              // packets after each tool call BEFORE speaking or moving to the next step!
+              // Debounce turn completion until audio finishes + 3.8s of genuine silence so we NEVER
+              // interrupt the teacher mid-explanation!
+              if (turnIdleTimerRef.current !== null) {
+                window.clearTimeout(turnIdleTimerRef.current);
+              }
+              const audioTailMs =
+                playbackCtxRef.current && playbackCtxRef.current.state !== 'closed'
+                  ? Math.max(
+                      0,
+                      Math.round((nextPlayTimeRef.current - playbackCtxRef.current.currentTime) * 1000)
+                    )
+                  : 0;
+              const waitMs = Math.min(9000, audioTailMs + 3800);
 
+              turnIdleTimerRef.current = window.setTimeout(() => {
+                turnIdleTimerRef.current = null;
+                if (wsRef.current !== ws) return;
+
+                if (recordingStartedRef.current) {
+                  const finalT = getCurrentRecordTimestamp();
+                  setDurationMs((d) => Math.max(d, finalT));
+                  if (isAtLiveEdgeRef.current && !isPausedRef.current) {
+                    setPlayheadMs(finalT);
+                  }
+                }
+
+                // Flush any queued board actions before counting written lines
+                boardActionQueueRef.current?.flush();
+                const writtenLines = countWrittenSolutionLines(eventsRef.current);
+                const plannedLines = getPlannedLinesFromPrepared(preparedSolutionRef.current);
+
+                if (plannedLines.length > 0 && writtenLines < plannedLines.length) {
+                  if (
+                    autoContinueCountRef.current < 2 &&
+                    ws.readyState === WebSocket.OPEN &&
+                    !completionTriggeredRef.current &&
+                    !micActiveRef.current
+                  ) {
+                    autoContinueCountRef.current += 1;
+                    const remainingPlanned = plannedLines.slice(writtenLines);
+                    const nextLineNum = writtenLines + 1;
+                    void sendPromptOverSocket(
+                      ws,
+                      `Continue solving immediately from line ${nextLineNum}. Call write_board_line for each remaining step through the final answer while speaking smoothly.`,
+                      [],
+                      {
+                        isContinuation: true,
+                        hasPhotoDiagram: Boolean(questionImageUrlRef.current),
+                        plannedLines: remainingPlanned.map((l, i) => ({
+                          id: l.id,
+                          lineNumber: nextLineNum + i,
+                          kind: l.kind,
+                          text: l.text,
+                        })),
+                        finalAnswer: preparedSolutionRef.current?.finalAnswer,
+                      }
+                    );
+                    return;
+                  }
+                  completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
+                  return;
+                }
+
+                if (writtenLines === 0 && plannedLines.length === 0) {
+                  const spec = promptOnReady || initialPromptSpecRef.current;
+                  if (spec && !fallbackTriggeredRef.current) {
+                    void runRestFallbackLesson(spec.text, spec.images);
+                    return;
+                  }
+                }
+
+                setIsDrawingTurn(false);
+                window.setTimeout(() => persistCurrentSolution(true), 250);
+              }, waitMs);
+            } else if (msg.type === 'live_error') {
+              const parts: string[] = [];
+              if (msg.code !== undefined && msg.code !== null && String(msg.code).trim()) {
+                parts.push(String(msg.code));
+              }
+              if (msg.reason && String(msg.reason).trim()) {
+                parts.push(String(msg.reason).trim());
+              } else if (msg.model) {
+                parts.push(`${msg.model} failed`);
+              }
+              const detail = parts.join(': ').slice(0, 120);
+              if (detail) {
+                lastLiveErrorDetailRef.current = detail;
+              }
+              console.warn('[Smartboard Live Error]', {
+                model: msg.model,
+                code: msg.code,
+                reason: msg.reason,
+              });
+            } else if (msg.type === 'closed') {
+              // Upstream Gemini Live session closed cleanly or unexpectedly — finish any remaining steps!
+              cancelTurnWatchdogs();
+              liveConnectedForSessionRef.current = false;
+              if (!lastLiveErrorDetailRef.current && (msg.code || msg.reason)) {
+                const info = [msg.code, msg.reason].filter(Boolean).join(': ').slice(0, 120);
+                if (info) lastLiveErrorDetailRef.current = info;
+              }
+              if (scheduleSingleWsRetry()) return;
+              connectionPhaseRef.current = 'error';
+              const writtenLines = countWrittenSolutionLines(eventsRef.current);
+              const spec = promptOnReady || initialPromptSpecRef.current;
+              const completedFromPrep = completeRemainingLinesFromPrepared(
+                audioChunksRef.current.length === 0
+              );
+              if (completedFromPrep) return;
+              if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+                void runRestFallbackLesson(spec.text, spec.images);
+                return;
+              }
               setIsDrawingTurn(false);
-              window.setTimeout(() => persistCurrentSolution(true), 250);
-            }, waitMs);
-          } else if (msg.type === 'closed') {
-            // Upstream Gemini Live session closed cleanly or unexpectedly — finish any remaining steps!
-            cancelTurnWatchdogs();
-            liveConnectedForSessionRef.current = false;
-            const writtenLines = countWrittenSolutionLines(eventsRef.current);
-            const spec = promptOnReady || initialPromptSpecRef.current;
-            if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
-              wsRetryCountRef.current += 1;
-              window.setTimeout(() => {
-                connectLiveSocket({
-                  text: spec.text,
-                  images: spec.images,
-                  blueprint: latestBlueprintRef.current,
-                });
-              }, 350);
-              return;
+            } else if (msg.type === 'error') {
+              cancelTurnWatchdogs();
+              const errDetail =
+                lastLiveErrorDetailRef.current ||
+                [msg.code, msg.message].filter(Boolean).join(': ').slice(0, 120) ||
+                'Backend waking up...';
+              lastLiveErrorDetailRef.current = errDetail;
+              if (scheduleSingleWsRetry()) return;
+              connectionPhaseRef.current = 'error';
+              const writtenLines = countWrittenSolutionLines(eventsRef.current);
+              const spec = promptOnReady || initialPromptSpecRef.current;
+              const completedFromPrep = completeRemainingLinesFromPrepared(
+                audioChunksRef.current.length === 0
+              );
+              if (completedFromPrep) {
+                return;
+              }
+              if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+                void runRestFallbackLesson(spec.text, spec.images);
+              } else {
+                setConnectionState('error');
+                setIsDrawingTurn(false);
+                setStatusError(
+                  `Live connection interrupted (${errDetail}). You can still view Steps & Solution or retry.`
+                );
+              }
             }
-            const completedFromPrep = completeRemainingLinesFromPrepared(
-              audioChunksRef.current.length === 0
-            );
-            if (completedFromPrep) return;
-            if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
-              void runRestFallbackLesson(spec.text, spec.images);
-              return;
-            }
-            setIsDrawingTurn(false);
-          } else if (msg.type === 'error') {
-            cancelTurnWatchdogs();
-            const writtenLines = countWrittenSolutionLines(eventsRef.current);
-            const spec = promptOnReady || initialPromptSpecRef.current;
-            if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
-              wsRetryCountRef.current += 1;
-              window.setTimeout(() => {
-                connectLiveSocket({
-                  text: spec.text,
-                  images: spec.images,
-                  blueprint: latestBlueprintRef.current,
-                });
-              }, 350);
-              return;
-            }
-            const completedFromPrep = completeRemainingLinesFromPrepared(
-              audioChunksRef.current.length === 0
-            );
-            if (completedFromPrep) {
-              return;
-            }
-            if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
-              void runRestFallbackLesson(spec.text, spec.images);
-            } else {
-              setConnectionState('error');
-              setIsDrawingTurn(false);
-              setStatusError(msg.message || 'Live Whiteboard Tutor encountered an error.');
-            }
+          } catch {
+            // ignore malformed packets
           }
-        } catch {
-          // ignore malformed packets
-        }
+        };
+
+        ws.onerror = () => {
+          if (wsRef.current !== ws) return;
+          cancelTurnWatchdogs();
+          if (!lastLiveErrorDetailRef.current) {
+            lastLiveErrorDetailRef.current = 'Backend waking up...';
+          }
+          if (scheduleSingleWsRetry()) return;
+          connectionPhaseRef.current = 'error';
+          const writtenLines = countWrittenSolutionLines(eventsRef.current);
+          const spec = promptOnReady || initialPromptSpecRef.current;
+          const completedFromPrep = completeRemainingLinesFromPrepared(
+            audioChunksRef.current.length === 0
+          );
+          if (completedFromPrep) return;
+          if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+            void runRestFallbackLesson(spec.text, spec.images);
+            return;
+          }
+          setConnectionState('error');
+          setIsDrawingTurn(false);
+          const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
+          setStatusError(
+            `Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`
+          );
+        };
+
+        ws.onclose = (closeEv) => {
+          if (wsRef.current !== ws) return;
+          cancelTurnWatchdogs();
+          liveConnectedForSessionRef.current = false;
+          if (!lastLiveErrorDetailRef.current && closeEv && closeEv.code !== 1000) {
+            lastLiveErrorDetailRef.current =
+              closeEv.code === 1006
+                ? '1006: Backend waking up...'
+                : `${closeEv.code}${closeEv.reason ? `: ${closeEv.reason}` : ''}`.slice(0, 120);
+          }
+          if (scheduleSingleWsRetry() || retryScheduledRef.current) return;
+          connectionPhaseRef.current = 'error';
+          const writtenLines = countWrittenSolutionLines(eventsRef.current);
+          const spec = promptOnReady || initialPromptSpecRef.current;
+          const completedFromPrep = completeRemainingLinesFromPrepared(
+            audioChunksRef.current.length === 0
+          );
+          if (completedFromPrep) return;
+          if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
+            void runRestFallbackLesson(spec.text, spec.images);
+            return;
+          }
+          setIsDrawingTurn(false);
+        };
       };
 
-      ws.onerror = () => {
-        if (wsRef.current !== ws) return;
-        cancelTurnWatchdogs();
-        const writtenLines = countWrittenSolutionLines(eventsRef.current);
-        const spec = promptOnReady || initialPromptSpecRef.current;
-        if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
-          wsRetryCountRef.current += 1;
-          window.setTimeout(() => {
-            connectLiveSocket({
-              text: spec.text,
-              images: spec.images,
-              blueprint: latestBlueprintRef.current,
-            });
-          }, 400);
-          return;
-        }
-        const completedFromPrep = completeRemainingLinesFromPrepared(
-          audioChunksRef.current.length === 0
-        );
-        if (completedFromPrep) return;
-        if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
-          void runRestFallbackLesson(spec.text, spec.images);
-          return;
-        }
-        setConnectionState('error');
-        setIsDrawingTurn(false);
-        setStatusError('Live connection interrupted. You can still view Steps & Solution or retry.');
-      };
-
-      ws.onclose = () => {
-        if (wsRef.current !== ws) return;
-        cancelTurnWatchdogs();
-        liveConnectedForSessionRef.current = false;
-        const writtenLines = countWrittenSolutionLines(eventsRef.current);
-        const spec = promptOnReady || initialPromptSpecRef.current;
-        if (writtenLines === 0 && spec && wsRetryCountRef.current < 1) {
-          wsRetryCountRef.current += 1;
-          window.setTimeout(() => {
-            connectLiveSocket({
-              text: spec.text,
-              images: spec.images,
-              blueprint: latestBlueprintRef.current,
-            });
-          }, 400);
-          return;
-        }
-        const completedFromPrep = completeRemainingLinesFromPrepared(
-          audioChunksRef.current.length === 0
-        );
-        if (completedFromPrep) return;
-        if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
-          void runRestFallbackLesson(spec.text, spec.images);
-          return;
-        }
-        setIsDrawingTurn(false);
-      };
+      void openAfterWake();
     },
     [
       cancelTurnWatchdogs,
       closeSocketOnly,
       completeRemainingLinesFromPrepared,
+      getBoardActionQueue,
       getCurrentRecordTimestamp,
       persistCurrentSolution,
       playPcm24kNow,
@@ -1356,6 +1467,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
     // Reset clean session state
     setStatusError(null);
+    lastLiveErrorDetailRef.current = null;
     setViewMode('live');
     setIsPaused(false);
     setIsScrubbing(false);
@@ -1366,6 +1478,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     completionTriggeredRef.current = false;
     autoContinueCountRef.current = 0;
     wsRetryCountRef.current = 0;
+    initialPromptDispatchedRef.current = false;
+    initialPromptSocketsRef.current = new WeakSet();
+    connectionPhaseRef.current = 'idle';
     latestBlueprintRef.current = undefined;
     initialPromptSpecRef.current = null;
     clearFallbackTimers();
@@ -1406,7 +1521,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           ? rawFirstImg.data
           : `data:${rawFirstImg.mimeType || 'image/jpeg'};base64,${rawFirstImg.data}`
         : null;
-      setActiveQuestion(prompt);
+      const sep = separateImagePromptInstruction(prompt, imgs.length > 0);
+      setActiveQuestion(sep.questionCardFallback);
       setQuestionImageUrl(imgUrl);
       setPreparedSolution(null);
       preparedSolutionRef.current = null;
@@ -1425,7 +1541,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       if (prompt || imgs.length > 0) {
         setIsPreparingSolution(true);
         // Set initial prompt spec synchronously BEFORE opening Live WS so an early WS drop never sees null!
-        initialPromptSpecRef.current = { text: prompt, images: imgs };
+        initialPromptSpecRef.current = {
+          text: sep.questionCardFallback,
+          images: imgs,
+          blueprint: sep.userInstruction
+            ? { userInstruction: sep.userInstruction, hasPhotoDiagram: imgs.length > 0 }
+            : { hasPhotoDiagram: imgs.length > 0 },
+        };
 
         // Helper: launch independent Steps & Solution engine (One-Shot Live API primary + REST fallback).
         // Completely decoupled from Live Solution WS — populates Steps & Solution even if Live WS drops!
@@ -1440,9 +1562,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             diagramBox?: [number, number, number, number] | null;
           } | null
         ) => {
+          const resolvedQuestionPrompt =
+            preExtracted?.extractedQuestion?.trim() || sep.questionCardFallback;
           const runOnce = () =>
             api.prepareWhiteboardSolution({
-              prompt,
+              prompt: resolvedQuestionPrompt,
+              userInstruction: sep.userInstruction || undefined,
               images: safeImgs,
               studentContext: studentContextRef.current,
               preExtracted: preExtracted ?? undefined,
@@ -1466,11 +1591,17 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               if (sol.subjectTag) setSubjectTag(sol.subjectTag);
               if (sol.extractedQuestion) {
                 setActiveQuestion(sol.extractedQuestion);
-              } else if (!prompt && sol.highlightedQuestion) {
+              } else if (
+                !activeQuestionRef.current.trim() &&
+                sol.highlightedQuestion &&
+                sol.highlightedQuestion.trim().toLowerCase() !== sep.userInstruction.trim().toLowerCase()
+              ) {
                 setActiveQuestion(sol.highlightedQuestion);
               }
-              // If Live WS already dropped before Steps & Solution arrived, smoothly populate the Live board too!
+              // ONLY auto-fill Live board from Steps if Live WS explicitly errored/exhausted retries
+              // (NEVER steal the board while Live WS is still waking up, connecting, or retrying!)
               if (
+                connectionPhaseRef.current === 'error' &&
                 !liveConnectedForSessionRef.current &&
                 countWrittenSolutionLines(eventsRef.current) === 0
               ) {
@@ -1486,19 +1617,15 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         if (imgs.length === 0) {
           // =========================================================================
           // TEXT-ONLY QUESTION: ZERO DELAY!
-          // 1) Live Solution connects & starts IMMEDIATELY (0ms wait for Steps/Solution)
-          // 2) Independent One-Shot Live API generates verified Steps & Solution after 350ms stagger
-          //    (prevents simultaneous Live API WebSocket handshake collision)
+          // 1) Live Solution connects & starts IMMEDIATELY
+          // 2) Independent POST /api/smartboard/steps-solution runs in parallel IMMEDIATELY
+          //    so Steps & Solution ALWAYS populate within ~3s even if Live WS retries!
           // =========================================================================
           connectLiveSocket({
             text: prompt,
             images: [],
           });
-          window.setTimeout(() => {
-            if (!cancelled) {
-              launchIndependentStepsAndSolution([], null);
-            }
-          }, 350);
+          launchIndependentStepsAndSolution([], null);
         } else {
           // =========================================================================
           // IMAGE QUESTION: 3 DEDICATED SEPARATE ENGINES
@@ -1507,27 +1634,63 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           // 3) Independent One-Shot Live API solves & saves Steps + Full Solution in parallel!
           // =========================================================================
           let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
+          let wsReadyTimerId: number | null = null;
+          let wsReadySettled = false;
           const wsReadyPromise = new Promise<WebSocket | null>((resolve) => {
-            resolveWsReady = resolve;
-            window.setTimeout(() => resolve(wsRef.current), 6000);
+            resolveWsReady = (wsOrNull) => {
+              if (wsReadySettled) return;
+              wsReadySettled = true;
+              if (wsReadyTimerId !== null) {
+                window.clearTimeout(wsReadyTimerId);
+                wsReadyTimerId = null;
+              }
+              resolve(wsOrNull);
+            };
+            const scheduleReadyTimeout = (waitMs: number) => {
+              wsReadyTimerId = window.setTimeout(() => {
+                wsReadyTimerId = null;
+                if (wsReadySettled) return;
+                if (retryScheduledRef.current) {
+                  scheduleReadyTimeout(3500);
+                  return;
+                }
+                resolveWsReady?.(wsRef.current?.readyState === WebSocket.OPEN ? wsRef.current : null);
+              }, waitMs);
+            };
+            scheduleReadyTimeout(22_000);
           });
           connectLiveSocket(undefined, (readyWs) => {
             resolveWsReady?.(readyWs);
-            resolveWsReady = null;
           });
+
+          let latestExtractedOcr: {
+            extractedQuestion?: string;
+            highlightedQuestion?: string;
+            subjectTag?: string;
+            needsDiagram?: boolean;
+            diagramDescription?: string;
+            diagramBox?: [number, number, number, number] | null;
+          } | null = null;
 
           const fastOcrPromise = preparedImgsPromise
             .then((safeImgs) => {
               if (!cancelled) {
-                initialPromptSpecRef.current = { text: prompt, images: safeImgs };
+                initialPromptSpecRef.current = {
+                  text: sep.questionCardFallback,
+                  images: safeImgs,
+                  blueprint: sep.userInstruction
+                    ? { userInstruction: sep.userInstruction, hasPhotoDiagram: true }
+                    : { hasPhotoDiagram: true },
+                };
               }
               return api.extractWhiteboardQuestion({
-                prompt,
+                prompt: sep.userInstruction || prompt,
                 images: safeImgs,
               });
             })
             .then((extracted) => {
               if (!cancelled && extracted) {
+                latestExtractedOcr = extracted;
                 if (extracted.extractedQuestion) {
                   setActiveQuestion(extracted.extractedQuestion);
                 }
@@ -1544,7 +1707,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                       kind: 'draw_command',
                       command: {
                         type: 'set_question_text',
-                        questionText: extracted.extractedQuestion || prompt,
+                        questionText: extracted.extractedQuestion || sep.questionCardFallback,
                         subjectTag: extracted.subjectTag || undefined,
                         diagramBox: extracted.diagramBox ?? undefined,
                       },
@@ -1571,19 +1734,28 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           void Promise.all([preparedImgsPromise, boundedOcrPromise, wsReadyPromise]).then(
             ([safeImgs, extracted, readyWs]) => {
               if (cancelled) return;
+              const bestOcr = latestExtractedOcr || extracted;
+              const resolvedQuestion = bestOcr?.extractedQuestion || sep.questionCardFallback;
               const blueprint: LivePromptBlueprint = {
-                extractedQuestion: extracted?.extractedQuestion || prompt,
-                diagramDescription: extracted?.diagramDescription || '',
-                diagramBox: extracted?.diagramBox ?? null,
+                extractedQuestion: resolvedQuestion,
+                userInstruction: sep.userInstruction || undefined,
+                diagramDescription: bestOcr?.diagramDescription || '',
+                diagramBox: bestOcr?.diagramBox ?? null,
                 hasPhotoDiagram: true,
               };
               latestBlueprintRef.current = blueprint;
-              const effectivePrompt = prompt || extracted?.extractedQuestion || '';
-              initialPromptSpecRef.current = { text: effectivePrompt, images: safeImgs };
+              const effectivePrompt = resolvedQuestion;
+              initialPromptSpecRef.current = {
+                text: effectivePrompt,
+                images: safeImgs,
+                blueprint,
+              };
 
               if (readyWs && readyWs.readyState === WebSocket.OPEN) {
-                void sendPromptOverSocket(readyWs, effectivePrompt, safeImgs, blueprint);
-              } else if (wsRetryCountRef.current < 1) {
+                void sendPromptOverSocket(readyWs, effectivePrompt, safeImgs, blueprint, {
+                  isInitialSessionPrompt: true,
+                });
+              } else if (wsRetryCountRef.current < 1 && !retryScheduledRef.current) {
                 wsRetryCountRef.current += 1;
                 connectLiveSocket({
                   text: effectivePrompt,
@@ -2149,12 +2321,20 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                   completionTriggeredRef.current = false;
                   setStatusError(null);
                   const imgs = (initialImagesRef.current || []).filter((i) => i?.data).slice(0, 4);
-                  const retryPrompt = activeQuestionRef.current || initialPromptRef.current;
+                  const retrySep = separateImagePromptInstruction(
+                    initialPromptRef.current,
+                    imgs.length > 0
+                  );
+                  const retryPrompt =
+                    activeQuestionRef.current.trim() || retrySep.questionCardFallback;
+                  wsRetryCountRef.current = 0;
+                  initialPromptDispatchedRef.current = false;
                   if (!preparedSolutionRef.current && (retryPrompt || imgs.length > 0)) {
                     setIsPreparingSolution(true);
                     void api
                       .prepareWhiteboardSolution({
                         prompt: retryPrompt,
+                        userInstruction: retrySep.userInstruction || undefined,
                         images: imgs,
                         studentContext: studentContextRef.current,
                       })
@@ -2171,6 +2351,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                   connectLiveSocket({
                     text: retryPrompt,
                     images: imgs,
+                    blueprint: {
+                      ...(latestBlueprintRef.current || {}),
+                      userInstruction: retrySep.userInstruction || undefined,
+                      hasPhotoDiagram: imgs.length > 0,
+                    },
                   });
                 }}
                 className="shrink-0 rounded-lg border border-rose-300/45 bg-rose-500/25 px-2.5 py-1 text-[11px] font-extrabold text-white transition hover:bg-rose-500/40"

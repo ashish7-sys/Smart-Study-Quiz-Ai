@@ -22,6 +22,8 @@ export interface InstalledAppVersion {
 export interface AppUpdateReleaseInfo {
   versionName: string;
   versionCode?: number;
+  nativeVersionCode?: number;
+  webBundleVersion?: string;
   apkUrl: string;
   releasePageUrl: string;
   publishedAt?: string;
@@ -45,7 +47,21 @@ export interface UpdateDownloadProgress {
   totalBytes: number;
 }
 
-interface AppUpdaterPluginInterface {
+export interface OtaBundleApplyResult {
+  applied: boolean;
+  version: string;
+  path: string;
+  sizeBytes: number;
+  nativeVersionCode: number;
+}
+
+export interface ActiveOtaBundleInfo {
+  activePath: string | null;
+  activeVersion: string | null;
+  nativeVersionCode: number;
+}
+
+export interface AppUpdaterPluginInterface {
   getAppVersion(): Promise<{ versionName: string; versionCode: number; packageName: string }>;
   canRequestPackageInstalls(): Promise<{ granted: boolean }>;
   requestInstallPermission(): Promise<{ granted: boolean }>;
@@ -54,6 +70,11 @@ interface AppUpdaterPluginInterface {
     sizeBytes: number;
     filePath: string;
   }>;
+  downloadAndApplyWebBundle(options: { url: string; version: string }): Promise<OtaBundleApplyResult>;
+  reloadActiveWebBundle(): Promise<{ reloaded: boolean; path?: string }>;
+  markOtaBootHealthy(): Promise<{ marked: boolean }>;
+  getActiveWebBundleInfo(): Promise<ActiveOtaBundleInfo>;
+  fetchOtaManifest(options: { url: string }): Promise<{ body: string }>;
   openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
   addListener(
     eventName: 'updateDownloadProgress',
@@ -61,7 +82,7 @@ interface AppUpdaterPluginInterface {
   ): Promise<PluginListenerHandle>;
 }
 
-const AppUpdaterNative = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
+export const AppUpdaterNative = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
 
 export function isNativeAndroidUpdaterAvailable(): boolean {
   try {
@@ -136,6 +157,8 @@ interface GitHubLatestReleasePayload {
 interface RemoteVersionManifestPayload {
   versionName?: string;
   versionCode?: number;
+  nativeVersionCode?: number;
+  webBundleVersion?: string;
   apkUrl?: string;
   releasePageUrl?: string;
   apiBaseUrl?: string;
@@ -148,14 +171,17 @@ function parseReleaseNotesLines(raw: string[] | string | undefined): string[] {
   if (Array.isArray(raw)) {
     return raw
       .map((line) => String(line).replace(/^[-*•]\s*/, '').trim())
-      .filter((line) => line && !/^versionCode:/i.test(line))
+      .filter((line) => line && !/^(?:nativeVersionCode|versionCode|webBundleVersion):/i.test(line))
       .slice(0, 6);
   }
   if (typeof raw === 'string') {
     return raw
       .split(/\r?\n/)
       .map((line) => line.replace(/^#+\s*/, '').replace(/^[-*•]\s*/, '').trim())
-      .filter((line) => line.length >= 4 && !/^versionCode:/i.test(line))
+      .filter(
+        (line) =>
+          line.length >= 4 && !/^(?:nativeVersionCode|versionCode|webBundleVersion):/i.test(line)
+      )
       .slice(0, 6);
   }
   return [];
@@ -185,12 +211,20 @@ function parseGitHubRelease(data: GitHubLatestReleasePayload | null): AppUpdateR
   const apkUrl = normalizeHttpsUrl(apkAsset?.browser_download_url, DEFAULT_APK_DOWNLOAD_URL);
   const releasePageUrl = normalizeHttpsUrl(data.html_url, DEFAULT_RELEASE_PAGE_URL);
   const releaseNotes = parseReleaseNotesLines(data.body);
-  const codeMatch = String(data.body || '').match(/versionCode:\s*(\d+)/i);
+  const bodyStr = String(data.body || '');
+  const nativeCodeMatch = bodyStr.match(/nativeVersionCode:\s*(\d+)/i);
+  const codeMatch = bodyStr.match(/versionCode:\s*(\d+)/i);
+  const webBundleMatch = bodyStr.match(/webBundleVersion:\s*([0-9A-Za-z._-]+)/i);
   const versionCode = codeMatch ? Number.parseInt(codeMatch[1], 10) : undefined;
+  const nativeVersionCode = nativeCodeMatch
+    ? Number.parseInt(nativeCodeMatch[1], 10)
+    : versionCode;
 
   return {
     versionName,
     versionCode: versionCode && versionCode > 0 ? versionCode : undefined,
+    nativeVersionCode: nativeVersionCode && nativeVersionCode > 0 ? nativeVersionCode : undefined,
+    webBundleVersion: webBundleMatch ? webBundleMatch[1].trim() : undefined,
     apkUrl,
     releasePageUrl,
     publishedAt: data.published_at,
@@ -212,12 +246,23 @@ function parseVersionManifest(data: RemoteVersionManifestPayload | null): AppUpd
     typeof data.versionCode === 'number' && Number.isFinite(data.versionCode) && data.versionCode > 0
       ? Math.floor(data.versionCode)
       : undefined;
+  const nativeVersionCode =
+    typeof data.nativeVersionCode === 'number' &&
+    Number.isFinite(data.nativeVersionCode) &&
+    data.nativeVersionCode > 0
+      ? Math.floor(data.nativeVersionCode)
+      : versionCode;
 
   const releaseNotes = parseReleaseNotesLines(data.releaseNotes);
 
   return {
     versionName,
     versionCode,
+    nativeVersionCode,
+    webBundleVersion:
+      typeof data.webBundleVersion === 'string' && data.webBundleVersion.trim()
+        ? data.webBundleVersion.trim()
+        : undefined,
     apkUrl: normalizeHttpsUrl(data.apkUrl, DEFAULT_APK_DOWNLOAD_URL),
     releasePageUrl: normalizeHttpsUrl(data.releasePageUrl, DEFAULT_RELEASE_PAGE_URL),
     publishedAt: typeof data.publishedAt === 'string' ? data.publishedAt : undefined,
@@ -247,13 +292,15 @@ function pickBestCandidate(
     return manifest;
   }
   // Same semantic version: prefer the candidate with higher versionCode and merge direct APK URL
-  const ghCode = gh.versionCode ?? 0;
-  const manifestCode = manifest.versionCode ?? 0;
+  const ghCode = gh.nativeVersionCode ?? gh.versionCode ?? 0;
+  const manifestCode = manifest.nativeVersionCode ?? manifest.versionCode ?? 0;
   const mergedCode = Math.max(ghCode, manifestCode) || undefined;
   const preferGh = ghCode > manifestCode;
   return {
     versionName: preferGh ? gh.versionName : manifest.versionName,
     versionCode: mergedCode,
+    nativeVersionCode: mergedCode,
+    webBundleVersion: gh.webBundleVersion || manifest.webBundleVersion,
     apkUrl: gh.apkUrl !== DEFAULT_APK_DOWNLOAD_URL ? gh.apkUrl : manifest.apkUrl,
     releasePageUrl: gh.releasePageUrl || manifest.releasePageUrl,
     publishedAt: gh.publishedAt || manifest.publishedAt,

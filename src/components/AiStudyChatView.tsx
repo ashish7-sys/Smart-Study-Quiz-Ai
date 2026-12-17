@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -41,7 +41,9 @@ import {
 } from '../services/liveVisionClient';
 import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
-import { WhiteboardTutorModal } from './WhiteboardTutorModal';
+const WhiteboardTutorModal = lazy(() =>
+  import('./WhiteboardTutorModal').then((m) => ({ default: m.WhiteboardTutorModal }))
+);
 import {
   evaluateWhiteboardAutoTrigger,
   type SavedWhiteboardSolution,
@@ -1030,8 +1032,9 @@ export function AiStudyChatView({
                 <button
                   key={item.title}
                   type="button"
+                  data-radius="16"
                   onClick={() => void sendMessage(item.prompt, item.quizMode)}
-                  className="glass-card group flex flex-col items-start justify-between rounded-2xl p-3.5 text-left transition-all hover:-translate-y-0.5 hover:border-purple-400/60"
+                  className="glow-target glass-card group flex flex-col items-start justify-between rounded-2xl p-3.5 text-left transition-all hover:-translate-y-0.5 hover:border-purple-400/60"
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-purple-600 dark:text-cyan-300">
                     {item.quizMode ? (
@@ -1420,7 +1423,10 @@ export function AiStudyChatView({
           </div>
 
           {/* Main Input Pill */}
-          <div className="flex items-end gap-1.5 rounded-3xl border border-slate-300 bg-slate-50 px-2.5 py-2 focus-within:border-purple-500 dark:border-purple-500/35 dark:bg-[#141038] dark:focus-within:border-cyan-400/70">
+          <div
+            data-radius="24"
+            className="glow-target flex items-end gap-1.5 rounded-3xl border border-slate-300 bg-slate-50 px-2.5 py-2 focus-within:border-purple-500 dark:border-purple-500/35 dark:bg-[#141038] dark:focus-within:border-cyan-400/70"
+          >
             <input
               ref={galleryInputRef}
               type="file"
@@ -1481,10 +1487,11 @@ export function AiStudyChatView({
 
             <button
               type="button"
+              data-radius="999"
               onClick={() => void sendMessage()}
               disabled={isSending || (!inputText.trim() && stagedImages.length === 0)}
               aria-label="Send message"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_16px_rgba(168,85,247,0.55)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 disabled:hover:scale-100"
+              className="glow-target flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_16px_rgba(168,85,247,0.55)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 disabled:hover:scale-100"
             >
               {isSending ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -1496,27 +1503,31 @@ export function AiStudyChatView({
         </div>
       </div>
 
-      {/* Classroom Smartboard Interactive Whiteboard Tutor Modal */}
-      <WhiteboardTutorModal
-        isOpen={whiteboardState.open}
-        onClose={() =>
-          setWhiteboardState((prev) => ({ ...prev, open: false, savedSolution: null }))
-        }
-        initialPrompt={whiteboardState.prompt}
-        initialImages={whiteboardState.images}
-        triggerReason={whiteboardState.reason}
-        savedSolution={whiteboardState.savedSolution}
-        onSolutionSaved={() => {
-          setSavedSolutions(listSavedWhiteboardSolutions());
-        }}
-        studentContext={{
-          studentName: userName || undefined,
-          classLabel: chapterContext?.classLabel || undefined,
-          boardLabel: chapterContext?.boardName || undefined,
-          subject: chapterContext?.subjectName || undefined,
-          chapter: chapterContext?.chapterName || undefined,
-        }}
-      />
+      {/* Classroom Smartboard Interactive Whiteboard Tutor Modal (loaded on demand) */}
+      {whiteboardState.open && (
+        <Suspense fallback={null}>
+          <WhiteboardTutorModal
+            isOpen={whiteboardState.open}
+            onClose={() =>
+              setWhiteboardState((prev) => ({ ...prev, open: false, savedSolution: null }))
+            }
+            initialPrompt={whiteboardState.prompt}
+            initialImages={whiteboardState.images}
+            triggerReason={whiteboardState.reason}
+            savedSolution={whiteboardState.savedSolution}
+            onSolutionSaved={() => {
+              setSavedSolutions(listSavedWhiteboardSolutions());
+            }}
+            studentContext={{
+              studentName: userName || undefined,
+              classLabel: chapterContext?.classLabel || undefined,
+              boardLabel: chapterContext?.boardName || undefined,
+              subject: chapterContext?.subjectName || undefined,
+              chapter: chapterContext?.chapterName || undefined,
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

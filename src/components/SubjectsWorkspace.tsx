@@ -2000,8 +2000,9 @@ export function SubjectsWorkspace({
                   <button
                     key={subject.id}
                     type="button"
+                    data-radius="16"
                     onClick={() => handleOpenSubject(subject)}
-                    className={`group flex w-full items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.012] active:scale-[0.99] ${palette.cardClass}`}
+                    className={`glow-target group flex w-full items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.012] active:scale-[0.99] ${palette.cardClass}`}
                   >
                     <div
                       className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${palette.badgeClass}`}
@@ -2073,8 +2074,9 @@ export function SubjectsWorkspace({
                   <button
                     key={part.id}
                     type="button"
+                    data-radius="16"
                     onClick={() => handleOpenPart(part)}
-                    className={`group flex w-full items-center gap-4 rounded-2xl border p-4 text-left transition-all hover:scale-[1.008] active:scale-[0.995] ${palette.cardClass}`}
+                    className={`glow-target group flex w-full items-center gap-4 rounded-2xl border p-4 text-left transition-all hover:scale-[1.008] active:scale-[0.995] ${palette.cardClass}`}
                   >
                     <div
                       className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${palette.badgeClass}`}
@@ -2183,6 +2185,7 @@ export function SubjectsWorkspace({
                   return (
                     <div
                       key={chapter.id}
+                      data-radius="16"
                       onClick={() => handleOpenChapter(chapter)}
                       role="button"
                       tabIndex={0}
@@ -2192,7 +2195,7 @@ export function SubjectsWorkspace({
                           handleOpenChapter(chapter);
                         }
                       }}
-                      className={`group flex w-full cursor-pointer items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.006] ${palette.cardClass}`}
+                      className={`glow-target group flex w-full cursor-pointer items-center gap-3.5 rounded-2xl border p-4 text-left transition-all hover:scale-[1.006] ${palette.cardClass}`}
                     >
                       <div
                         className={`flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl border font-display text-sm font-extrabold ${palette.badgeClass}`}

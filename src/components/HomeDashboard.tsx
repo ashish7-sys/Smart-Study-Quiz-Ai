@@ -206,10 +206,11 @@ export function HomeDashboard({
               <div className="flex shrink-0 flex-col items-center">
                 <button
                   type="button"
+                  data-radius="24"
                   onClick={onOpenAiChat}
                   aria-label="Open StudyQuiz AI Chat"
                   title="Tap to open AI Chat"
-                  className="group flex shrink-0 cursor-pointer flex-col items-center rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-400"
+                  className="glow-target group flex shrink-0 cursor-pointer flex-col items-center rounded-3xl border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-[1.03] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-400"
                 >
                   <AiStudentRobotMascot className="h-32 w-32 sm:h-44 sm:w-44" />
                   <span className="-mt-1 inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-300/45 bg-gradient-to-r from-fuchsia-600 via-purple-600 to-indigo-600 px-3.5 py-1.5 text-xs font-extrabold tracking-wider text-white shadow-[0_6px_18px_rgba(168,85,247,0.45)] transition-all group-hover:brightness-110 sm:px-4 sm:py-1.5 sm:text-sm">
@@ -223,9 +224,10 @@ export function HomeDashboard({
           {/* START STUDYING GLOWING PURPLE CTA */}
           <button
             type="button"
+            data-radius="24"
             onClick={onStartStudying}
             style={startStudyScan.scanStyle}
-            className={`${startStudyScan.scanClass} start-studying-card group relative flex w-full items-center justify-between gap-3.5 overflow-hidden rounded-3xl px-4 py-4 text-left text-white transition-transform duration-150 hover:scale-[1.008] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-300 sm:px-5 sm:py-4.5`}
+            className={`${startStudyScan.scanClass} glow-target start-studying-card group relative flex w-full items-center justify-between gap-3.5 overflow-hidden rounded-3xl px-4 py-4 text-left text-white transition-transform duration-150 hover:scale-[1.008] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple-300 sm:px-5 sm:py-4.5`}
           >
             {/* Glowing purple-fuchsia top edge shimmer */}
             <span
@@ -260,9 +262,10 @@ export function HomeDashboard({
           {/* DEDICATED FLAT FLASH CARDS BUTTON (Only Important Questions) */}
           <button
             type="button"
+            data-radius="16"
             onClick={onOpenFlashcards}
             style={flashcardScan.scanStyle}
-            className={`${flashcardScan.scanClass} home-flashcards-flat-btn group flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-left text-white transition-all duration-150 hover:scale-[1.006] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-400`}
+            className={`${flashcardScan.scanClass} glow-target home-flashcards-flat-btn group flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-left text-white transition-all duration-150 hover:scale-[1.006] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-400`}
           >
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-300/40 bg-gradient-to-br from-rose-500/40 via-fuchsia-500/35 to-purple-600/40 text-white shadow-[0_0_16px_rgba(244,63,94,0.45)]">
@@ -286,9 +289,10 @@ export function HomeDashboard({
           {/* DEDICATED STUDY FROM VIDEO LINK BUTTON (YouTube -> Quiz, Explain, Important Qs, Summary) */}
           <button
             type="button"
+            data-radius="16"
             onClick={onOpenVideoStudy}
             style={videoStudyScan.scanStyle}
-            className={`${videoStudyScan.scanClass} group flex w-full items-center justify-between gap-3 rounded-2xl border border-cyan-400/40 bg-gradient-to-r from-[#1d1b5c]/95 via-[#2e186a]/95 to-[#5b1449]/95 px-4 py-3 text-left text-white shadow-[0_0_24px_-4px_rgba(34,211,238,0.35),0_0_22px_-6px_rgba(244,63,94,0.42),inset_0_1px_0_rgba(255,255,255,0.2)] transition-all duration-150 hover:scale-[1.006] hover:border-cyan-300/65 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400`}
+            className={`${videoStudyScan.scanClass} glow-target group flex w-full items-center justify-between gap-3 rounded-2xl border border-cyan-400/40 bg-gradient-to-r from-[#1d1b5c]/95 via-[#2e186a]/95 to-[#5b1449]/95 px-4 py-3 text-left text-white shadow-[0_0_24px_-4px_rgba(34,211,238,0.35),0_0_22px_-6px_rgba(244,63,94,0.42),inset_0_1px_0_rgba(255,255,255,0.2)] transition-all duration-150 hover:scale-[1.006] hover:border-cyan-300/65 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400`}
           >
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-red-300/45 bg-gradient-to-br from-red-500/80 via-rose-600/75 to-purple-600/80 text-white shadow-[0_0_16px_rgba(239,68,68,0.5)]">
@@ -315,8 +319,9 @@ export function HomeDashboard({
           {/* YOUR PERFORMANCE CARD (Single Analytics Entry Point on Home) */}
           <section
             aria-label="Your performance summary"
+            data-radius="24"
             style={perfScan.scanStyle}
-            className={`${perfScan.scanClass} glass-card dark:performance-card-dark relative overflow-hidden rounded-3xl p-4 sm:p-5`}
+            className={`${perfScan.scanClass} glow-target glass-card dark:performance-card-dark relative overflow-hidden rounded-3xl p-4 sm:p-5`}
           >
             <svg
               viewBox="0 0 120 80"
@@ -342,8 +347,9 @@ export function HomeDashboard({
               </h2>
               <button
                 type="button"
+                data-radius="999"
                 onClick={onOpenAnalytics}
-                className="inline-flex items-center gap-1 rounded-full bg-purple-600/95 px-3 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(147,51,234,0.55)] transition-colors hover:bg-purple-500 whitespace-nowrap"
+                className="glow-target inline-flex items-center gap-1 rounded-full bg-purple-600/95 px-3 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(147,51,234,0.55)] transition-colors hover:bg-purple-500 whitespace-nowrap"
               >
                 <span>View Details</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -445,8 +451,9 @@ export function HomeDashboard({
           {/* RECENT QUIZZES PREVIEW CARD */}
           <section
             aria-label="Recent quizzes preview"
+            data-radius="24"
             style={recentScan.scanStyle}
-            className={`${recentScan.scanClass} glass-card rounded-3xl p-4 sm:p-5`}
+            className={`${recentScan.scanClass} glow-target glass-card rounded-3xl p-4 sm:p-5`}
           >
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -482,7 +489,8 @@ export function HomeDashboard({
                   return (
                     <li
                       key={quiz.id}
-                      className="group flex items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5 transition-all hover:border-purple-400/60 hover:bg-purple-50/40 dark:border-purple-500/25 dark:bg-[#171042]/85 dark:hover:border-purple-400/60 dark:hover:bg-[#22165c]"
+                      data-radius="16"
+                      className="glow-target group flex items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5 transition-all hover:border-purple-400/60 hover:bg-purple-50/40 dark:border-purple-500/25 dark:bg-[#171042]/85 dark:hover:border-purple-400/60 dark:hover:bg-[#22165c]"
                     >
                       <button
                         type="button"

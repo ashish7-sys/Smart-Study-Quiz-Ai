@@ -8,7 +8,7 @@ import {
   WHITEBOARD_LIVE_MODELS,
   WHITEBOARD_STEPS_LIVE_MODELS,
   WHITEBOARD_VISION_OCR_MODELS,
-  buildLiveThinkingConfig,
+  WHITEBOARD_TOOL_DECLARATIONS,
   normalizeToolCallToDrawCommand,
 } from './whiteboardLiveTutor.ts';
 import {
@@ -28,19 +28,16 @@ import { isDeviceAssistantPopup } from '../src/utils/assistantMode.ts';
 
 test('Smartboard maintains separate dedicated Live Solution, One-Shot Steps Live, and Vision OCR fallback chains', () => {
   assert.deepEqual(WHITEBOARD_LIVE_MODELS, [
-    'models/gemini-4-live',
-    'models/gemini-3.8-live',
-    'models/gemini-3.8-live-extended-thinking',
-    'models/gemini-3.1-flash-live-preview',
-    'models/gemini-2.5-flash-native-audio-preview-12-2025',
-    'models/gemini-2.5-flash-native-audio-latest',
+    'gemini-2.5-flash-native-audio-preview-12-2025',
+    'gemini-4-live',
+    'gemini-3.8-live',
+    'gemini-3.1-flash-live-preview',
   ]);
   assert.deepEqual(WHITEBOARD_STEPS_LIVE_MODELS, [
-    'models/gemini-2.5-flash-native-audio-preview-12-2025',
-    'models/gemini-3.8-live',
-    'models/gemini-4-live',
-    'models/gemini-3.1-flash-live-preview',
-    'models/gemini-2.5-flash-native-audio-latest',
+    'gemini-2.5-flash-native-audio-preview-12-2025',
+    'gemini-4-live',
+    'gemini-3.8-live',
+    'gemini-3.1-flash-live-preview',
   ]);
   assert.equal(WHITEBOARD_VISION_OCR_MODELS[0], 'gemini-3.5-flash-lite');
   assert.equal(WHITEBOARD_VISION_OCR_MODELS[1], 'gemini-3.1-flash-lite');
@@ -466,21 +463,28 @@ test('detectStudentDepthMode & buildAdaptivePedagogyInstruction adapt across Fou
   assert.ok(buildAdaptivePedagogyInstruction('BOARD_STANDARD').includes('highlight_question_part'));
 });
 
-test('buildLiveThinkingConfig returns live-verified safe thinking parameters per Gemini Live model', () => {
-  assert.deepEqual(buildLiveThinkingConfig('models/gemini-4-live'), {
-    thinkingLevel: ThinkingLevel.MINIMAL,
-  });
-  assert.deepEqual(buildLiveThinkingConfig('models/gemini-3.1-flash-live-preview'), {
-    thinkingLevel: ThinkingLevel.MINIMAL,
-  });
-  assert.deepEqual(buildLiveThinkingConfig('models/gemini-2.5-flash-native-audio-preview-12-2025'), {
-    thinkingBudget: 0,
-  });
-  assert.deepEqual(buildLiveThinkingConfig('models/gemini-3.8-live-extended-thinking'), {
-    thinkingLevel: ThinkingLevel.LOW,
-  });
-  // Base gemini-3.8-live rejects both thinkingBudget and thinkingLevel with WebSocket 1007
-  assert.equal(buildLiveThinkingConfig('models/gemini-3.8-live'), undefined);
+test('Gemini Live API setup omits thinkingConfig/thinkingLevel, uses clean schemas, and emits live_error diagnostics', () => {
+  const tutorSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'whiteboardLiveTutor.ts'), 'utf8');
+  const oneShotSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'liveOneShotHelper.ts'), 'utf8');
+  const modalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'components', 'WhiteboardTutorModal.tsx'),
+    'utf8'
+  );
+
+  // Neither Live API WebSocket setup may pass thinkingConfig or thinkingLevel (prevents 1007 disconnects)
+  const liveSection = tutorSrc.slice(tutorSrc.indexOf('const connectWithFallback'));
+  assert.equal(liveSection.includes('liveConnectConfig.thinkingConfig'), false);
+  assert.equal(liveSection.includes('ThinkingLevel'), false);
+  assert.equal(oneShotSrc.includes('config.thinkingConfig'), false);
+  assert.equal(oneShotSrc.includes('ThinkingLevel'), false);
+
+  // Clean Puck default voice and live_error JSON diagnostics
+  assert.ok(tutorSrc.includes("type: 'live_error'"));
+  assert.ok(tutorSrc.includes("voiceName: 'Puck'") || tutorSrc.includes(": 'Puck'"));
+  assert.ok(modalSrc.includes("msg.type === 'live_error'"));
+
+  // Tool declarations must not contain unsupported additionalProperties
+  assert.equal(JSON.stringify(WHITEBOARD_TOOL_DECLARATIONS).includes('additionalProperties'), false);
 });
 
 test('normalizeToolCallToDrawCommand normalizes highlight_question_part and draw_arrow cleanly', () => {
@@ -541,6 +545,37 @@ test('autoHighlightQuestionForBoard keeps parenthesized powers like (a+b)^2 inta
   assert.equal(highlighted.includes('^{{'), false, `Corrupted superscript tag in: ${highlighted}`);
   assert.ok(highlighted.includes('(a+b)^2'), `Expected intact (a+b)^2 in: ${highlighted}`);
 });
+
+test('Smartboard prompts and schemas contain zero hardcoded √2/√3 sample Q&A examples', () => {
+  const tutorSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'whiteboardLiveTutor.ts'), 'utf8');
+  const oneShotSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'liveOneShotHelper.ts'), 'utf8');
+  const combined = `${tutorSrc}\n${oneShotSrc}\n${JSON.stringify(WHITEBOARD_TOOL_DECLARATIONS)}`;
+
+  for (const forbidden of ['अपरिमेय', 'माना √3', '3q^2', '3^2 + 4^2', 'AC²', 'toLabel: "(a+b)"']) {
+    assert.equal(
+      combined.includes(forbidden),
+      false,
+      `Hardcoded sample Q&A "${forbidden}" must be purged from Smartboard prompts/schemas`
+    );
+  }
+
+  assert.ok(tutorSrc.includes('write_board_line'), 'Must retain atomic write_board_line tool');
+  assert.ok(tutorSrc.includes('userInstruction'), 'Must handle userInstruction separately from question OCR');
+  assert.ok(tutorSrc.includes('3-5'), 'Must require 3-5 progressive voice-synced highlights');
+});
+
+test('WhiteboardTutorModal uses shared remote WS resolver, health wake retries, and 1500ms drop retry', () => {
+  const modalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'components', 'WhiteboardTutorModal.tsx'),
+    'utf8'
+  );
+  assert.ok(modalSrc.includes('resolveSmartboardWsUrl'));
+  assert.ok(modalSrc.includes('wakeBackendHealth'));
+  assert.ok(modalSrc.includes('separateImagePromptInstruction'));
+  assert.ok(modalSrc.includes('retryQueuedForThisWs'), 'Must guard against onerror + onclose double-retry race');
+  assert.ok(modalSrc.includes('1500'), 'Must wait 1500ms before retrying an unexpected WebSocket drop');
+});
+
 
 
 

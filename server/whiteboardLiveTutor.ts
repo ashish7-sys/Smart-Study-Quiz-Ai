@@ -22,7 +22,11 @@ import type {
 } from '../src/types/whiteboardTutor.ts';
 import { sanitizeInlineImage } from '../src/utils/whiteboardSync.ts';
 import { normalizeDiagramBox } from '../src/utils/diagramImageProcessor.ts';
-import { LIVE_ONE_SHOT_MODELS, LIVE_TUTOR_VOICE_MODELS } from './liveOneShotHelper.ts';
+import {
+  extractQuestionsViaLiveVision,
+  LIVE_ONE_SHOT_MODELS,
+  LIVE_TUTOR_VOICE_MODELS,
+} from './liveOneShotHelper.ts';
 import {
   buildAdaptivePedagogyInstruction,
   detectStudentDepthMode,
@@ -65,30 +69,6 @@ function normalizeMarkerColor(raw: unknown, fallback = '#fbbf24'): string {
   return NAMED_NEON_COLOR_MAP[cleaned] || raw.trim();
 }
 
-/**
- * Live-verified per-model minimal thinkingConfig for instant <800ms first audio & pen stroke.
- * Prevents WebSocket 1007 errors on models with incompatible thinking parameters:
- * - gemini-4-live & gemini-3.1-flash-live-preview -> thinkingLevel: MINIMAL
- * - gemini-2.5-flash-native-audio-* -> thinkingBudget: 0
- * - gemini-3.8-live-extended-thinking -> thinkingLevel: LOW (required by API)
- * - gemini-3.8-live (base) -> omit thinkingConfig (both budget & level reject with 1007)
- */
-export function buildLiveThinkingConfig(
-  modelName: string
-): { thinkingLevel?: ThinkingLevel; thinkingBudget?: number } | undefined {
-  const m = String(modelName || '').toLowerCase();
-  if (m.includes('extended-thinking')) {
-    return { thinkingLevel: ThinkingLevel.LOW };
-  }
-  if (m.includes('gemini-4-live') || m.includes('gemini-3.1-flash-live')) {
-    return { thinkingLevel: ThinkingLevel.MINIMAL };
-  }
-  if (m.includes('gemini-2.5-flash-native-audio')) {
-    return { thinkingBudget: 0 };
-  }
-  return undefined;
-}
-
 let cachedLiveClient: GoogleGenAI | null = null;
 let cachedLiveApiKey = '';
 
@@ -103,6 +83,7 @@ function getWhiteboardLiveClient(): GoogleGenAI {
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
+        apiVersion: 'v1beta',
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -218,7 +199,7 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           description: 'Vibrant bright hex color (#38bdf8, #f472b6, #fbbf24, #34d399, #c084fc, #ffffff).',
         },
         fill: { type: Type.STRING, description: 'Optional subtle translucent rgba fill.' },
-        dashed: { type: Type.BOOLEAN, description: 'Draw dashed stroke if true.' },
+        dashed: { type: Type.STRING, description: 'Optional "true" or "false" for dashed stroke.' },
       },
       required: ['shape', 'x1', 'y1'],
     },
@@ -240,8 +221,8 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           description: 'Vibrant bright hex color (#ffffff, #38bdf8, #fbbf24, #f472b6, #34d399).',
         },
         size: { type: Type.STRING, description: "'sm' | 'md' | 'lg' | 'xl'" },
-        bold: { type: Type.BOOLEAN },
-        underline: { type: Type.BOOLEAN },
+        bold: { type: Type.STRING, description: 'Optional "true" or "false".' },
+        underline: { type: Type.STRING, description: 'Optional "true" or "false".' },
       },
       required: ['x', 'y', 'text'],
     },
@@ -250,7 +231,7 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'write_board_line',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'Writes ONE natural flowing line of the Answer directly onto the Live Solution notebook/board (like a real teacher writing line by line — NO boxed step cards). Call this progressively in sync with your speech!',
+      'Writes ONE small atomic line of the Answer directly onto the Live Solution board (like a real teacher writing line by line — NO boxed step cards and NEVER dump the full answer in one call). Call this ONCE PER LINE right as you speak that step!',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -263,7 +244,7 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         text: {
           type: Type.STRING,
           description:
-            'Natural line to write on the board (e.g. "माना √3 एक परिमेय संख्या है, अर्थात् √3 = \\\\frac{p}{q} (जहाँ p, q सह-अभाज्य हैं, q ≠ 0)" or "(दोनों तरफ वर्ग करने पर)" or "3q^2 = p^2").',
+            'Single concise line matching ONLY the student’s problem (e.g. "<given statement>", "<single equation step>", "(<brief transition note>)", or "<final verified result>"). NEVER pack multiple steps into one call.',
         },
         color: {
           type: Type.STRING,
@@ -282,14 +263,14 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'write_formula_step',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'Legacy compatibility tool that writes a formula derivation line onto the board. Prefer write_board_line for smooth natural notebook flow.',
+      'Legacy compatibility tool that writes one formula derivation line onto the board. Prefer write_board_line for smooth natural notebook flow.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         id: { type: Type.STRING },
         stepNumber: { type: Type.NUMBER, description: 'Step index starting from 1.' },
-        title: { type: Type.STRING, description: 'Short step heading e.g. Given Values / Apply Pythagoras' },
-        formula: { type: Type.STRING, description: 'Key equation, reaction, or rule e.g. AC² = AB² + BC² = 3² + 4² = 25' },
+        title: { type: Type.STRING, description: 'Short step heading e.g. <Given Data> / <Apply Formula>' },
+        formula: { type: Type.STRING, description: 'Single equation or rule e.g. <LHS> = <RHS>' },
         explanation: { type: Type.STRING, description: 'Concise 1-sentence student-friendly explanation.' },
         color: {
           type: Type.STRING,
@@ -303,7 +284,7 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'highlight_element',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'Draws an animated hand-drawn UNDERLINE or OVAL CIRCLE (ghera) around a specific ALREADY-WRITTEN line or diagram part ONLY AT THE EXACT MOMENT your voice refers to it (e.g. when saying "यहाँ देखिए √3 = p/q"). NEVER call this before speaking about that line!',
+      'Draws an animated hand-drawn UNDERLINE or OVAL CIRCLE (ghera) around a specific ALREADY-WRITTEN line or diagram part AT THE EXACT MOMENT your voice refers to it (say "Yahan dhyan do..." or "Is step par..."). Call this 3-5 times progressively across key equations and final result!',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -315,7 +296,7 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         triggerPhrase: {
           type: Type.STRING,
-          description: 'Short spoken phrase when this mark should appear (e.g. "root 3 barabar p by q").',
+          description: 'Short spoken phrase when this mark should appear (e.g. "<spoken phrase for current line>").',
         },
         x: { type: Type.NUMBER },
         y: { type: Type.NUMBER },
@@ -330,14 +311,14 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'highlight_question_part',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'Circles, underlines, or highlights an EXACT number, term, or phrase inside the top QUESTION header card right as you say "Upar question mein dekho..."!',
+      'Circles, underlines, or highlights an EXACT number, symbol, or phrase inside the top QUESTION header card right as you say "Upar question mein dekho..."!',
     parameters: {
       type: Type.OBJECT,
       properties: {
         id: { type: Type.STRING },
         targetText: {
           type: Type.STRING,
-          description: 'Exact substring from the top question header (e.g. "3", "4", "(a+b)²", "a²+2ab+b²").',
+          description: 'Exact substring from the student’s top question header (e.g. "<value_1>", "<given_term>").',
         },
         style: {
           type: Type.STRING,
@@ -355,13 +336,13 @@ export const WHITEBOARD_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'draw_arrow',
     behavior: Behavior.NON_BLOCKING,
     description:
-      'Draws a glowing visual connector arrow showing how one term multiplies or substitutes into another (e.g. "a" -> "(a+b)") right as you say "Is jagah se yahan dekho...".',
+      'Draws a glowing visual connector arrow showing how one value substitutes or derives into another (e.g. "<source_term>" -> "<target_term>") right as you say "Is jagah se yahan dekho...".',
     parameters: {
       type: Type.OBJECT,
       properties: {
         id: { type: Type.STRING },
-        fromLabel: { type: Type.STRING, description: 'Source term or value (e.g. "a", "2ab", "x = 3").' },
-        toLabel: { type: Type.STRING, description: 'Target term or expression (e.g. "(a+b)", "Eq. (1)").' },
+        fromLabel: { type: Type.STRING, description: 'Source term or value (e.g. "<source_term>").' },
+        toLabel: { type: Type.STRING, description: 'Target term or expression (e.g. "<target_term>").' },
         color: {
           type: Type.STRING,
           description: '"cyan" | "amber" | "fuchsia" | "emerald" (or vibrant neon hex).',
@@ -471,7 +452,7 @@ export function normalizeToolCallToDrawCommand(
         label: typeof args.label === 'string' ? args.label.slice(0, 60) : undefined,
         color: typeof args.color === 'string' ? args.color : '#f472b6',
         fill: typeof args.fill === 'string' ? args.fill : undefined,
-        dashed: Boolean(args.dashed),
+        dashed: args.dashed === true || String(args.dashed || '').toLowerCase() === 'true',
       };
     }
     case 'write_text':
@@ -486,8 +467,8 @@ export function normalizeToolCallToDrawCommand(
           args.size === 'sm' || args.size === 'md' || args.size === 'lg' || args.size === 'xl'
             ? args.size
             : 'md',
-        bold: Boolean(args.bold),
-        underline: Boolean(args.underline),
+        bold: args.bold === true || String(args.bold || '').toLowerCase() === 'true',
+        underline: args.underline === true || String(args.underline || '').toLowerCase() === 'true',
       };
     case 'write_board_line': {
       const lineNum = Math.max(
@@ -616,22 +597,22 @@ function buildWhiteboardTutorSystemInstruction(ctx?: WhiteboardStudentContext): 
     `You are a beloved Indian classroom smartboard teacher for StudyQuiz AI teaching ${name}${profileLine ? ` (${profileLine})` : ''}.`,
     'YOUR LIVE SOLUTION BOARD STYLE: Write simply and naturally line-by-line right below "Answer :" — exactly like a real teacher solving on a notebook or clean board, NOT inside cramped rectangular step boxes!',
     'CRITICAL RULES:',
-    '1. QUESTION HEADER: If an image/photo is provided (or extracted question text is included), call set_question_text FIRST with the clean question text + subject_tag. NEVER ask the student to re-share an image that is already provided.',
+    '1. QUESTION HEADER & IMAGE PRIORITY: Solve ONLY the exact question provided in the student’s text or attached photo. If an image/photo is provided (or extracted question text is included), call set_question_text FIRST with the clean verbatim question text + subject_tag. If a short STUDENT INSTRUCTION like "hindi me explain karo" or "solve karo" accompanies a photo, treat it STRICTLY as language/style preference — NEVER confuse it for the problem statement and NEVER invent any unrelated sample question.',
     '2. NEVER call clear_board mid-solution or on follow-up/barge-in doubts. Keep the question, diagram, and every written line visible as you progress and clarify.',
-    '3. DIAGRAM ONLY WHEN NEEDED: If the question has or needs a geometric figure, triangle, circle, circuit, ray diagram, FBD, or graph, draw it cleanly ONCE using draw_triangle / draw_shape / write_text (inside x: 60..740, y: 40..420).',
-    '4. NATURAL NOTEBOOK WRITING (USE write_board_line): Write the solution smoothly line by line with write_board_line(lineNumber: 1, 2, 3..., id: "line-1", "line-2"..., kind: "text" | "equation" | "note" | "conclusion"). Example flow:',
-    '   - line-1 (text): माना √3 एक परिमेय संख्या है, अतः हम इसे p/q के रूप में लिख सकते हैं (जहाँ p तथा q सह-अभाज्य पूर्णांक हैं, q ≠ 0)',
-    '   - line-2 (equation): √3 = \\frac{p}{q}',
-    '   - line-3 (note): (दोनों तरफ वर्ग करने पर)',
-    '   - line-4 (equation): 3 = \\frac{p^2}{q^2}  ⇒  3q^2 = p^2  ...(समीकरण 1)',
-    '   Keep it clean and concise — write only meaningful solving lines, never clutter the board with redundant filler.',
-    '5. VOICE-SYNCED MARKING & POINTER CUES (NEVER EXPLAIN A TERM SILENTLY!):',
-    '   - Right when referring to a number/term in the top question, speak "Upar question mein dekho..." and call highlight_question_part(targetText: "...", style: "circle"|"underline"|"highlight", color: "amber"|"cyan"|"fuchsia"|"emerald").',
-    '   - Right when pointing to a written equation/step, speak "Yahan dhyan do..." and call highlight_element(targetId: "line-2", style: "circle"|"underline", color: "#fbbf24", triggerPhrase: "..."). NEVER call highlight_element before speaking about that line!',
-    '   - Right when showing multiplication/substitution from one term to another (e.g. a into (a+b)), speak "Is jagah se yahan dekho..." and call draw_arrow(fromLabel: "a", toLabel: "(a+b)", color: "cyan").',
-    '6. CLEAN SCHOOL MATH NOTATION: Use \\frac{a}{b} for fractions, x^2 for powers, \\sqrt{3} for roots, × for multiply, and plain gcd(a,b) (NEVER raw \\gcd).',
-    '7. LANGUAGE: Match the student’s language naturally (Hindi/Hinglish with clear math terms for Hindi prompts or Bihar/CBSE Class 10; bilingual Hindi+English for JEE/NEET).',
-    '8. Speak warmly like a real teacher explaining as you write: e.g. "हम इसे विरोधाभास विधि से हल करेंगे, इसलिए सबसे पहले मान लेते हैं..." synchronized with each line.',
+    '3. DIAGRAM ONLY WHEN NEEDED: If the text-only question needs a figure, triangle, circle, circuit, ray diagram, FBD, or graph, draw it cleanly ONCE using draw_triangle / draw_shape / write_text (inside x: 60..740, y: 40..420). Never redraw a photo diagram that is already displayed.',
+    '4. ATOMIC LINE-BY-LINE WRITING (USE write_board_line): NEVER dump the entire ANSWER: in a single write_text / write_board_line / write_formula_step call! Emit small atomic lines (ONE short line or ONE equation per call) right as you speak that exact step:',
+    '   - line-1 (text): <State given values or initial assumption from the student’s problem>',
+    '   - line-2 (equation): <Write one clean equation or formula relation>',
+    '   - line-3 (note): <Brief transition or substitution note>',
+    '   - line-4 (equation): <Next simplified equation up to final conclusion line>',
+    '   Keep each call crisp and write only meaningful solving lines.',
+    '5. VOICE-SYNCED PROGRESSIVE MARKING (AT LEAST 3-5 MARKS PER LESSON — NEVER EXPLAIN SILENTLY!):',
+    '   - Every time you refer to a given value/term in the question while speaking ("Upar question mein dekho..."), IMMEDIATELY call highlight_question_part(targetText: "<exact term from top question>", style: "circle" | "underline", color: "amber" | "cyan" | "fuchsia" | "emerald").',
+    '   - Every time you point to a written formula/line while speaking ("Yahan dhyan do...", "Is step par..."), IMMEDIATELY call highlight_element(targetId: "<line-id>", style: "circle" | "underline", color: "#fbbf24", triggerPhrase: "<spoken words>"). Emit 3-5 progressive marks across different steps and the final answer instead of just one circle!',
+    '   - When showing substitution or relation from one term to another ("Is jagah se yahan dekho..."), call draw_arrow(fromLabel: "<source_term>", toLabel: "<target_term>", color: "cyan").',
+    '6. CLEAN SCHOOL MATH NOTATION: Use \\frac{a}{b} for fractions, x^2 for powers, \\sqrt{x} for roots, × for multiply, and plain gcd/lcm.',
+    '7. LANGUAGE: Match any explicit STUDENT INSTRUCTION or the student’s prompt language naturally (Hindi/Hinglish with clear math/science terms for Hindi instructions, clear English when English is asked).',
+    '8. Speak warmly like a real live classroom teacher explaining each line as you write it.',
   ].join('\n');
 }
 
@@ -835,9 +816,8 @@ function parseLiveBoardLinesList(rawList: unknown): WhiteboardLiveBoardLine[] {
 }
 
 /**
- * Dedicated Engine 1: Ultra-fast high-limit Vision OCR & Diagram Locator.
- * Uses the highest-RPD active Vision models (gemini-3.5-flash-lite / gemini-3.1-flash-lite = 500 RPD each)
- * so question extraction + diagramBox never blocks on heavy solution generation.
+ * Dedicated Engine 1: Live Vision OCR Primary (`extractQuestionsViaLiveVision`) + high-limit REST Vision fallback.
+ * Strictly separates user language instructions (e.g. "hindi me explain karo") from the verbatim photo question!
  */
 export async function extractWhiteboardQuestionFromImages(params: {
   prompt?: string;
@@ -858,13 +838,48 @@ export async function extractWhiteboardQuestionFromImages(params: {
     .slice(0, 4);
   if (cleanImgs.length === 0) return null;
 
+  // 1) Primary: Unlimited-RPM Live Vision OCR via extractQuestionsViaLiveVision
+  try {
+    const liveInstruction = cleanPrompt
+      ? `Student instruction (language/focus preference ONLY — NEVER output this as the question text): "${cleanPrompt}". Extract the COMPLETE verbatim question shown in the attached photo (including ALL MCQ options A/B/C/D and diagram values), accurate subjectTag (e.g. Physics, Maths, Chemistry, Biology), diagramDescription, and normalized diagramBox [ymin, xmin, ymax, xmax] (0..1000).`
+      : 'Extract the COMPLETE verbatim question text, all numbers/equations, ALL MCQ options (A)-(D), accurate subjectTag (e.g. Physics, Maths, Chemistry, Biology), diagramDescription, and normalized diagramBox [ymin, xmin, ymax, xmax] (0..1000) from this image.';
+
+    const liveExtracted = await extractQuestionsViaLiveVision({
+      imageBase64: cleanImgs[0].data,
+      imageMimeType: cleanImgs[0].mimeType,
+      instruction: liveInstruction,
+    });
+
+    const extractedText = String(liveExtracted.extractedText || '').trim();
+    if (extractedText && extractedText.toLowerCase() !== cleanPrompt.toLowerCase()) {
+      const box = normalizeDiagramBox(liveExtracted.diagramBox);
+      return {
+        extractedQuestion: extractedText.slice(0, 2800),
+        highlightedQuestion: extractedText.slice(0, 2800),
+        subjectTag: String(liveExtracted.subjectTag || '').trim().slice(0, 40),
+        boardTitle: String(liveExtracted.boardTitle || extractedText.slice(0, 56))
+          .trim()
+          .slice(0, 80),
+        diagramDescription: String(liveExtracted.diagramDescription || '').trim().slice(0, 1000),
+        diagramBox: box,
+        needsDiagram: Boolean(box || (liveExtracted.diagramDescription || '').trim().length > 12),
+      };
+    }
+  } catch (liveErr) {
+    console.warn(
+      '[WhiteboardVisionOCR] extractQuestionsViaLiveVision failed, falling back to REST OCR:',
+      liveErr instanceof Error ? liveErr.message : String(liveErr)
+    );
+  }
+
+  // 2) Fallback: High-quota 500-RPD Vision OCR models via REST
   const ai = getWhiteboardTextClient();
   const sys = [
     'You are an ultra-accurate Indian school/competitive exam (BSEB/CBSE/JEE/NEET) OCR & diagram locator.',
-    'Carefully inspect the attached photo(s) AND obey the student note (e.g., if the student says "Left side question A yani first ka solution karo", extract ONLY that specific question they asked for!).',
+    'Carefully inspect the attached photo(s). If the student passed a language/focus note (e.g. "hindi me explain karo" or "Left side question A solve karo"), use it ONLY as a focus/style guide — NEVER copy the student note itself as "extractedQuestion"!',
     'Return ONLY valid JSON (no markdown code fence):',
     '{',
-    '  "extractedQuestion": "EXACT, COMPLETE, UNTRUNCATED verbatim question text in its original language (Hindi/English), including ALL MCQ options (A), (B), (C), (D) and exact numbers/symbols/units/equations.",',
+    '  "extractedQuestion": "EXACT, COMPLETE, UNTRUNCATED verbatim question text from the photo in its original language, including ALL MCQ options (A), (B), (C), (D) and exact numbers/symbols/units/equations.",',
     '  "highlightedQuestion": "Same exact question with 2-4 key values/terms wrapped in {{gold:...}}, {{cyan:...}}, or {{pink:...}}.",',
     '  "subjectTag": "Maths | Physics | Chemistry | Biology | Hindi | English | Science | General",',
     '  "boardTitle": "Short crisp title (max 56 chars)",',
@@ -878,8 +893,8 @@ export async function extractWhiteboardQuestionFromImages(params: {
     ...cleanImgs.map((img) => ({ inlineData: { data: img.data, mimeType: img.mimeType } })),
     {
       text: cleanPrompt
-        ? `Student instruction: "${cleanPrompt}". Extract the COMPLETE verbatim question that the student is pointing to (including all values/options) and exact diagramBox.`
-        : 'Extract the COMPLETE verbatim question text, all numbers/equations, ALL MCQ options (A)-(D), and exact diagramBox from the attached image(s).',
+        ? `Student instruction: "${cleanPrompt}". Extract the COMPLETE verbatim question from the image (including all values/options), subjectTag, and exact diagramBox.`
+        : 'Extract the COMPLETE verbatim question text, subjectTag, all numbers/equations, ALL MCQ options (A)-(D), and exact diagramBox from the attached image(s).',
     },
   ];
 
@@ -954,7 +969,6 @@ async function inspectImageForLivePrompt(
 
 const SAVE_STEPS_AND_SOLUTION_TOOL: FunctionDeclaration = {
   name: 'save_steps_and_solution',
-  behavior: Behavior.NON_BLOCKING,
   description:
     'Saves the complete, double-checked accurate Steps tab, Solution tab (full textbook/AI-chat answer), and Live Board reference lines, then immediately ends this session.',
   parameters: {
@@ -1018,6 +1032,7 @@ const SAVE_STEPS_AND_SOLUTION_TOOL: FunctionDeclaration = {
 async function generateStepsAndSolutionViaOneShotLive(params: {
   questionText: string;
   userPrompt: string;
+  userInstruction?: string;
   diagramDescription?: string;
   images?: Array<{ data: string; mimeType: string }>;
   profileLine?: string;
@@ -1039,12 +1054,13 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
       params.profileLine ? ` (${params.profileLine})` : ''
     }.`,
     'ACCURACY IS CRITICAL: Independently solve and double-check every formula, arithmetic calculation, sign (+/-), unit, series/parallel resistance, and MCQ option BEFORE calling save_steps_and_solution. NEVER give a wrong answer or skip calculations!',
+    'When a photo and/or VERIFIED QUESTION is provided alongside a STUDENT INSTRUCTION (e.g. "hindi me explain karo"), solve ONLY the actual question shown in the photo/question text while obeying the student’s language/style instruction!',
     'IMMEDIATELY call the tool save_steps_and_solution(...) once with:',
     '- steps: clean numbered steps (Step 1, Step 2, ...) with exact formula and 1-2 line explanation.',
-    '- fullSolutionMarkdown: complete direct textbook/AI-chat style answer with clear headings (e.g. दिया है / सिद्ध करना है / उपपत्ति / चरण 1..4 / निष्कर्ष or English equivalents), separated equations, and verified final answer.',
+    '- fullSolutionMarkdown: complete direct textbook/AI-chat style answer with clear headings (e.g. Given / To Find / Proof / Conclusion or Hindi equivalents), separated equations, and verified final answer.',
     '- finalAnswer: crisp verified final answer with exact units or correct option.',
     '- liveBoardLines: 6 to 12 natural flowing derivation lines ending with the verified conclusion.',
-    'Match the student question language (Hindi Devanagari for Hindi, clear English for English, Hinglish if Hinglish). Do NOT wrap equations in $...$ dollars.',
+    'Match the requested explanation language cleanly. Do NOT wrap equations in $...$ dollars.',
   ].join('\n');
 
   const promptParts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
@@ -1053,12 +1069,15 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
       promptParts.push({ inlineData: { data: img.data, mimeType: img.mimeType } });
     }
   }
+  const instructionText = String(params.userInstruction || '').trim();
   promptParts.push({
     text: [
       params.questionText ? `VERIFIED QUESTION:\n${params.questionText}` : '',
-      params.userPrompt && params.userPrompt !== params.questionText
-        ? `STUDENT INSTRUCTION:\n${params.userPrompt}`
-        : '',
+      instructionText
+        ? `STUDENT INSTRUCTION (Language / Style ONLY — NOT the question):\n${instructionText}`
+        : params.userPrompt && params.userPrompt !== params.questionText
+          ? `STUDENT INSTRUCTION:\n${params.userPrompt}`
+          : '',
       params.diagramDescription ? `DIAGRAM DETAILS:\n${params.diagramDescription}` : '',
       'Solve completely with 100% accuracy and IMMEDIATELY call save_steps_and_solution.',
     ]
@@ -1066,7 +1085,8 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
       .join('\n\n'),
   });
 
-  for (const modelName of getOrderedHealthyModels(WHITEBOARD_STEPS_LIVE_MODELS)) {
+  // Cap Live One-Shot attempts to top 2 healthy models with a 4.8s bound so REST fallback rescues quickly within ~3s
+  for (const modelName of getOrderedHealthyModels(WHITEBOARD_STEPS_LIVE_MODELS).slice(0, 2)) {
     try {
       const rawArgs = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
         let settled = false;
@@ -1087,14 +1107,19 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
 
         const timeoutId = setTimeout(() => {
           finish(null, new Error(`One-shot Live steps timeout on ${modelName}`));
-        }, 9_500);
+        }, 4_800);
 
         liveAi.live
           .connect({
             model: modelName,
             config: {
               responseModalities: [Modality.AUDIO],
-              systemInstruction: sysInstruction,
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Puck' },
+                },
+              },
+              systemInstruction: { parts: [{ text: sysInstruction }] },
               tools: [{ functionDeclarations: [SAVE_STEPS_AND_SOLUTION_TOOL] }],
             },
             callbacks: {
@@ -1108,10 +1133,15 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
                 }
               },
               onerror: (err) => {
-                finish(null, new Error(String((err as { message?: string })?.message || 'Live error')));
+                const errMsg = String((err as { message?: string })?.message || 'Live error');
+                console.warn(`[WhiteboardOneShotLive] error on ${modelName}: ${errMsg}`);
+                finish(null, new Error(errMsg));
               },
               onclose: (ev) => {
-                const info = (ev as { reason?: string; code?: number })?.reason || (ev as { code?: number })?.code || 'closed';
+                const code = (ev as { code?: number })?.code;
+                const reason = (ev as { reason?: string })?.reason || '';
+                const info = [code, reason].filter((v) => v !== undefined && v !== '').join(': ') || 'closed';
+                console.warn(`[WhiteboardOneShotLive] closed before tool call on ${modelName} (${info})`);
                 finish(null, new Error(`Live closed before tool call (${info})`));
               },
             },
@@ -1187,6 +1217,7 @@ async function generateStepsAndSolutionViaOneShotLive(params: {
 
 export async function prepareWhiteboardSolution(params: {
   prompt: string;
+  userInstruction?: string;
   images?: Array<{ data: string; mimeType: string }>;
   studentContext?: WhiteboardStudentContext;
   preExtracted?: {
@@ -1200,6 +1231,7 @@ export async function prepareWhiteboardSolution(params: {
   };
 }): Promise<WhiteboardPreparedSolution> {
   const cleanPrompt = String(params.prompt || '').trim();
+  const cleanUserInstruction = String(params.userInstruction || '').trim();
   const images = (params.images || [])
     .map((img) => sanitizeInlineImage(img))
     .filter((i): i is { data: string; mimeType: string } => Boolean(i))
@@ -1215,7 +1247,7 @@ export async function prepareWhiteboardSolution(params: {
       cleanPrompt
     );
 
-  // Step 1: If images are attached and OCR wasn't already done by the client, run dedicated fast Vision OCR FIRST!
+  // Step 1: If images are attached and OCR wasn't already done by the client, run Live Vision OCR FIRST!
   let ocrResult = params.preExtracted?.extractedQuestion
     ? {
         extractedQuestion: params.preExtracted.extractedQuestion,
@@ -1229,11 +1261,16 @@ export async function prepareWhiteboardSolution(params: {
     : null;
 
   if (!ocrResult && images.length > 0) {
-    ocrResult = await extractWhiteboardQuestionFromImages({ prompt: cleanPrompt, images });
+    ocrResult = await extractWhiteboardQuestionFromImages({
+      prompt: cleanUserInstruction || cleanPrompt,
+      images,
+    });
   }
 
+  // When an image is attached and OCR couldn't extract text, NEVER put userInstruction (e.g. "hindi me explain karo") as extractedQuestion!
   const effectiveQuestionText =
-    ocrResult?.extractedQuestion || (isGenericImagePrompt ? '' : cleanPrompt);
+    ocrResult?.extractedQuestion ||
+    (images.length > 0 || isGenericImagePrompt ? '' : cleanPrompt);
 
   const fallback: WhiteboardPreparedSolution = {
     extractedQuestion: effectiveQuestionText,
@@ -1241,10 +1278,10 @@ export async function prepareWhiteboardSolution(params: {
     diagramBox: ocrResult?.diagramBox ?? null,
     subjectTag: ocrResult?.subjectTag || ctx?.subject || '',
     highlightedQuestion: ocrResult?.highlightedQuestion || effectiveQuestionText,
-    boardTitle: (ocrResult?.boardTitle || effectiveQuestionText || cleanPrompt || 'Step-by-Step Solution').slice(0, 72),
+    boardTitle: (ocrResult?.boardTitle || effectiveQuestionText || 'Step-by-Step Solution').slice(0, 72),
     needsDiagram:
       Boolean(ocrResult?.needsDiagram || ocrResult?.diagramBox) ||
-      /\b(triangle|circle|lens|mirror|ray|circuit|graph|vector|angle|prism|force|fbd|pythagoras|geometry|diagram)\b/i.test(
+      /\b(triangle|circle|lens|mirror|ray|circuit|graph|vector|angle|prism|force|fbd|geometry|diagram)\b/i.test(
         effectiveQuestionText || cleanPrompt
       ),
     diagramCommands: [],
@@ -1255,15 +1292,14 @@ export async function prepareWhiteboardSolution(params: {
     finalAnswer: '',
   };
 
-  if (!cleanPrompt && images.length === 0 && !effectiveQuestionText) return fallback;
+  if (!cleanPrompt && !cleanUserInstruction && images.length === 0 && !effectiveQuestionText) return fallback;
 
   // Step 2 (PRIMARY — UNLIMITED RPD): Dedicated One-Shot Live API Session strictly for Steps & Solution!
-  // For text questions (or image questions where OCR already extracted the full question + diagram),
-  // use a dedicated Live API session that immediately saves accurate Steps + Solution and closes cleanly!
-  if (effectiveQuestionText) {
+  if (effectiveQuestionText || images.length > 0) {
     const liveOneShot = await generateStepsAndSolutionViaOneShotLive({
       questionText: effectiveQuestionText,
       userPrompt: cleanPrompt,
+      userInstruction: cleanUserInstruction || (images.length > 0 && cleanPrompt !== effectiveQuestionText ? cleanPrompt : ''),
       diagramDescription: ocrResult?.diagramDescription,
       images: images.length > 0 ? images : undefined,
       profileLine,
@@ -1287,13 +1323,13 @@ export async function prepareWhiteboardSolution(params: {
   const ai = getWhiteboardTextClient();
   const systemText = [
     `You are preparing THREE distinct, crystal-clear views for StudyQuiz AI Smartboard${profileLine ? ` (${profileLine})` : ''}:`,
-    'ACCURACY CHECK: Independently verify every calculation, sign (+/-), unit, circuit value, and MCQ option before responding.',
+    'ACCURACY CHECK: Independently verify every calculation, sign (+/-), unit, circuit value, and MCQ option before responding. Never substitute any example problem.',
     '1) "steps": Structured numbered steps (Step 1, Step 2, Step 3...) strictly for the Steps tab.',
     '2) "fullSolutionMarkdown": A COMPLETE, direct, natural textbook/AI-chat style answer strictly for the Solution tab — clear headings, separated equations, and final conclusion/Hence Proved.',
     '3) "liveBoardLines": 7 to 14 COMPLETE, natural notebook-style worked lines written directly under "Answer :" ending with a "conclusion" line stating the exact verified Final Answer.',
     'Return ONLY valid JSON matching this exact shape (no markdown code fence):',
     '{',
-    '  "extractedQuestion": "COMPLETE verbatim question text — DO NOT TRUNCATE OR SKIP ANY OPTION (A), (B), (C), (D) or diagram values.",',
+    '  "extractedQuestion": "COMPLETE verbatim question text from image/prompt — NEVER return a language note like hindi me explain karo as extractedQuestion.",',
     '  "diagramDescription": "Accurate description of any diagram/figure/circuit/graph in the image (empty string if none).",',
     '  "diagramBox": [ymin, xmin, ymax, xmax] (integers 0..1000 tightly enclosing ONLY the visual diagram/figure inside the attached image; null if none),',
     '  "subjectTag": "Physics | Maths | Chemistry | Biology | Hindi | English | Science | General",',
@@ -1311,7 +1347,7 @@ export async function prepareWhiteboardSolution(params: {
     '  "fullSolutionMarkdown": "Complete natural AI/board-exam style answer with clear headings, separated equation lines, explicit option-by-option check if MCQ, and final conclusion/Hence Proved",',
     '  "finalAnswer": "Crisp verified final answer with exact correct option(s)/units"',
     '}',
-    'RULES: Match the question language faithfully. NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. If an image is attached, set "diagramCommands": [].',
+    'RULES: Obey any STUDENT INSTRUCTION for explanation language/style faithfully while solving ONLY the actual question. NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. If an image is attached, set "diagramCommands": [].',
   ].join('\n');
 
   const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
@@ -1323,17 +1359,24 @@ export async function prepareWhiteboardSolution(params: {
       },
     });
   }
+  const effectiveInstruction =
+    cleanUserInstruction || (images.length > 0 && cleanPrompt !== effectiveQuestionText ? cleanPrompt : '');
   parts.push({
     text: effectiveQuestionText
       ? [
           `QUESTION:\n${effectiveQuestionText}`,
           ocrResult?.diagramDescription ? `DIAGRAM DETAILS:\n${ocrResult.diagramDescription}` : '',
-          cleanPrompt && cleanPrompt !== effectiveQuestionText ? `STUDENT NOTE:\n${cleanPrompt}` : '',
+          effectiveInstruction ? `STUDENT INSTRUCTION (Language/Style preference ONLY):\n${effectiveInstruction}` : '',
           'Solve completely and return the JSON with steps, fullSolutionMarkdown, liveBoardLines, and finalAnswer.',
         ]
           .filter(Boolean)
           .join('\n\n')
-      : 'Carefully read the COMPLETE verbatim question, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON.',
+      : [
+          'Carefully read the COMPLETE verbatim question, subjectTag, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON.',
+          effectiveInstruction ? `STUDENT INSTRUCTION (Language/Style preference ONLY — NOT the question): ${effectiveInstruction}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
   });
 
   for (const model of getOrderedHealthyModels(PREPARE_SOLUTION_MODELS)) {
@@ -1668,8 +1711,10 @@ export async function generateSmartboardFallbackLesson(params: {
 interface ClientWhiteboardPacket {
   type?: 'config' | 'prompt' | 'audio' | 'image' | 'end_turn';
   text?: string;
+  userInstruction?: string;
   audio?: string; // base64 16kHz PCM16 mono
   image?: string; // base64 JPEG
+  imageBase64?: string;
   mimeType?: string;
   images?: Array<{ data: string; mimeType: string }>;
   extractedQuestion?: string;
@@ -1857,6 +1902,9 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
 
       const parts = sc.modelTurn?.parts || [];
       for (const part of parts) {
+        if ((part as { thought?: boolean }).thought) {
+          continue;
+        }
         if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
           safeSend(clientWs, {
             type: 'audio',
@@ -1889,10 +1937,11 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
     }> => {
       const ai = getWhiteboardLiveClient();
       const chosenVoice =
-        opts?.voiceName && ALLOWED_VOICES.has(opts.voiceName) ? opts.voiceName : 'Kore';
+        opts?.voiceName && ALLOWED_VOICES.has(opts.voiceName) ? opts.voiceName : 'Puck';
       const systemInstruction = buildWhiteboardTutorSystemInstruction(opts?.studentContext);
 
       let lastErr: unknown = null;
+      let lastFailureMeta: { model: string; code?: number; reason: string } | null = null;
 
       for (const modelName of WHITEBOARD_LIVE_MODELS) {
         if (closed) throw new Error('Client disconnected');
@@ -1920,16 +1969,20 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                 }
               };
 
-              const failEarly = (reason: string) => {
+              const failEarly = (reason: string, code?: number) => {
                 if (settled) return;
                 settled = true;
                 cleanupTimers();
+                lastFailureMeta = { model: modelName, code, reason };
                 try {
                   sessionRef?.close();
                 } catch {
                   // ignore
                 }
-                reject(new Error(reason));
+                const err = new Error(reason) as Error & { code?: number; model?: string };
+                err.code = code;
+                err.model = modelName;
+                reject(err);
               };
 
               const acceptHealthy = () => {
@@ -1940,30 +1993,27 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
               };
 
               const handshakeTimer = setTimeout(() => {
-                failEarly(`Live setupComplete timeout (${SETUP_HANDSHAKE_TIMEOUT_MS}ms) on ${modelName}`);
+                const msg = `Live setupComplete timeout (${SETUP_HANDSHAKE_TIMEOUT_MS}ms)`;
+                console.warn(`[WhiteboardLiveTutor] ${modelName}: ${msg}`);
+                failEarly(msg, 408);
               }, SETUP_HANDSHAKE_TIMEOUT_MS);
 
-              const liveConnectConfig: Record<string, unknown> = {
+              // Strictly clean & minimal Live API setup config — NO thinkingConfig / thinkingLevel (prevents 1007)
+              const liveConnectConfig = {
                 responseModalities: [Modality.AUDIO],
                 speechConfig: {
                   voiceConfig: {
                     prebuiltVoiceConfig: { voiceName: chosenVoice },
                   },
                 },
-                inputAudioTranscription: {},
-                outputAudioTranscription: {},
-                systemInstruction,
+                systemInstruction: { parts: [{ text: systemInstruction }] },
                 tools: [{ functionDeclarations: WHITEBOARD_TOOL_DECLARATIONS }],
               };
-              const thinkingConfig = buildLiveThinkingConfig(modelName);
-              if (thinkingConfig) {
-                liveConnectConfig.thinkingConfig = thinkingConfig;
-              }
 
               ai.live
                 .connect({
                   model: modelName,
-                  config: liveConnectConfig as never,
+                  config: liveConnectConfig,
                   callbacks: {
                     onmessage: (message: LiveServerMessage) => {
                       if (!settled && (message as { setupComplete?: unknown }).setupComplete) {
@@ -1976,28 +2026,59 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                       }
                     },
                     onerror: (err) => {
+                      const errObj = err as { message?: string; code?: number; error?: { message?: string } };
                       const msgText =
-                        (err as { message?: string })?.message ||
+                        errObj?.message ||
+                        errObj?.error?.message ||
                         'Live whiteboard connection interrupted.';
+                      const errCode = typeof errObj?.code === 'number' ? errObj.code : undefined;
+                      console.error(
+                        `[WhiteboardLiveTutor] Live WS error (model=${modelName}, code=${errCode ?? 'none'}, settled=${settled}): ${msgText}`
+                      );
                       if (!settled) {
-                        failEarly(`Live error before setupComplete on ${modelName}: ${msgText}`);
+                        failEarly(msgText, errCode);
                       } else if (!closed) {
+                        safeSend(clientWs, {
+                          type: 'live_error',
+                          model: modelName,
+                          code: errCode ?? null,
+                          reason: msgText,
+                        });
                         safeSend(clientWs, {
                           type: 'error',
                           fallbackSuggested: true,
+                          model: modelName,
+                          code: errCode ?? null,
                           message: msgText,
                         });
                       }
                     },
                     onclose: (ev) => {
-                      const closeInfo =
-                        (ev as { reason?: string; code?: number })?.reason ||
-                        (ev as { code?: number })?.code ||
-                        'closed';
+                      const closeEv = ev as { code?: number; reason?: string };
+                      const closeCode = typeof closeEv?.code === 'number' ? closeEv.code : undefined;
+                      const closeReason = String(closeEv?.reason || '').trim();
+                      const formattedReason =
+                        closeReason || (closeCode ? `WebSocket closed (${closeCode})` : 'WebSocket closed');
+                      console.warn(
+                        `[WhiteboardLiveTutor] Live WS closed (model=${modelName}, code=${closeCode ?? 'none'}, reason=${closeReason || 'none'}, settled=${settled})`
+                      );
                       if (!settled) {
-                        failEarly(`Closed before setupComplete on ${modelName} (${closeInfo})`);
+                        failEarly(formattedReason, closeCode);
                       } else if (!closed) {
-                        safeSend(clientWs, { type: 'closed', reason: String(closeInfo) });
+                        if (closeCode && closeCode !== 1000) {
+                          safeSend(clientWs, {
+                            type: 'live_error',
+                            model: modelName,
+                            code: closeCode,
+                            reason: formattedReason,
+                          });
+                        }
+                        safeSend(clientWs, {
+                          type: 'closed',
+                          model: modelName,
+                          code: closeCode ?? null,
+                          reason: formattedReason,
+                        });
                       }
                     },
                   },
@@ -2022,7 +2103,9 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                   }, 1100);
                 })
                 .catch((err) => {
-                  failEarly(err instanceof Error ? err.message : String(err));
+                  const errMsg = err instanceof Error ? err.message : String(err);
+                  console.error(`[WhiteboardLiveTutor] ai.live.connect rejected on ${modelName}: ${errMsg}`);
+                  failEarly(errMsg);
                 });
             }
           );
@@ -2039,11 +2122,31 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           return { session, model: modelName };
         } catch (err) {
           lastErr = err;
+          const errObj = err as { code?: number; message?: string };
+          const reason = errObj?.message || String(err);
+          const code = typeof errObj?.code === 'number' ? errObj.code : undefined;
+          lastFailureMeta = { model: modelName, code, reason };
           console.warn(
-            `[WhiteboardLiveTutor] Model ${modelName} handshake failed, trying next fallback:`,
-            err instanceof Error ? err.message : String(err)
+            `[WhiteboardLiveTutor] Model ${modelName} handshake failed (code=${code ?? 'none'}, reason=${reason}), trying next fallback...`
           );
+          if (!closed) {
+            safeSend(clientWs, {
+              type: 'live_error',
+              model: modelName,
+              code: code ?? null,
+              reason,
+            });
+          }
         }
+      }
+
+      if (!closed && lastFailureMeta) {
+        safeSend(clientWs, {
+          type: 'live_error',
+          model: lastFailureMeta.model,
+          code: lastFailureMeta.code ?? null,
+          reason: lastFailureMeta.reason,
+        });
       }
 
       throw lastErr instanceof Error
@@ -2111,7 +2214,14 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           }
         } else if (packet.type === 'prompt') {
           const text = String(packet.text || '').trim();
+          const explicitInstruction = String(packet.userInstruction || '').trim();
           const rawImgs = Array.isArray(packet.images) ? packet.images.slice(0, 4) : [];
+          if (rawImgs.length === 0 && typeof packet.imageBase64 === 'string' && packet.imageBase64.trim()) {
+            rawImgs.push({
+              data: packet.imageBase64,
+              mimeType: packet.mimeType || 'image/jpeg',
+            });
+          }
           const cleanImgs = rawImgs
             .map((img) => sanitizeInlineImage(img))
             .filter((i): i is { data: string; mimeType: string } => Boolean(i));
@@ -2124,9 +2234,21 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           let diagramDesc = String(packet.diagramDescription || '').trim();
           let diagramBox = normalizeDiagramBox(packet.diagramBox);
 
-          // Vision-First Bridge: if client didn't already supply extractedQuestion/diagramBox, extract them right now
+          // Ensure extractedQ never holds a pure language/style directive when an image is attached
+          if (
+            cleanImgs.length > 0 &&
+            explicitInstruction &&
+            extractedQ.toLowerCase() === explicitInstruction.toLowerCase()
+          ) {
+            extractedQ = '';
+          }
+
+          // Vision-First Bridge: if client didn't already supply extractedQuestion/diagramBox, extract them right now via extractQuestionsViaLiveVision
           if (cleanImgs.length > 0 && !extractedQ && !packet.isContinuation) {
-            const inspected = await inspectImageForLivePrompt(cleanImgs, text).catch(() => null);
+            const inspected = await inspectImageForLivePrompt(
+              cleanImgs,
+              explicitInstruction || text
+            ).catch(() => null);
             if (inspected && !closed) {
               extractedQ = inspected.extractedQuestion;
               diagramDesc = inspected.diagramDescription;
@@ -2169,15 +2291,19 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
 
           if (extractedQ && !packet.isContinuation) {
             sessionQuestionText = extractedQ;
-          } else if (text && !sessionQuestionText && !packet.isContinuation) {
+          } else if (text && cleanImgs.length === 0 && !sessionQuestionText && !packet.isContinuation) {
             sessionQuestionText = text;
           } else if (text && !packet.isContinuation && isRepeatConfusionSignal(text)) {
             repeatDoubtCount += 1;
           }
 
+          const resolvedInstruction =
+            explicitInstruction ||
+            (cleanImgs.length > 0 && text && text.toLowerCase() !== extractedQ.toLowerCase() ? text : '');
+
           const adaptiveMode = detectStudentDepthMode(
-            extractedQ || sessionQuestionText || text,
-            text,
+            extractedQ || sessionQuestionText || (cleanImgs.length === 0 ? text : ''),
+            resolvedInstruction || text,
             repeatDoubtCount
           );
           const adaptivePedagogyBlock = buildAdaptivePedagogyInstruction(adaptiveMode);
@@ -2186,11 +2312,15 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           if (packet.isContinuation) {
             promptSections.push(
               text ||
-                'Continue solving smoothly from the next line. Call write_board_line for each remaining step through the Final Answer while speaking clearly.'
+                'Continue solving smoothly from the next line. Call write_board_line one line at a time for each remaining step through the Final Answer while speaking clearly.'
             );
           } else {
             if (extractedQ) {
               promptSections.push(`EXACT COMPLETE QUESTION:\n${extractedQ}`);
+            } else if (cleanImgs.length > 0) {
+              promptSections.push(
+                'READ THE EXACT QUESTION DIRECTLY FROM THE ATTACHED IMAGE (call set_question_text FIRST with the verbatim question & subject_tag — NEVER invent any other question!).'
+              );
             } else if (text) {
               promptSections.push(`STUDENT QUESTION:\n${text}`);
             }
@@ -2203,8 +2333,10 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
                 'NOTE: The student photo diagram is already displayed directly on the board. Do NOT call draw_shape/draw_triangle/write_text.'
               );
             }
-            if (text && extractedQ && text.toLowerCase() !== extractedQ.toLowerCase()) {
-              promptSections.push(`STUDENT NOTE: ${text}`);
+            if (resolvedInstruction) {
+              promptSections.push(
+                `STUDENT INSTRUCTION (Language / Teaching Style ONLY — NOT the question): ${resolvedInstruction}`
+              );
             }
           }
 
@@ -2216,7 +2348,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
               )
               .join('\n');
             promptSections.push(
-              `VERIFIED STEP-BY-STEP SOLUTION BLUEPRINT TO TEACH & WRITE VIA write_board_line (do NOT skip lines — write each line progressively as you speak through the Final Answer):\n${blueprintText}${
+              `VERIFIED STEP-BY-STEP SOLUTION BLUEPRINT TO TEACH & WRITE ONE LINE AT A TIME VIA write_board_line (do NOT dump all lines in one call — emit each line individually as you speak it through the Final Answer):\n${blueprintText}${
                 finalAns ? `\nFINAL ANSWER: ${finalAns}` : ''
               }`
             );
@@ -2225,9 +2357,9 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           if (promptSections.length > 1) {
             promptSections.push(
               'TEACHING RULES:\n' +
-                '1. Start solving IMMEDIATELY! Call write_board_line progressively for EVERY line of the solution (Line 1, Line 2, ... up to the Final Answer conclusion) while speaking warmly and continuously without pausing.\n' +
+                '1. Start solving IMMEDIATELY! Call write_board_line ONE ATOMIC LINE AT A TIME (never dump full ANSWER: in a single call) progressively through the Final Answer while speaking warmly and continuously.\n' +
                 '2. NEVER stop after just introducing the topic — ALWAYS finish writing and explaining the complete derivation and Final Answer in one smooth lesson.\n' +
-                '3. Use highlight_question_part ("Upar question mein dekho..."), highlight_element ("Yahan dhyan do..."), and draw_arrow ("Is jagah se yahan dekho...") right as you speak about each key term.\n' +
+                '3. Emit AT LEAST 3-5 progressive marks naturally during speech: use highlight_question_part ("Upar question mein dekho..."), highlight_element ("Yahan dhyan do...", "Is step par...") with style "circle" or "underline", and draw_arrow ("Is jagah se yahan dekho...") right as you speak about each key term.\n' +
                 '4. On follow-up/barge-in doubts, NEVER call clear_board — keep previous steps visible and circle/point to the exact step being clarified.'
             );
           }
@@ -2235,7 +2367,7 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           const finalPrompt =
             promptSections.join('\n\n') ||
             (cleanImgs.length > 0
-              ? 'Solve the question shown in the attached image directly using write_board_line on the Live Solution board.'
+              ? 'Read the question in the attached image, call set_question_text first, and solve it step-by-step using atomic write_board_line calls on the Live Solution board.'
               : '');
 
           if (finalPrompt) {

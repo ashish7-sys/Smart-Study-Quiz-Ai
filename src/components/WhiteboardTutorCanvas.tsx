@@ -5,6 +5,7 @@ import {
   buildLiveNotebookLines,
   computeVoiceSyncedHighlights,
   parseSolutionToRichBlocks,
+  tokenizeBoardLineForReveal,
   type LiveNotebookLine,
   type SolutionBlock,
 } from '../utils/whiteboardSync';
@@ -235,6 +236,77 @@ function renderQuestionWithNeonMarkers(
 
   return { matchedTargets, nodes: <>{parts}</> };
 }
+
+interface ProgressiveBoardLineProps {
+  text: string;
+  revealKey: string;
+  animate: boolean;
+  isSpeaking: boolean;
+  alreadyRevealed: boolean;
+  onRevealComplete: (key: string) => void;
+}
+
+const ProgressiveBoardLine: React.FC<ProgressiveBoardLineProps> = ({
+  text,
+  revealKey,
+  animate,
+  isSpeaking,
+  alreadyRevealed,
+  onRevealComplete,
+}) => {
+  const tokens = useMemo(() => tokenizeBoardLineForReveal(text), [text]);
+  const shouldAnimate = animate && !alreadyRevealed && tokens.length > 1;
+  const [visibleCount, setVisibleCount] = useState<number>(() =>
+    shouldAnimate ? 1 : tokens.length
+  );
+  const completedRef = useRef<boolean>(!shouldAnimate);
+
+  useEffect(() => {
+    if (!shouldAnimate) {
+      setVisibleCount(tokens.length);
+      if (!completedRef.current) {
+        completedRef.current = true;
+        onRevealComplete(revealKey);
+      }
+      return;
+    }
+
+    if (visibleCount >= tokens.length) {
+      if (!completedRef.current) {
+        completedRef.current = true;
+        onRevealComplete(revealKey);
+      }
+      return;
+    }
+
+    // Pace pen reveal cleanly with teacher voice while bounding max single-line draw time (~1.9s)
+    const perTokenMs = Math.max(
+      24,
+      Math.min(isSpeaking ? 56 : 32, Math.floor(1900 / Math.max(1, tokens.length)))
+    );
+    const tid = window.setTimeout(() => {
+      setVisibleCount((prev) => Math.min(tokens.length, prev + 1));
+    }, perTokenMs);
+
+    return () => window.clearTimeout(tid);
+  }, [shouldAnimate, visibleCount, tokens.length, isSpeaking, revealKey, onRevealComplete]);
+
+  const isRevealing = shouldAnimate && visibleCount < tokens.length;
+  const displayText = isRevealing ? tokens.slice(0, visibleCount).join('') : text;
+
+  return (
+    <>
+      <WhiteboardMathText text={displayText} />
+      {isRevealing && (
+        <span
+          aria-hidden="true"
+          data-testid="whiteboard-pen-cursor"
+          className="ml-1 inline-block h-2 w-2 animate-pulse rounded-full bg-fuchsia-300 align-middle shadow-[0_0_8px_#e879f9]"
+        />
+      )}
+    </>
+  );
+};
 
 interface AnimatedPenPathProps {
   d: string;
@@ -744,6 +816,24 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
   }, [viewMode]);
 
   const lineElementRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const completedLineKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    completedLineKeysRef.current.clear();
+  }, [replaySeed]);
+
+  useEffect(() => {
+    if (liveNotebookLines.length === 0) {
+      completedLineKeysRef.current.clear();
+    }
+  }, [liveNotebookLines.length]);
+
+  const markLineRevealComplete = useMemo(
+    () => (key: string) => {
+      completedLineKeysRef.current.add(key);
+    },
+    []
+  );
 
   const primaryHighlightedLineId = useMemo(() => {
     for (const [lineId, hl] of voiceHighlights.entries()) {
@@ -752,24 +842,41 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
     return null;
   }, [voiceHighlights]);
 
-  // Smooth notebook auto-scroll: center the active highlighted line or keep the latest pen stroke visible
+  // Smooth notebook auto-scroll: follow newly written lines and center the active highlighted line (ghera)
   useEffect(() => {
     if (viewMode !== 'live' || isScrubbing || userScrolledUp || !boardScrollRef.current) return;
-    const container = boardScrollRef.current;
-    if (primaryHighlightedLineId) {
-      const targetEl = lineElementRefs.current.get(primaryHighlightedLineId);
-      if (targetEl) {
-        const targetCenter =
-          targetEl.offsetTop - container.clientHeight / 2 + targetEl.clientHeight / 2;
-        container.scrollTo({ top: Math.max(0, targetCenter), behavior: 'smooth' });
-        return;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = boardScrollRef.current;
+      if (!container) return;
+      if (primaryHighlightedLineId) {
+        const targetEl = lineElementRefs.current.get(primaryHighlightedLineId);
+        if (targetEl) {
+          const targetCenter =
+            targetEl.offsetTop - container.clientHeight / 2 + targetEl.clientHeight / 2;
+          container.scrollTo({ top: Math.max(0, targetCenter), behavior: 'smooth' });
+          return;
+        }
       }
-    }
-    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+      const lastLine = liveNotebookLines[liveNotebookLines.length - 1];
+      if (lastLine) {
+        const lastEl = lineElementRefs.current.get(lastLine.id);
+        if (lastEl) {
+          const targetBottom = lastEl.offsetTop + lastEl.clientHeight - container.clientHeight + 48;
+          if (targetBottom > 0) {
+            container.scrollTo({ top: targetBottom, behavior: 'smooth' });
+            return;
+          }
+        }
+      }
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [
-    liveNotebookLines.length,
+    liveNotebookLines,
     effectiveDiagramCommands.length,
     connectorArrows.length,
+    highlightCommands.length,
+    questionHighlights.length,
     primaryHighlightedLineId,
     viewMode,
     isScrubbing,
@@ -1305,7 +1412,16 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
                             : {}),
                         }}
                       >
-                        <WhiteboardMathText text={line.text} />
+                        <ProgressiveBoardLine
+                          text={line.text}
+                          revealKey={`${replaySeed}:${line.id}:${idx}:${line.text}`}
+                          animate={isLiveDrawing && !isScrubbing}
+                          isSpeaking={isSpeaking}
+                          alreadyRevealed={completedLineKeysRef.current.has(
+                            `${replaySeed}:${line.id}:${idx}:${line.text}`
+                          )}
+                          onRevealComplete={markLineRevealComplete}
+                        />
 
                         {/* Voice-synced hand-drawn oval "ghera" — ONLY drawn when teacher's voice triggers it */}
                         {activeHl && hlColor && hlStyle === 'circle' && (

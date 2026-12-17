@@ -68,7 +68,7 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     const W = window.innerWidth;
     const H = window.innerHeight;
     canvas.width = Math.max(1, Math.floor(W * dpr));
@@ -77,10 +77,11 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
 
     const cx = W / 2;
     const cy = H / 2;
-    const particles = Array.from({ length: 84 }, (_, i) => ({
-      angle: (Math.PI * 2 * i) / 84 + Math.random() * 0.4,
-      maxR: Math.hypot(cx, cy) * (0.55 + Math.random() * 0.55),
-      size: 1.6 + Math.random() * 2.8,
+    const diag = Math.hypot(cx, cy);
+    const particles = Array.from({ length: 68 }, (_, i) => ({
+      angle: (Math.PI * 2 * i) / 68 + Math.random() * 0.4,
+      maxR: diag * (0.55 + Math.random() * 0.55),
+      size: 1.6 + Math.random() * 2.6,
       spin: (Math.random() > 0.5 ? 1 : -1) * (3.2 + Math.random() * 3.5),
       color: i % 2 === 0 ? palette.c1 : palette.c2,
     }));
@@ -97,6 +98,9 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
           ? 1 - Math.pow(t / 0.48, 1.6)
           : Math.pow((t - 0.48) / 0.52, 0.72);
       const alpha = t < 0.12 ? t / 0.12 : t > 0.82 ? (1 - t) / 0.18 : 1;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
 
       // Glowing Singularity Core
       const coreStrength = Math.exp(-Math.pow((t - 0.48) / 0.14, 2));
@@ -117,7 +121,7 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
       // Expanding Shockwave Ring
       if (t > 0.44 && t < 0.95) {
         const ringP = (t - 0.44) / 0.51;
-        const ringR = ringP * Math.hypot(cx, cy) * 1.15;
+        const ringR = ringP * diag * 1.15;
         ctx.globalAlpha = (1 - ringP) * 0.85;
         ctx.strokeStyle = palette.c1;
         ctx.lineWidth = 3 * (1 - ringP) + 0.5;
@@ -126,23 +130,29 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
         ctx.stroke();
       }
 
-      // Swirling Quantum Particles
-      for (const p of particles) {
+      // Swirling Quantum Particles (fast additive halo + core, zero shadowBlur lag)
+      const sizeScale = 0.6 + coreStrength * 0.7;
+      for (let i = 0; i < particles.length; i += 1) {
+        const p = particles[i];
         const r = 8 + p.maxR * collapse;
         const a = p.angle + t * p.spin;
         const x = cx + Math.cos(a) * r;
         const y = cy + Math.sin(a) * r;
-        ctx.globalAlpha = Math.max(0, alpha * 0.92);
+        const radius = p.size * sizeScale;
+
         ctx.fillStyle = p.color;
-        ctx.shadowColor = p.color;
-        ctx.shadowBlur = 10;
+        ctx.globalAlpha = Math.max(0, alpha * 0.24);
         ctx.beginPath();
-        ctx.arc(x, y, p.size * (0.6 + coreStrength * 0.7), 0, Math.PI * 2);
+        ctx.arc(x, y, radius * 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = Math.max(0, alpha * 0.92);
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = 1;
+      ctx.restore();
 
       if (t < 1) {
         rafId = requestAnimationFrame(frame);

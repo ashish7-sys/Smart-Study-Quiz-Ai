@@ -1,31 +1,20 @@
 import {
   GoogleGenAI,
   Modality,
-  ThinkingLevel,
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
 
-// Ordered by TPM capacity (1M TPM first for heavy images/JSON, then fast 65K TPM Live models).
-// All verified active on v1beta Live API with Unlimited RPM & Unlimited RPD.
-export const LIVE_ONE_SHOT_MODELS = [
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
-  'models/gemini-3.8-live',
-  'models/gemini-4-live',
-  'models/gemini-3.1-flash-live-preview',
-  'models/gemini-2.5-flash-native-audio-latest',
+// Clean, verified Gemini Live API fallback order (1M TPM most stable Live model first)
+export const LIVE_TUTOR_VOICE_MODELS = [
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-4-live',
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live-preview',
 ] as const;
 
-// Voice + Interactive Smartboard Tutor Live API priority chain
-export const LIVE_TUTOR_VOICE_MODELS = [
-  'models/gemini-4-live',
-  'models/gemini-3.8-live',
-  'models/gemini-3.8-live-extended-thinking',
-  'models/gemini-3.1-flash-live-preview',
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
-  'models/gemini-2.5-flash-native-audio-latest',
-] as const;
+export const LIVE_ONE_SHOT_MODELS = LIVE_TUTOR_VOICE_MODELS;
 
 let cachedLiveOneShotClient: GoogleGenAI | null = null;
 let cachedLiveOneShotKey = '';
@@ -68,8 +57,7 @@ export interface LiveToolCallOptions {
 }
 
 function normalizeLiveModelName(model: string): string {
-  const clean = model.trim();
-  return clean.startsWith('models/') ? clean : `models/${clean}`;
+  return model.trim().replace(/^models\//, '');
 }
 
 function stripBase64Prefix(raw: string): string {
@@ -140,19 +128,17 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
           fn();
         };
 
+        // Strictly clean & minimal Live setup config (NEVER pass thinkingConfig/thinkingLevel -> causes 1007)
         const config: Record<string, unknown> = {
-          // CRITICAL: Never pass Modality.TEXT here or Gemini Live API drops with WebSocket 1007
           responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Puck' },
+            },
+          },
           systemInstruction: { parts: [{ text: opts.systemInstruction }] },
           tools: [{ functionDeclarations: [opts.toolDeclaration] }],
         };
-        if (model.includes('extended-thinking')) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        } else if (model.includes('gemini-4-live') || model.includes('gemini-3.1-flash-live')) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-        } else if (model.includes('gemini-2.5-flash-native-audio')) {
-          config.thinkingConfig = { thinkingBudget: 0 };
-        }
 
         void ai.live
           .connect({
@@ -324,6 +310,10 @@ export interface LiveVisionExtractionOutput {
     question: string;
     options?: string[];
   }>;
+  subjectTag?: string;
+  boardTitle?: string;
+  diagramDescription?: string;
+  diagramBox?: [number, number, number, number] | null;
   modelUsed: string;
 }
 
@@ -335,14 +325,35 @@ export async function extractQuestionsViaLiveVision(params: {
 }): Promise<LiveVisionExtractionOutput> {
   const declaration: FunctionDeclaration = {
     name: 'submit_extracted_questions',
-    description: 'Return clean extracted question text, equations, diagram labels, and MCQ options from the image.',
+    description:
+      'Return clean extracted question text, subject tag, equations, diagram labels/bounding box, and MCQ options from the image.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         extractedText: {
           type: Type.STRING,
           description:
-            'Complete structured text extracted from the image including all question text, options (A/B/C/D), formulas, equations, and diagram labels/values.',
+            'Complete verbatim text extracted from the image including all question text, options (A/B/C/D), formulas, equations, and diagram labels/values in its original language.',
+        },
+        subjectTag: {
+          type: Type.STRING,
+          description:
+            'Exact subject category of the uploaded problem: Physics | Maths | Chemistry | Biology | Hindi | English | Science | General.',
+        },
+        boardTitle: {
+          type: Type.STRING,
+          description: 'Short crisp topic title (max 56 chars) derived strictly from the image question.',
+        },
+        diagramDescription: {
+          type: Type.STRING,
+          description:
+            'Accurate description of any figure, mechanics setup, circuit, geometry diagram, ray diagram, or graph visible in the image. Empty string if no figure.',
+        },
+        diagramBox: {
+          type: Type.ARRAY,
+          description:
+            'Optional [ymin, xmin, ymax, xmax] normalized coordinates (0..1000) tightly enclosing ONLY the visual diagram/figure inside the photo, or omit if no figure exists.',
+          items: { type: Type.NUMBER },
         },
         questions: {
           type: Type.ARRAY,
@@ -362,10 +373,14 @@ export async function extractQuestionsViaLiveVision(params: {
 
   const systemInstruction = params.isTranslateMode
     ? 'Extract all visible text, questions, options (A/B/C/D), and formulas from this image and translate cleanly into clear Hindi/English as appropriate. Immediately call `submit_extracted_questions`.'
-    : 'Analyze this study image thoroughly. Extract EVERY written question, MCQ option (A/B/C/D), formula, equation, table, and diagram label/value accurately in the original language/script. Immediately call `submit_extracted_questions`.';
+    : 'Analyze this study image thoroughly. Extract EVERY written question, MCQ option (A/B/C/D), formula, equation, table, accurate subjectTag (Physics/Maths/Chemistry/Biology/etc.), and diagramDescription/diagramBox [ymin, xmin, ymax, xmax] in 0..1000 if a figure exists. Keep the original question language/script verbatim. Treat any user language note (e.g. "hindi me explain karo") ONLY as an instruction, NEVER as the extracted question. Immediately call `submit_extracted_questions`.';
 
   const { data, modelUsed } = await runLiveOneShotTool<{
     extractedText?: string;
+    subjectTag?: string;
+    boardTitle?: string;
+    diagramDescription?: string;
+    diagramBox?: number[] | null;
     questions?: Array<{ question?: string; options?: string[] }>;
   }>({
     systemInstruction,
@@ -373,11 +388,11 @@ export async function extractQuestionsViaLiveVision(params: {
       params.instruction ||
       (params.isTranslateMode
         ? 'Extract and translate all visible text and questions from this image, then immediately call submit_extracted_questions.'
-        : 'Extract the complete question(s), MCQ options, formulas, and diagram details visible in this image, then immediately call submit_extracted_questions.'),
+        : 'Extract the complete verbatim question(s), subjectTag, MCQ options, formulas, and diagram details/box visible in this image, then immediately call submit_extracted_questions.'),
     imageBase64: params.imageBase64,
     imageMimeType: params.imageMimeType || 'image/jpeg',
     toolDeclaration: declaration,
-    timeoutMs: 13_000,
+    timeoutMs: 8_500,
   });
 
   const questions = Array.isArray(data.questions)
@@ -401,9 +416,28 @@ export async function extractQuestionsViaLiveVision(params: {
       .join('\n\n');
   }
 
+  let normalizedBox: [number, number, number, number] | null = null;
+  if (Array.isArray(data.diagramBox) && data.diagramBox.length === 4) {
+    const nums = data.diagramBox.map((n) => Math.round(Number(n)));
+    if (
+      nums.every((n) => Number.isFinite(n) && n >= 0 && n <= 1000) &&
+      nums[2] - nums[0] >= 40 &&
+      nums[3] - nums[1] >= 40
+    ) {
+      normalizedBox = [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+
   return {
     extractedText,
     questions,
+    subjectTag: typeof data.subjectTag === 'string' ? data.subjectTag.trim().slice(0, 40) : undefined,
+    boardTitle: typeof data.boardTitle === 'string' ? data.boardTitle.trim().slice(0, 80) : undefined,
+    diagramDescription:
+      typeof data.diagramDescription === 'string'
+        ? data.diagramDescription.trim().slice(0, 1000)
+        : undefined,
+    diagramBox: normalizedBox,
     modelUsed,
   };
 }

@@ -5,6 +5,7 @@ import {
   computeVoiceSyncedHighlights,
   parseSolutionToRichBlocks,
   sanitizeInlineImage,
+  tokenizeBoardLineForReveal,
 } from './whiteboardSync.ts';
 import { normalizeMathSymbols } from '../components/WhiteboardMathText.tsx';
 import {
@@ -190,6 +191,26 @@ test('parseSolutionToRichBlocks structures Hindi board-exam proof into color-cod
   assert.equal(blocks[blocks.length - 1].accent, 'emerald');
 });
 
+test('parseSolutionToRichBlocks strips or converts inline **bold** markdown inside conclusion, headings, and steps without literal ** leaks', () => {
+  const md = [
+    '### **Given:**',
+    '**Step 1: Formula**',
+    'KE = (1/2) m v^2',
+    '**Final Answer:** 18 J',
+  ].join('\n');
+
+  const blocks = parseSolutionToRichBlocks(md);
+  assert.equal(blocks.length, 4);
+  assert.equal(blocks[0].kind, 'heading');
+  assert.equal(blocks[0].text.includes('**'), false);
+  assert.equal(blocks[1].kind, 'step-heading');
+  assert.equal(blocks[1].text.includes('**'), false);
+  assert.equal(blocks[2].kind, 'equation');
+  assert.equal(blocks[3].kind, 'conclusion');
+  assert.equal(blocks[3].text.includes('**'), false);
+  assert.equal(blocks[3].text, '{{gold:Final Answer:}} 18 J');
+});
+
 test('normalizeMathSymbols removes raw LaTeX operator leaks like \\gcd and \\lcm', () => {
   assert.equal(
     normalizeMathSymbols('Contradiction! Since \\gcd(a,b) = 1, \\sqrt{3} is irrational.'),
@@ -305,5 +326,15 @@ test('WHITEBOARD_TOOL_DECLARATIONS configure NON_BLOCKING behavior for uninterru
     );
   }
 });
+
+test('tokenizeBoardLineForReveal preserves LaTeX commands and highlight tags as atomic tokens', () => {
+  const sample = 'Formula {{gold:F = m a}} and \\frac{v^2}{r} + \\sqrt{2gh}';
+  const tokens = tokenizeBoardLineForReveal(sample);
+  assert.equal(tokens.join(''), sample);
+  assert.ok(tokens.some((t) => t.startsWith('{{gold:F = m a}}')));
+  assert.ok(tokens.some((t) => t.startsWith('\\frac{v^2}{r}')));
+  assert.ok(tokens.some((t) => t.startsWith('\\sqrt{2gh}')));
+});
+
 
 

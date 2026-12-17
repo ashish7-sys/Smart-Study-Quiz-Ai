@@ -1,5 +1,7 @@
 export const APP_VERSION_NAME = '1.3.2';
 export const APP_VERSION_CODE = 6;
+export const CURRENT_WEB_BUNDLE_VERSION = '1.3.2-1';
+export const OTA_ACTIVE_WEB_BUNDLE_STORAGE_KEY = 'studyquiz_active_web_bundle';
 
 export const GITHUB_REPO_OWNER = 'ashish7-sys';
 export const GITHUB_REPO_NAME = 'Smart-Study-Quiz-Ai';
@@ -47,19 +49,48 @@ export function compareSemver(versionA: string, versionB: string): number {
   return 0;
 }
 
+/**
+ * Compares OTA web bundle versions like "1.3.2-2" vs "1.3.2-1" or "1.3.3-1" vs "1.3.2-9".
+ * Returns > 0 if versionA > versionB, < 0 if versionA < versionB, 0 if equal.
+ */
+export function compareWebBundleVersions(versionA: string, versionB: string): number {
+  const semverDiff = compareSemver(versionA, versionB);
+  if (semverDiff !== 0) return semverDiff;
+
+  const extractBuild = (raw: string): number => {
+    const clean = String(raw || '').trim().replace(/^v/i, '');
+    const dashIdx = clean.indexOf('-');
+    if (dashIdx === -1) return 0;
+    const suffix = clean.slice(dashIdx + 1).split('+')[0];
+    const m = suffix.match(/(\d+)/);
+    if (!m) return 0;
+    const parsed = Number.parseInt(m[1], 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  };
+
+  return extractBuild(versionA) - extractBuild(versionB);
+}
+
+/**
+ * Determines whether a full native APK update is required.
+ * When nativeVersionCode / versionCode is available on both sides, full APK updates ONLY trigger
+ * when remote nativeVersionCode > installed.versionCode (so OTA web-only releases never force a 30MB APK download).
+ */
 export function isRemoteVersionNewer(
   installed: { versionName: string; versionCode: number },
-  remote: { versionName: string; versionCode?: number }
+  remote: { versionName: string; versionCode?: number; nativeVersionCode?: number }
 ): boolean {
-  const semverDiff = compareSemver(remote.versionName, installed.versionName);
-  if (semverDiff > 0) return true;
-  if (semverDiff < 0) return false;
-  if (
-    typeof remote.versionCode === 'number' &&
-    remote.versionCode > 0 &&
-    installed.versionCode > 0
-  ) {
-    return remote.versionCode > installed.versionCode;
+  const remoteNativeCode =
+    typeof remote.nativeVersionCode === 'number' && remote.nativeVersionCode > 0
+      ? remote.nativeVersionCode
+      : typeof remote.versionCode === 'number' && remote.versionCode > 0
+        ? remote.versionCode
+        : undefined;
+
+  if (remoteNativeCode !== undefined && installed.versionCode > 0) {
+    return remoteNativeCode > installed.versionCode;
   }
-  return false;
+
+  const semverDiff = compareSemver(remote.versionName, installed.versionName);
+  return semverDiff > 0;
 }

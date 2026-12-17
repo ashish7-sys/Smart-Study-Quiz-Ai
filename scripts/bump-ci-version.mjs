@@ -5,6 +5,10 @@ import path from 'node:path';
 const rootDir = process.cwd();
 const versionJsonPath = path.join(rootDir, 'public', 'version.json');
 const appVersionTsPath = path.join(rootDir, 'src', 'config', 'appVersion.ts');
+const packageJsonPath = path.join(rootDir, 'package.json');
+const isOtaOnly =
+  process.argv.includes('--ota-only') ||
+  String(process.env.OTA_ONLY || '').toLowerCase() === 'true';
 
 // Codemagic exposes PROJECT_BUILD_NUMBER and BUILD_NUMBER (not CM_BUILD_NUMBER!).
 const rawBuildNumber =
@@ -53,17 +57,24 @@ if (!fs.existsSync(versionJsonPath)) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
-const rawBase = String(manifest.versionName || '1.3.0').replace(/^v/i, '').trim();
+const rawBase = String(manifest.versionName || '1.3.2').replace(/^v/i, '').trim();
 const parts = rawBase.split('.').map((p) => Number.parseInt(p.replace(/[^0-9]/g, ''), 10) || 0);
 const major = parts[0] ?? 1;
 const minor = parts[1] ?? 3;
-const basePatch = parts[2] ?? 0;
+const basePatch = parts[2] ?? 2;
 
-// Ensure patch version is always strictly greater than the static baseline in public/version.json
-const nextPatch = Math.max(buildNumber, basePatch + 1);
-const nextVersionName = `${major}.${minor}.${nextPatch}`;
-const currentCode = Number(manifest.versionCode) || 4;
-const nextVersionCode = Math.max(currentCode + 1, 100 + nextPatch);
+const currentCode = Number(manifest.nativeVersionCode || manifest.versionCode) || 6;
+let nextVersionName = rawBase;
+let nextVersionCode = currentCode;
+
+if (!isOtaOnly) {
+  // Full native APK release: strictly bump patch & native versionCode
+  const nextPatch = Math.max(buildNumber, basePatch + 1);
+  nextVersionName = `${major}.${minor}.${nextPatch}`;
+  nextVersionCode = Math.max(currentCode + 1, 100 + nextPatch);
+}
+
+const nextWebBundleVersion = `${nextVersionName}-${buildNumber}`;
 const todayIso = new Date().toISOString().slice(0, 10);
 
 let commitMsg = String(process.env.CM_COMMIT_MESSAGE || process.env.GIT_COMMIT_MESSAGE || '')
@@ -92,8 +103,14 @@ const updatedManifest = {
   ...manifest,
   versionName: nextVersionName,
   versionCode: nextVersionCode,
-  apkUrl: `https://github.com/${githubRepo}/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`,
-  releasePageUrl: `https://github.com/${githubRepo}/releases/tag/v${nextVersionName}`,
+  nativeVersionCode: nextVersionCode,
+  webBundleVersion: nextWebBundleVersion,
+  apkUrl: isOtaOnly
+    ? manifest.apkUrl || `https://github.com/${githubRepo}/releases/latest/download/StudyQuiz-AI-signed.apk`
+    : `https://github.com/${githubRepo}/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`,
+  releasePageUrl: isOtaOnly
+    ? manifest.releasePageUrl || `https://github.com/${githubRepo}/releases/latest`
+    : `https://github.com/${githubRepo}/releases/tag/v${nextVersionName}`,
   publishedAt: todayIso,
   releaseNotes:
     nextNotes.length > 0
@@ -113,10 +130,21 @@ if (fs.existsSync(appVersionTsPath)) {
     .replace(
       /export const APP_VERSION_CODE = \d+;/,
       `export const APP_VERSION_CODE = ${nextVersionCode};`
+    )
+    .replace(
+      /export const CURRENT_WEB_BUNDLE_VERSION = ['"][^'"]*['"];/,
+      `export const CURRENT_WEB_BUNDLE_VERSION = '${nextWebBundleVersion}';`
     );
   fs.writeFileSync(appVersionTsPath, appVerTs, 'utf8');
 }
 
+if (fs.existsSync(packageJsonPath)) {
+  const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+  pkg.version = nextVersionName;
+  pkg.webBundleVersion = nextWebBundleVersion;
+  fs.writeFileSync(packageJsonPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+}
+
 console.log(
-  `CI Version Bumped (raw=${rawBuildNumber || 'git-count'}) -> versionName: "${nextVersionName}", versionCode: ${nextVersionCode}`
+  `CI Version Bumped (${isOtaOnly ? 'OTA-ONLY' : 'FULL-APK'}, raw=${rawBuildNumber || 'git-count'}) -> versionName: "${nextVersionName}", versionCode: ${nextVersionCode}, webBundleVersion: "${nextWebBundleVersion}"`
 );

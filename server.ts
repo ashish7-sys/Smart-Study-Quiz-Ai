@@ -3936,6 +3936,8 @@ async function startServer() {
     markLiveUserActivity(15_000);
     try {
       const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
+      const userInstruction =
+        typeof req.body?.userInstruction === 'string' ? req.body.userInstruction : '';
       const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
       const images = rawImages
         .filter(
@@ -3957,6 +3959,7 @@ async function startServer() {
           : undefined;
       const solution = await prepareWhiteboardSolution({
         prompt,
+        userInstruction,
         images,
         studentContext,
         preExtracted,
@@ -3979,6 +3982,8 @@ async function startServer() {
           : typeof req.body?.prompt === 'string'
             ? req.body.prompt
             : '';
+      const userInstruction =
+        typeof req.body?.userInstruction === 'string' ? req.body.userInstruction : '';
       const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
       const images = rawImages
         .filter(
@@ -4000,10 +4005,16 @@ async function startServer() {
         req.body?.studentContext && typeof req.body.studentContext === 'object'
           ? req.body.studentContext
           : undefined;
+      const preExtracted =
+        req.body?.preExtracted && typeof req.body.preExtracted === 'object'
+          ? req.body.preExtracted
+          : undefined;
       const solution = await prepareWhiteboardSolution({
         prompt,
+        userInstruction,
         images,
         studentContext,
+        preExtracted,
       });
       res.json({
         verifiedAnswer: solution.finalAnswer,

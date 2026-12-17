@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { getActiveApiBaseUrl } from '../services/api';
+import { resolveSmartboardBackendHttpUrl, wakeBackendHealth } from '../utils/apiBase';
 import { WhiteboardTutorModal } from './WhiteboardTutorModal';
 import type {
   WhiteboardAutoTriggerReason,
@@ -19,6 +21,7 @@ declare global {
     __HINATA_SMARTBOARD_PAYLOAD__?: EmbeddedSmartboardPayload;
     __HINATA_LAUNCH_SMARTBOARD__?: (payload: EmbeddedSmartboardPayload) => void;
     AndroidSmartboardBridge?: {
+      getApiBaseUrl?: () => string;
       onClose?: () => void;
       onAskInApp?: (prompt: string) => void;
     };
@@ -64,6 +67,18 @@ export default function EmbeddedSmartboardOverlayHost() {
     typeof window !== 'undefined' && Boolean(window.AndroidSmartboardBridge);
 
   useEffect(() => {
+    // Wake the remote Render backend proactively inside Android Assistant overlay WebViews
+    const controller = new AbortController();
+    const backendHttpUrl = resolveSmartboardBackendHttpUrl({
+      isEmbeddedOverlay: true,
+      activeApiBase: getActiveApiBaseUrl(),
+    });
+    void wakeBackendHealth(backendHttpUrl, {
+      maxRetries: 2,
+      totalBudgetMs: 15_000,
+      signal: controller.signal,
+    });
+
     window.__HINATA_LAUNCH_SMARTBOARD__ = (next: EmbeddedSmartboardPayload) => {
       if (!next) return;
       setPayload({
@@ -76,6 +91,7 @@ export default function EmbeddedSmartboardOverlayHost() {
       });
     };
     return () => {
+      controller.abort();
       delete window.__HINATA_LAUNCH_SMARTBOARD__;
     };
   }, []);

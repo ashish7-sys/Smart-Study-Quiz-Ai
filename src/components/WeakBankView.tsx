@@ -383,9 +383,10 @@ export function WeakBankView({
 
         <button
           type="button"
+          data-radius="12"
           disabled={selectedIdsForQuiz.length === 0 || generatingScope !== null}
           onClick={() => void handleLaunchPractice('all', selectedIdsForQuiz)}
-          className="inline-flex min-h-[44px] items-center justify-center gap-2 self-start rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)] hover:from-purple-500 hover:to-indigo-500 disabled:opacity-45 whitespace-nowrap"
+          className="glow-target inline-flex min-h-[44px] items-center justify-center gap-2 self-start rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)] hover:from-purple-500 hover:to-indigo-500 disabled:opacity-45 whitespace-nowrap"
         >
           <Play className="h-3.5 w-3.5 fill-white" aria-hidden="true" />
           <span>
@@ -398,7 +399,7 @@ export function WeakBankView({
 
       {/* Hierarchy Performance Summary Strip */}
       <div className="mb-5 grid grid-cols-3 gap-2.5 sm:gap-3">
-        <div className="glass-card rounded-2xl p-3.5">
+        <div data-radius="16" className="glow-target glass-card rounded-2xl p-3.5">
           <p className="text-[11px] font-medium text-slate-500 dark:text-indigo-200/75">
             Weak Subjects
           </p>
@@ -406,7 +407,7 @@ export function WeakBankView({
             {subjectGroups.length}
           </p>
         </div>
-        <div className="glass-card rounded-2xl p-3.5">
+        <div data-radius="16" className="glow-target glass-card rounded-2xl p-3.5">
           <p className="text-[11px] font-medium text-slate-500 dark:text-indigo-200/75">
             Weak Chapters
           </p>
@@ -414,7 +415,7 @@ export function WeakBankView({
             {totalWeakChapters}
           </p>
         </div>
-        <div className="glass-card rounded-2xl p-3.5">
+        <div data-radius="16" className="glow-target glass-card rounded-2xl p-3.5">
           <p className="text-[11px] font-medium text-slate-500 dark:text-indigo-200/75">
             Weak Questions
           </p>
@@ -438,8 +439,9 @@ export function WeakBankView({
           <button
             key={tab.id}
             type="button"
+            data-radius="12"
             onClick={() => setFilterKind(tab.id)}
-            className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+            className={`glow-target rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
               filterKind === tab.id
                 ? 'btn-selected-red-glow'
                 : 'border border-slate-200 bg-white text-slate-600 hover:border-rose-400/50 dark:border-purple-500/25 dark:bg-[#130f35] dark:text-indigo-200/80 dark:hover:text-white'
@@ -488,7 +490,8 @@ export function WeakBankView({
               <section
                 key={subjectGroup.subject}
                 aria-label={`Weak subject ${subjectGroup.subject}`}
-                className="glass-card overflow-hidden rounded-3xl"
+                data-radius="24"
+                className="glow-target glass-card overflow-hidden rounded-3xl"
               >
                 {/* LEVEL 1: WEAK SUBJECT HEADER */}
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">

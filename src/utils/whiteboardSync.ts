@@ -379,39 +379,68 @@ export function parseSolutionToRichBlocks(
       .replace(/^#{1,4}\s+/, '')
       .replace(/^\*\*([\s\S]+?)\*\*$/, '$1')
       .trim();
+    const stripInlineBold = (val: string) => val.replace(/\*\*([^*\n]+)\*\*/g, '$1').trim();
+    const goldInlineBold = (val: string) => val.replace(/\*\*([^*\n]+)\*\*/g, '{{gold:$1}}').trim();
 
     if (CONCLUSION_RE.test(cleanText)) {
-      blocks.push({ kind: 'conclusion', text: cleanText, accent: 'emerald' });
+      blocks.push({ kind: 'conclusion', text: goldInlineBold(cleanText), accent: 'emerald' });
     } else if (STEP_HEADING_RE.test(trimmed)) {
       const accent = stepAccents[stepIdx % stepAccents.length];
       stepIdx += 1;
-      blocks.push({ kind: 'step-heading', text: cleanText, accent });
+      blocks.push({ kind: 'step-heading', text: stripInlineBold(cleanText), accent });
     } else if (HEADING_PREFIX_RE.test(trimmed) || /^#{1,3}\s+/.test(trimmed)) {
       const isProofOrGiven = /सिद्ध\s*करना|दिया\s*है|Given|To\s+Prove|To\s+Find/i.test(cleanText);
       const isHeadingProof = /उपपत्ति|Proof|Solution|हल/i.test(cleanText);
       blocks.push({
         kind: 'heading',
-        text: cleanText,
+        text: stripInlineBold(cleanText),
         accent: isProofOrGiven ? 'cyan' : isHeadingProof ? 'amber' : 'violet',
       });
     } else if (/^[-*•]\s+/.test(trimmed)) {
       blocks.push({
         kind: 'bullet',
-        text: cleanText.replace(/^[-*•]\s+/, '').replace(/\*\*([^*]+)\*\*/g, '{{gold:$1}}'),
+        text: goldInlineBold(cleanText.replace(/^[-*•]\s+/, '')),
       });
     } else if (
-      EQUATION_LINE_RE.test(cleanText) &&
+      EQUATION_LINE_RE.test(stripInlineBold(cleanText)) &&
       cleanText.length <= 120 &&
-      !/^(?:यहाँ|अतः|परंतु|चूँकि|मान|अब|इसका|यह|Since|Therefore|Hence|Let|Here|Now|Because)\b/i.test(cleanText)
+      !/^(?:यहाँ|अतः|परंतु|चूँकि|मान|अब|इसका|यह|Since|Therefore|Hence|Let|Here|Now|Because)\b/i.test(
+        stripInlineBold(cleanText)
+      )
     ) {
-      blocks.push({ kind: 'equation', text: cleanText, accent: 'cyan' });
+      blocks.push({ kind: 'equation', text: stripInlineBold(cleanText), accent: 'cyan' });
     } else {
       blocks.push({
         kind: 'paragraph',
-        text: cleanText.replace(/\*\*([^*]+)\*\*/g, '{{gold:$1}}'),
+        text: goldInlineBold(cleanText),
       });
     }
   }
 
   return blocks;
+}
+
+const PROGRESSIVE_TOKEN_RE =
+  /\{\{(?:[^{}]|\{[^{}]*\})*\}\}|\\frac\{(?:[^{}]|\{[^{}]*\})*\}\{(?:[^{}]|\{[^{}]*\})*\}|\\sqrt\{(?:[^{}]|\{[^{}]*\})*\}|\\(?:vec|hat|bar|overline|overrightarrow)\{(?:[^{}]|\{[^{}]*\})*\}|\\[a-zA-Z]+|[\p{L}\p{N}\p{M}_^²³⁴¹⁰√.]+|[=+\-*/⇒⇔→<>≤≥≠,():;]+|\s+|./gu;
+
+/**
+ * Splits a board line into safe atomic tokens for smooth typewriter/pen reveal
+ * without ever slicing mid-LaTeX command (e.g. `\frac{p}{q}`) or mid-highlight tag (`{{gold:...}}`).
+ */
+export function tokenizeBoardLineForReveal(text: string): string[] {
+  const cleaned = String(text || '');
+  if (!cleaned) return [];
+  const rawTokens = cleaned.match(PROGRESSIVE_TOKEN_RE);
+  if (!rawTokens || rawTokens.length === 0) return [cleaned];
+
+  // Merge whitespace tokens onto the preceding word token so every revealed step advances visible ink
+  const merged: string[] = [];
+  for (const tok of rawTokens) {
+    if (/^\s+$/.test(tok) && merged.length > 0) {
+      merged[merged.length - 1] += tok;
+    } else {
+      merged.push(tok);
+    }
+  }
+  return merged;
 }

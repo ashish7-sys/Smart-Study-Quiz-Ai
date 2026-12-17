@@ -1404,12 +1404,13 @@ async function runLiveApiTextQuery(
 
     const liveConfig: Record<string, unknown> = {
       responseModalities: [Modality.AUDIO],
-      outputAudioTranscription: {},
-      systemInstruction,
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: 'Puck' },
+        },
+      },
+      systemInstruction: { parts: [{ text: systemInstruction }] },
     };
-    if (spec.liveExtendedThinking) {
-      liveConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
-    }
 
     ai.live
       .connect({

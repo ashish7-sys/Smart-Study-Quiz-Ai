@@ -303,12 +303,13 @@ export function MyQuizzesView({
         <button
           type="button"
           role="tab"
+          data-radius="12"
           aria-selected={scopeTab === 'mine'}
           onClick={() => {
             setScopeTab('mine');
             setSubjectFilter('All');
           }}
-          className={`flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all sm:text-sm ${
+          className={`glow-target flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all sm:text-sm ${
             scopeTab === 'mine'
               ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-[0_4px_16px_rgba(124,58,237,0.45)]'
               : 'text-slate-600 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:text-white'
@@ -322,12 +323,13 @@ export function MyQuizzesView({
         <button
           type="button"
           role="tab"
+          data-radius="12"
           aria-selected={scopeTab === 'others'}
           onClick={() => {
             setScopeTab('others');
             setSubjectFilter('All');
           }}
-          className={`flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all sm:text-sm ${
+          className={`glow-target flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all sm:text-sm ${
             scopeTab === 'others'
               ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 text-white shadow-[0_4px_16px_rgba(6,182,212,0.4)]'
               : 'text-slate-600 hover:text-slate-900 dark:text-indigo-200/75 dark:hover:text-white'
@@ -385,8 +387,9 @@ export function MyQuizzesView({
               <button
                 key={subj}
                 type="button"
+                data-radius="12"
                 onClick={() => setSubjectFilter(subj)}
-                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+                className={`glow-target rounded-xl px-3 py-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   subjectFilter === subj
                     ? 'btn-selected-red-glow'
                     : 'border border-slate-200 bg-white text-slate-600 hover:border-rose-400/50 dark:border-purple-500/25 dark:bg-[#141038] dark:text-indigo-200/80 dark:hover:text-white'
@@ -421,7 +424,8 @@ export function MyQuizzesView({
             return (
               <article
                 key={quiz.id}
-                className="glass-card group flex flex-col justify-between rounded-2xl p-4 transition-all hover:border-purple-400/60"
+                data-radius="16"
+                className="glow-target glass-card group flex flex-col justify-between rounded-2xl p-4 transition-all hover:border-purple-400/60"
               >
                 <div>
                   {isEditing ? (
