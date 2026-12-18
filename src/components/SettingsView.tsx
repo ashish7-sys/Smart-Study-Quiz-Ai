@@ -37,6 +37,8 @@ import {
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
 import { LearnAboutModal } from './LearnAboutModal';
+import { UpdateHistoryFooterButton } from './UpdateHistoryFooterButton';
+import { getActiveLocalWebBundleVersion } from '../services/otaWebUpdater';
 import {
   DEFAULT_NEON_WAVE_SETTINGS,
   type NeonWaveSettings,
@@ -66,6 +68,8 @@ interface SettingsViewProps {
   onCheckForUpdates: () => Promise<void>;
   neonWaveSettings?: NeonWaveSettings;
   onUpdateNeonWaveSettings?: (patch: Partial<NeonWaveSettings>) => void;
+  currentOtaVersion?: string;
+  onManualCheckUpdates?: () => Promise<{ foundUpdate?: boolean; message?: string } | void>;
 }
 
 export function SettingsView({
@@ -88,7 +92,15 @@ export function SettingsView({
   onCheckForUpdates,
   neonWaveSettings = DEFAULT_NEON_WAVE_SETTINGS,
   onUpdateNeonWaveSettings,
+  currentOtaVersion,
+  onManualCheckUpdates,
 }: SettingsViewProps) {
+  const activeOtaVer = currentOtaVersion ?? getActiveLocalWebBundleVersion();
+  const handleRecheckAll =
+    onManualCheckUpdates ??
+    (async () => {
+      await onCheckForUpdates();
+    });
   const isNative = isNativeHinataAssistantAvailable();
   const initialParsed = parseProfileClassAndBoard(stats?.studentClass);
   const [nameInput, setNameInput] = useState(
@@ -1219,6 +1231,12 @@ export function SettingsView({
           </button>
         </section>
       </div>
+
+      <UpdateHistoryFooterButton
+        currentApkVersion={appVersionName}
+        currentOtaVersion={activeOtaVer}
+        onManualCheckUpdates={handleRecheckAll}
+      />
 
       <LearnAboutModal open={showLearnModal} onClose={() => setShowLearnModal(false)} />
     </div>

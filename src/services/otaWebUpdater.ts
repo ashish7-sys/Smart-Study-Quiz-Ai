@@ -21,6 +21,7 @@ import {
   getInstalledAppVersion,
   isNativeAndroidUpdaterAvailable,
 } from './appUpdater';
+import { recordAppUpdate } from '../utils/updateHistoryStore';
 
 export {
   evaluateOtaEligibility,
@@ -218,6 +219,15 @@ export async function checkAndApplyOtaWebUpdate(): Promise<OtaUpdateResult> {
         window.localStorage.setItem(OTA_ACTIVE_WEB_BUNDLE_STORAGE_KEY, decision.targetVersion);
       } catch {
         // ignore storage quota errors
+      }
+      try {
+        recordAppUpdate({
+          type: 'OTA',
+          version: decision.targetVersion,
+          notes: 'OTA Web Bundle applied',
+        });
+      } catch {
+        // non-blocking
       }
       return {
         status: 'applied_background',

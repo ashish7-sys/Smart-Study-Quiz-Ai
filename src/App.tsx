@@ -229,9 +229,15 @@ import {
   type AppUpdateReleaseInfo,
 } from './services/appUpdater';
 import {
+  checkAndApplyOtaWebUpdate,
+  getActiveLocalWebBundleVersion,
   reloadAppliedOtaBundleNow,
   scheduleStartupOtaWebUpdate,
 } from './services/otaWebUpdater';
+import {
+  getUpdateHistory,
+  recordAppUpdate,
+} from './utils/updateHistoryStore';
 
 const PROFILE_ONBOARDED_PREFIX = 'studyquiz_profile_onboarded_';
 const TOOLTIP_DISMISSED_KEY = 'studyquiz_finder_tooltip_dismissed';
@@ -1208,6 +1214,109 @@ function StudyQuizMainApp() {
       document.removeEventListener('visibilitychange', onForeground);
       window.removeEventListener('online', onOnline);
     };
+  }, [pushNotification]);
+
+  // Ensure current APK and active OTA versions are recorded in update history
+  useEffect(() => {
+    try {
+      const activeOta = getActiveLocalWebBundleVersion();
+      const currentHistory = getUpdateHistory(installedVersionName, activeOta);
+      const hasApk = currentHistory.some(
+        (item) => item.type === 'APK' && item.version === installedVersionName
+      );
+      if (!hasApk) {
+        recordAppUpdate({
+          type: 'APK',
+          version: installedVersionName,
+          notes: 'Base Android APK installed',
+        });
+      }
+      const hasOta = currentHistory.some(
+        (item) => item.type === 'OTA' && item.version === activeOta
+      );
+      if (!hasOta && activeOta) {
+        recordAppUpdate({
+          type: 'OTA',
+          version: activeOta,
+          notes: 'Active web bundle',
+        });
+      }
+    } catch {
+      // non-blocking
+    }
+  }, [installedVersionName]);
+
+  const handleManualCheckUpdatesAll = useCallback(async () => {
+    setCheckingForUpdate(true);
+    setUpdateStatusMessage(null);
+    try {
+      let otaUpdated = false;
+      let otaVer = '';
+      try {
+        const otaRes = await checkAndApplyOtaWebUpdate();
+        if (otaRes.status === 'applied_background' && otaRes.newVersion) {
+          otaUpdated = true;
+          otaVer = otaRes.newVersion;
+          setOtaReadyVersion(otaRes.newVersion);
+        }
+      } catch {
+        // Continue to native APK check
+      }
+
+      const res = await checkForAppUpdate();
+      setInstalledVersionName(res.installed.versionName);
+
+      if (otaUpdated) {
+        return {
+          foundUpdate: true,
+          message: `OTA Update v${otaVer} downloaded and applied!`,
+        };
+      }
+
+      if (res.offline) {
+        setUpdateStatusMessage(
+          'Could not reach update server right now. Check your internet connection and try again.'
+        );
+        return {
+          foundUpdate: false,
+          message: 'Could not reach update server. Check connection.',
+        };
+      } else if (res.updateAvailable && res.latest) {
+        setAvailableUpdate(res.latest);
+        setUpdateModalOpen(true);
+        setUpdateStatusMessage(`New version v${res.latest.versionName} is ready to install!`);
+        window.localStorage.setItem(LAST_UPDATE_NOTIF_VER_KEY, res.latest.versionName);
+        pushNotification(
+          `App Update Available · v${res.latest.versionName}`,
+          'Tap to download and install the latest StudyQuiz AI update.',
+          {
+            isUpdateAlert: true,
+            category: 'update',
+            sendSystemAlert: true,
+            dedupKey: `update-${res.latest.versionName}`,
+          }
+        );
+        return {
+          foundUpdate: true,
+          message: `New APK update v${res.latest.versionName} is available!`,
+        };
+      } else {
+        const activeOta = getActiveLocalWebBundleVersion();
+        setUpdateStatusMessage(`You are on the latest version (v${res.installed.versionName}).`);
+        return {
+          foundUpdate: false,
+          message: `App is up to date (v${res.installed.versionName} • OTA v${activeOta})`,
+        };
+      }
+    } catch {
+      setUpdateStatusMessage('Unable to check for updates right now. Please try again later.');
+      return {
+        foundUpdate: false,
+        message: 'Could not reach update server',
+      };
+    } finally {
+      setCheckingForUpdate(false);
+    }
   }, [pushNotification]);
 
   const handleManualCheckForUpdates = useCallback(async () => {
@@ -5003,6 +5112,8 @@ function StudyQuizMainApp() {
               checkingForUpdate={checkingForUpdate}
               updateStatusMessage={updateStatusMessage}
               onCheckForUpdates={handleManualCheckForUpdates}
+              currentOtaVersion={getActiveLocalWebBundleVersion()}
+              onManualCheckUpdates={handleManualCheckUpdatesAll}
               neonWaveSettings={neonWaveSettings}
               onUpdateNeonWaveSettings={updateNeonWaveSettings}
             />
