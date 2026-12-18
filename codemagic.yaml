@@ -20,6 +20,7 @@ workflows:
         - pattern: main
           include: true
           source: true
+    when:
       changeset:
         includes:
           - src/**
@@ -96,6 +97,7 @@ workflows:
         - pattern: main
           include: true
           source: true
+    when:
       changeset:
         includes:
           - android-native/**
@@ -139,6 +141,9 @@ workflows:
           for f in \
             android/app/src/main/java/com/studyquiz/ai/MainActivity.java \
             android/app/src/main/java/com/studyquiz/ai/AppUpdaterPlugin.java \
+            android/app/src/main/java/com/studyquiz/ai/FileExporterPlugin.java \
+            android/app/src/main/java/com/studyquiz/ai/FloatingOverlayPlugin.java \
+            android/app/src/main/java/com/studyquiz/ai/FloatingOverlayService.java \
             android/app/src/main/java/com/studyquiz/ai/HinataAssistActivity.java \
             android/app/src/main/java/com/studyquiz/ai/HinataAssistantPlugin.java \
             android/app/src/main/java/com/studyquiz/ai/HinataAssistantService.java \
@@ -150,6 +155,7 @@ workflows:
             android/app/src/main/res/values/hinata_assist_styles.xml \
             android/app/src/main/res/xml/assist_service.xml \
             android/app/src/main/res/xml/recognition_service.xml \
+            android/app/src/main/res/xml/network_security_config.xml \
             android/app/src/main/res/xml/file_paths.xml; do
             if [ ! -f "$f" ]; then
               echo "ERROR: Missing required native Android file after setup: $f"

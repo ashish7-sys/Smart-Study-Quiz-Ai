@@ -112,47 +112,33 @@ test('All 7 section pedagogical blueprints exist, are distinct, and include glob
   assert.equal(uniqueBlueprints.size, LEARNING_SECTIONS_ORDER.length);
 });
 
-test('SUBJECTS_TASK_MODEL_CONFIG does not use Flash Lite as primary for deep content', () => {
+test('SUBJECTS_TASK_MODEL_CONFIG leads with high-quota Flash-Lite and preserves full fallback waterfall', () => {
   assert.deepEqual([...SUBJECTS_CONTENT_MODEL_PRIORITY], [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
     'gemini-4-hydrogen',
     'gemini-3.6-flash',
-    'gemini-3.5-flash-lite',
   ]);
 
-  // Deep content roles must NOT have flash-lite as primary
-  assert.notEqual(
-    SUBJECTS_TASK_MODEL_CONFIG.MODEL_A_RESEARCH_SYLLABUS.primaryModelId,
-    'gemini-3.5-flash-lite'
-  );
-  assert.notEqual(
-    SUBJECTS_TASK_MODEL_CONFIG.MODEL_B_EDUCATIONAL_CONTENT.primaryModelId,
-    'gemini-3.5-flash-lite'
-  );
-  assert.notEqual(
-    SUBJECTS_TASK_MODEL_CONFIG.MODEL_C_STRUCTURED_EXTRACTION.primaryModelId,
-    'gemini-3.5-flash-lite'
-  );
-  assert.notEqual(
-    SUBJECTS_TASK_MODEL_CONFIG.MODEL_D_QUESTION_GENERATION.primaryModelId,
-    'gemini-3.5-flash-lite'
-  );
-  assert.notEqual(
-    SUBJECTS_TASK_MODEL_CONFIG.MODEL_E_INDEPENDENT_VERIFICATION.primaryModelId,
-    'gemini-3.5-flash-lite'
-  );
+  for (const assignment of Object.values(SUBJECTS_TASK_MODEL_CONFIG)) {
+    assert.ok(assignment.primaryModelId.length > 0);
+    assert.ok(assignment.fallbackModelIds.includes('gemini-3.8-flash'));
+    assert.ok(assignment.fallbackModelIds.includes('gemini-4-hydrogen'));
+    assert.ok(assignment.fallbackModelIds.includes('gemini-3.6-flash'));
+  }
 
   assert.equal(
     SUBJECTS_TASK_MODEL_CONFIG.MODEL_B_EDUCATIONAL_CONTENT.primaryModelId,
-    'gemini-4-hydrogen'
+    'gemini-3.5-flash-lite'
   );
   assert.equal(
     SUBJECTS_TASK_MODEL_CONFIG.MODEL_C_STRUCTURED_EXTRACTION.primaryModelId,
-    'gemini-3.8-flash'
+    'gemini-3.1-flash-lite'
   );
   assert.equal(
     SUBJECTS_TASK_MODEL_CONFIG.MODEL_D_QUESTION_GENERATION.primaryModelId,
-    'gemini-3.8-flash'
+    'gemini-3.5-flash-lite'
   );
 });
 

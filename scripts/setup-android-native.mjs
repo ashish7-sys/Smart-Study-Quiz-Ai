@@ -190,7 +190,7 @@ if (!xml.includes('android:networkSecurityConfig=')) {
 }
 
 // Ensure soft keyboard resizes WebView instead of overlapping inputs (AUD-007)
-if (!xml.includes('android:windowSoftInputMode=')) {
+if (!/<activity[^>]*MainActivity[^>]*android:windowSoftInputMode=/.test(xml)) {
   xml = xml.replace(
     /<activity([^>]*android:name="[^"]*MainActivity"[^>]*)>/,
     '<activity$1 android:windowSoftInputMode="adjustResize">'
@@ -282,8 +282,16 @@ const googleAuthIntentFilter = `            <intent-filter>
                 <data android:scheme="com.studyquiz.ai" android:host="google-auth" />
             </intent-filter>`;
 
+const injectIntoMainActivity = (manifestXml, block) => {
+  const mainActivityEndRe = /(<activity[^>]*android:name="[^"]*MainActivity"[\s\S]*?)<\/activity>/;
+  if (mainActivityEndRe.test(manifestXml)) {
+    return manifestXml.replace(mainActivityEndRe, `$1${block}\n        </activity>`);
+  }
+  return manifestXml.replace('</activity>', `${block}\n        </activity>`);
+};
+
 if (!xml.includes('android:scheme="com.studyquiz.ai"')) {
-  xml = xml.replace('</activity>', `${googleAuthIntentFilter}\n        </activity>`);
+  xml = injectIntoMainActivity(xml, googleAuthIntentFilter);
 }
 
 const challengeCustomSchemeIntentFilter = `            <!-- StudyQuiz AI Friend Challenge Custom Deep Link (studyquiz://challenge/<CODE>) -->
@@ -295,7 +303,7 @@ const challengeCustomSchemeIntentFilter = `            <!-- StudyQuiz AI Friend 
             </intent-filter>`;
 
 if (!xml.includes('android:scheme="studyquiz"')) {
-  xml = xml.replace('</activity>', `${challengeCustomSchemeIntentFilter}\n        </activity>`);
+  xml = injectIntoMainActivity(xml, challengeCustomSchemeIntentFilter);
 }
 
 const challengeHttpsIntentFilter = `            <!-- StudyQuiz AI Friend Challenge HTTPS Deep Links (/challenge/<CODE>) -->
@@ -314,7 +322,7 @@ const challengeHttpsIntentFilter = `            <!-- StudyQuiz AI Friend Challen
             </intent-filter>`;
 
 if (!xml.includes('android:pathPrefix="/challenge"')) {
-  xml = xml.replace('</activity>', `${challengeHttpsIntentFilter}\n        </activity>`);
+  xml = injectIntoMainActivity(xml, challengeHttpsIntentFilter);
 }
 
 fs.writeFileSync(manifestPath, xml, 'utf8');

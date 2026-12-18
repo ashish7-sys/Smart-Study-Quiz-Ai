@@ -56,25 +56,94 @@ if (!fs.existsSync(versionJsonPath)) {
   process.exit(1);
 }
 
+const githubRepo = (process.env.GITHUB_REPO || 'ashish7-sys/Smart-Study-Quiz-Ai').trim();
+
+async function fetchLatestReleaseMeta() {
+  if (!isCiEnvironment || process.env.SKIP_GITHUB_SYNC === 'true') return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GH_PAT || '').trim();
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'StudyQuizAI-Version-Bump',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const tagVer = String(data?.tag_name || '').replace(/^v/i, '').trim();
+    const body = String(data?.body || '');
+    const nativeMatch = body.match(/(?:nativeVersionCode|versionCode):\s*(\d+)/i);
+    const webBundleMatch = body.match(/webBundleVersion:\s*([0-9A-Za-z._-]+)/i);
+    const remoteCode = nativeMatch ? Number.parseInt(nativeMatch[1], 10) : 0;
+    const remoteWebBundle = webBundleMatch ? webBundleMatch[1].trim() : '';
+    const remoteBundleBuild = remoteWebBundle.includes('-')
+      ? Number.parseInt(remoteWebBundle.split('-').pop().replace(/[^0-9]/g, ''), 10) || 0
+      : 0;
+    return {
+      tagVer,
+      remoteCode: Number.isFinite(remoteCode) ? remoteCode : 0,
+      remoteBundleBuild,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function compareSemverStr(a, b) {
+  const pa = a.split('.').map((n) => Number.parseInt(n.replace(/[^0-9]/g, ''), 10) || 0);
+  const pb = b.split('.').map((n) => Number.parseInt(n.replace(/[^0-9]/g, ''), 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+const remoteLatest = await fetchLatestReleaseMeta();
+
 const manifest = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
 const rawBase = String(manifest.versionName || '1.3.2').replace(/^v/i, '').trim();
-const parts = rawBase.split('.').map((p) => Number.parseInt(p.replace(/[^0-9]/g, ''), 10) || 0);
+const currentCode = Number(manifest.nativeVersionCode || manifest.versionCode) || 6;
+
+let nextVersionName = rawBase;
+let nextVersionCode = currentCode;
+let nextBundleBuild = buildNumber;
+
+if (remoteLatest?.tagVer && /\d+\.\d+/.test(remoteLatest.tagVer)) {
+  if (compareSemverStr(remoteLatest.tagVer, nextVersionName) > 0) {
+    nextVersionName = remoteLatest.tagVer;
+  }
+  if (remoteLatest.remoteCode > nextVersionCode) {
+    nextVersionCode = remoteLatest.remoteCode;
+  }
+}
+
+const parts = nextVersionName.split('.').map((p) => Number.parseInt(p.replace(/[^0-9]/g, ''), 10) || 0);
 const major = parts[0] ?? 1;
 const minor = parts[1] ?? 3;
 const basePatch = parts[2] ?? 2;
-
-const currentCode = Number(manifest.nativeVersionCode || manifest.versionCode) || 6;
-let nextVersionName = rawBase;
-let nextVersionCode = currentCode;
 
 if (!isOtaOnly) {
   // Full native APK release: strictly bump patch & native versionCode
   const nextPatch = Math.max(buildNumber, basePatch + 1);
   nextVersionName = `${major}.${minor}.${nextPatch}`;
-  nextVersionCode = Math.max(currentCode + 1, 100 + nextPatch);
+  nextVersionCode = Math.max(nextVersionCode + 1, 100 + nextPatch);
+} else if (
+  remoteLatest &&
+  remoteLatest.tagVer === nextVersionName &&
+  remoteLatest.remoteBundleBuild >= nextBundleBuild
+) {
+  nextBundleBuild = remoteLatest.remoteBundleBuild + 1;
 }
 
-const nextWebBundleVersion = `${nextVersionName}-${buildNumber}`;
+const nextWebBundleVersion = `${nextVersionName}-${nextBundleBuild}`;
 const todayIso = new Date().toISOString().slice(0, 10);
 
 let commitMsg = String(process.env.CM_COMMIT_MESSAGE || process.env.GIT_COMMIT_MESSAGE || '')
@@ -97,8 +166,6 @@ const nextNotes =
     ? [commitMsg, ...baseNotes].slice(0, 5)
     : baseNotes.slice(0, 5);
 
-const githubRepo = (process.env.GITHUB_REPO || 'ashish7-sys/Smart-Study-Quiz-Ai').trim();
-
 const updatedManifest = {
   ...manifest,
   versionName: nextVersionName,
@@ -106,10 +173,10 @@ const updatedManifest = {
   nativeVersionCode: nextVersionCode,
   webBundleVersion: nextWebBundleVersion,
   apkUrl: isOtaOnly
-    ? manifest.apkUrl || `https://github.com/${githubRepo}/releases/latest/download/StudyQuiz-AI-signed.apk`
+    ? `https://github.com/${githubRepo}/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`
     : `https://github.com/${githubRepo}/releases/download/v${nextVersionName}/StudyQuiz-AI-signed.apk`,
   releasePageUrl: isOtaOnly
-    ? manifest.releasePageUrl || `https://github.com/${githubRepo}/releases/latest`
+    ? `https://github.com/${githubRepo}/releases/tag/v${nextVersionName}`
     : `https://github.com/${githubRepo}/releases/tag/v${nextVersionName}`,
   publishedAt: todayIso,
   releaseNotes:
