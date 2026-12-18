@@ -511,7 +511,7 @@ export function QuizRunner({
     ];
 
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 py-6 pb-28 sm:px-6 lg:pb-16">
+      <div data-quiz-section="true" className="mx-auto w-full max-w-3xl px-4 py-6 pb-28 sm:px-6 lg:pb-16">
         <div className="mb-4 flex items-center justify-between gap-2">
           <button
             type="button"
@@ -1033,7 +1033,7 @@ export function QuizRunner({
   );
 
   return (
-    <div className="flex min-h-full flex-col bg-white dark:bg-slate-950">
+    <div data-quiz-section="true" className="flex min-h-full flex-col bg-white dark:bg-slate-950">
       {/* Top Sticky NTA / Board Exam Header */}
       <div className="sticky top-0 z-20 flex flex-col gap-2 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 sm:px-6 sm:py-2.5 dark:border-slate-800 dark:bg-slate-950/95">
         <div className="flex min-w-0 items-center justify-between gap-2 sm:justify-start sm:gap-3">

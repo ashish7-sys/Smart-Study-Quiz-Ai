@@ -44,3 +44,25 @@ test('awaitWithTimeout resolves promptly when loader settles or times out', asyn
   await awaitWithTimeout(never, 40);
   assert.ok(Date.now() - t0 >= 30);
 });
+
+test('createPreloadableLazy marks isLoaded true after load() completes without throwing', async () => {
+  let loadCalls = 0;
+  const mockComponent = () => null;
+  const preloadable = createTabPreloader({});
+  assert.ok(preloadable);
+
+  const { createPreloadableLazy } = await import('./tabPreloader');
+  const lazyEntry = createPreloadableLazy(async () => {
+    loadCalls += 1;
+    return { default: mockComponent };
+  });
+
+  assert.equal(lazyEntry.isLoaded(), false);
+  await lazyEntry.load();
+  assert.equal(lazyEntry.isLoaded(), true);
+  assert.equal(loadCalls, 1);
+
+  // Subsequent load() calls reuse the cached resolved module
+  await lazyEntry.load();
+  assert.equal(loadCalls, 1);
+});

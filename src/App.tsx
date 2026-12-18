@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
+import { generateInstantChatTitle } from './utils/chatHelpers';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { AlertCircle, Bell, BookOpen, Check, Cloud, Loader2, Menu, RefreshCw, X } from 'lucide-react';
 import type {
@@ -121,10 +122,13 @@ const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
   capture: 'cyan',
   video: 'cyan',
   chat: 'cyan',
+  subjects: 'cyan',
+  home: 'cyan',
   // Group 2 (Second 1/3): Solar Gold (#fbbf24 + #fb7185)
   analytics: 'gold',
   weak: 'gold',
   settings: 'gold',
+  quizzes: 'gold',
   // Group 3 (Final 1/3): Plasma Magenta (#e879f9 + #38bdf8)
   quiz: 'magenta',
   flashcards: 'magenta',
@@ -132,6 +136,7 @@ const QUANTUM_TAB_THEMES: Partial<Record<WorkspaceTab, QuantumThemeKey>> = {
 
 import {
   awaitWithTimeout,
+  createPreloadableLazy,
   createTabPreloader,
 } from './utils/tabPreloader';
 
@@ -155,30 +160,48 @@ const loadAiStudyChatView = () =>
 const loadSubjectsWorkspace = () =>
   import('./components/SubjectsWorkspace').then((m) => ({ default: m.SubjectsWorkspace }));
 
+const lazyStudyCaptureWorkspace = createPreloadableLazy(loadStudyCaptureWorkspace);
+const StudyCaptureWorkspace = lazyStudyCaptureWorkspace.Component;
+
+const lazyVideoLinkStudyView = createPreloadableLazy(loadVideoLinkStudyView);
+const VideoLinkStudyView = lazyVideoLinkStudyView.Component;
+
+const lazyQuizRunner = createPreloadableLazy(loadQuizRunner);
+const QuizRunner = lazyQuizRunner.Component;
+
+const lazyFlashcardsView = createPreloadableLazy(loadFlashcardsView);
+const FlashcardsView = lazyFlashcardsView.Component;
+
+const lazyWeakBankView = createPreloadableLazy(loadWeakBankView);
+const WeakBankView = lazyWeakBankView.Component;
+
+const lazyAnalyticsDashboard = createPreloadableLazy(loadAnalyticsDashboard);
+const AnalyticsDashboard = lazyAnalyticsDashboard.Component;
+
+const lazySettingsView = createPreloadableLazy(loadSettingsView);
+const SettingsView = lazySettingsView.Component;
+
+const lazyAiStudyChatView = createPreloadableLazy(loadAiStudyChatView);
+const AiStudyChatView = lazyAiStudyChatView.Component;
+
+const lazySubjectsWorkspace = createPreloadableLazy(loadSubjectsWorkspace);
+const SubjectsWorkspace = lazySubjectsWorkspace.Component;
+
 const { preloadTab } = createTabPreloader({
-  capture: loadStudyCaptureWorkspace,
-  video: loadVideoLinkStudyView,
-  quiz: loadQuizRunner,
-  flashcards: loadFlashcardsView,
-  weak: loadWeakBankView,
-  analytics: loadAnalyticsDashboard,
-  settings: loadSettingsView,
-  chat: loadAiStudyChatView,
-  subjects: loadSubjectsWorkspace,
+  capture: lazyStudyCaptureWorkspace.load,
+  video: lazyVideoLinkStudyView.load,
+  quiz: lazyQuizRunner.load,
+  flashcards: lazyFlashcardsView.load,
+  weak: lazyWeakBankView.load,
+  analytics: lazyAnalyticsDashboard.load,
+  settings: lazySettingsView.load,
+  chat: lazyAiStudyChatView.load,
+  subjects: lazySubjectsWorkspace.load,
 });
 
 const EmbeddedSmartboardOverlayHost = lazy(() =>
   import('./components/EmbeddedSmartboardOverlayHost')
 );
-const StudyCaptureWorkspace = lazy(loadStudyCaptureWorkspace);
-const VideoLinkStudyView = lazy(loadVideoLinkStudyView);
-const QuizRunner = lazy(loadQuizRunner);
-const FlashcardsView = lazy(loadFlashcardsView);
-const WeakBankView = lazy(loadWeakBankView);
-const AnalyticsDashboard = lazy(loadAnalyticsDashboard);
-const SettingsView = lazy(loadSettingsView);
-const AiStudyChatView = lazy(loadAiStudyChatView);
-const SubjectsWorkspace = lazy(loadSubjectsWorkspace);
 const AdminVaultModal = lazy(() =>
   import('./components/AdminVaultModal').then((m) => ({ default: m.AdminVaultModal }))
 );
@@ -426,11 +449,15 @@ function StudyQuizMainApp() {
     };
   }, [bootSplashGone]);
 
-  // Silent non-blocking backend warmup ping on app mount so Render/Cloud Run wakes before user opens Smartboard or AI Chat
+  // Silent non-blocking backend warmup + 8-min keepalive ping on app mount so backend stays warm without cold-start lag
   useEffect(() => {
     const apiBase = getActiveApiBaseUrl();
     const healthUrl = apiBase ? `${apiBase.replace(/\/+$/, '')}/api/health` : '/api/health';
     fetch(healthUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
+    const keepaliveId = window.setInterval(() => {
+      fetch(healthUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
+    }, 8 * 60 * 1000);
+    return () => window.clearInterval(keepaliveId);
   }, []);
 
   const triggerQuantumTransition = useCallback(
@@ -715,11 +742,13 @@ function StudyQuizMainApp() {
         .reverse()
         .find((m) => m.createdQuiz?.title)?.createdQuiz?.title;
       const resolvedAiTitle = latestAiTitle || existingSession?.aiTitle || quizSuggestedTitle;
+      const firstUserText = chatMessages.find((m) => m.role === 'user')?.text || '';
+      const instantFallbackTitle = firstUserText ? generateInstantChatTitle(firstUserText) : 'New Study Chat';
       const displayTitle =
         resolvedAiTitle ||
         (existingSession?.title && existingSession.title !== 'New Study Chat'
           ? existingSession.title
-          : 'New Study Chat');
+          : instantFallbackTitle);
 
       const nextSession: AiChatSession = {
         id: targetId,
@@ -906,9 +935,9 @@ function StudyQuizMainApp() {
         images: mappedImages,
         openWhiteboard: Boolean(openWhiteboard),
       });
-      setActiveTab('chat');
+      switchTab('chat');
     },
-    []
+    [switchTab]
   );
   openAiChatWithHandoffRef.current = handleOpenAiChatWithHandoff;
 
@@ -4237,6 +4266,7 @@ function StudyQuizMainApp() {
         key={quantumRunId}
         active={quantumActive}
         theme={quantumTheme}
+        phase={quantumPhase}
         durationMs={QUANTUM_DURATION_MS}
       />
       {firstLaunchPermsOpen && !isChallengeFlowActive && (
@@ -4415,12 +4445,12 @@ function StudyQuizMainApp() {
         isOpenMobile={mobileSidebarOpen}
         isCapturingLive={isCapturingScreen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
-        onGoHome={() => setActiveTab('home')}
+        onGoHome={() => switchTab('home')}
         onNewSession={handleNewSession}
         onSelectQuiz={handleSelectQuiz}
         onViewPerformance={(id) => setPerformanceQuizId(id)}
-        onOpenMyQuizzes={() => setActiveTab('quizzes')}
-        onOpenSubjects={() => setActiveTab('subjects')}
+        onOpenMyQuizzes={() => switchTab('quizzes')}
+        onOpenSubjects={() => switchTab('subjects')}
         onOpenAnalytics={() => switchTab('analytics')}
         onOpenWeakBank={() => switchTab('weak')}
         onOpenFlashcards={() => switchTab('flashcards')}
@@ -4450,7 +4480,7 @@ function StudyQuizMainApp() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('home')}
+              onClick={() => switchTab('home')}
               className="flex min-w-0 items-center gap-2 text-left"
             >
               <StudyQuizLogoMark className="h-8 w-8 shrink-0 lg:hidden" />
@@ -4469,7 +4499,7 @@ function StudyQuizMainApp() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('subjects')}
+              onClick={() => switchTab('subjects')}
               aria-label="Open Subjects learning library"
               className={`subjects-header-btn ml-0.5 inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-extrabold tracking-wider text-white uppercase sm:ml-1 sm:px-3.5 sm:py-2 sm:text-xs ${
                 activeTab === 'subjects' ? 'subjects-header-btn-active' : ''
@@ -4818,7 +4848,7 @@ function StudyQuizMainApp() {
                   .then((res) => setStats(res.stats))
                   .catch(() => {});
               }}
-              onBackHome={() => setActiveTab('home')}
+              onBackHome={() => switchTab('home')}
               onAskFromAi={(chapterCtx) => {
                 setActiveChapterContext(chapterCtx);
                 handleNewChatSession();
@@ -4848,7 +4878,7 @@ function StudyQuizMainApp() {
             />
           ) : activeTab === 'video' ? (
             <VideoLinkStudyView
-              onBackHome={() => setActiveTab('home')}
+              onBackHome={() => switchTab('home')}
               onOpenSettings={() => switchTab('settings')}
               onSolveVideoQuiz={(transientQuiz) => {
                 switchTab('quiz', () => {
@@ -4912,7 +4942,7 @@ function StudyQuizMainApp() {
                 );
               }}
               onOpenQuiz={handleSelectQuiz}
-              onBackHome={() => setActiveTab('home')}
+              onBackHome={() => switchTab('home')}
               onOpenServerSettings={() => switchTab('settings')}
             />
           ) : activeTab === 'quizzes' ? (
@@ -5090,8 +5120,8 @@ function StudyQuizMainApp() {
               setShowFinderTooltip(false);
               window.localStorage.setItem(TOOLTIP_DISMISSED_KEY, '1');
             }}
-            onSelectHome={() => setActiveTab('home')}
-            onSelectQuizzes={() => setActiveTab('quizzes')}
+            onSelectHome={() => switchTab('home')}
+            onSelectQuizzes={() => switchTab('quizzes')}
             onTriggerQuestionFinder={handleCentralPlusButton}
             onSelectWeakBank={() => switchTab('weak')}
             onSelectSettings={() => switchTab('settings')}

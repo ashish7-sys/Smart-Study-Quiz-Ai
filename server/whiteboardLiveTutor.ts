@@ -24,6 +24,7 @@ import { sanitizeInlineImage } from '../src/utils/whiteboardSync.ts';
 import { normalizeDiagramBox } from '../src/utils/diagramImageProcessor.ts';
 import {
   extractQuestionsViaLiveVision,
+  generateSmartboardStepsAndSolution,
   LIVE_ONE_SHOT_MODELS,
   LIVE_TUTOR_VOICE_MODELS,
 } from './liveOneShotHelper.ts';
@@ -757,28 +758,6 @@ function buildModelConfigForSmartboardJson(
   };
 }
 
-function parseDiagramCommandsList(rawList: unknown): WhiteboardDrawCommand[] {
-  if (!Array.isArray(rawList)) return [];
-  const out: WhiteboardDrawCommand[] = [];
-  for (const rawCmd of rawList.slice(0, 14)) {
-    if (!rawCmd || typeof rawCmd !== 'object') continue;
-    const obj = rawCmd as Record<string, unknown>;
-    const toolName = String(obj.tool || obj.type || '');
-    const toolArgs =
-      obj.args && typeof obj.args === 'object' ? (obj.args as Record<string, unknown>) : obj;
-    const normalized = normalizeToolCallToDrawCommand(toolName, toolArgs);
-    if (
-      normalized &&
-      (normalized.type === 'draw_triangle' ||
-        normalized.type === 'draw_shape' ||
-        normalized.type === 'write_text')
-    ) {
-      out.push(normalized);
-    }
-  }
-  return out;
-}
-
 function parseLiveBoardLinesList(rawList: unknown): WhiteboardLiveBoardLine[] {
   if (!Array.isArray(rawList)) return [];
   const out: WhiteboardLiveBoardLine[] = [];
@@ -967,253 +946,6 @@ async function inspectImageForLivePrompt(
   };
 }
 
-const SAVE_STEPS_AND_SOLUTION_TOOL: FunctionDeclaration = {
-  name: 'save_steps_and_solution',
-  description:
-    'Saves the complete, double-checked accurate Steps tab, Solution tab (full textbook/AI-chat answer), and Live Board reference lines, then immediately ends this session.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      subjectTag: { type: Type.STRING, description: 'Short subject label e.g. Physics, Maths, Chemistry' },
-      boardTitle: { type: Type.STRING, description: 'Short crisp topic title (max 60 chars)' },
-      highlightedQuestion: {
-        type: Type.STRING,
-        description: 'Exact question with 2-4 focus terms wrapped in {{gold:...}}, {{cyan:...}}, or {{pink:...}}',
-      },
-      fullExplanationIntro: { type: Type.STRING, description: 'Warm 1-sentence concept overview' },
-      steps: {
-        type: Type.ARRAY,
-        description: 'Clear numbered derivation steps strictly for the Steps tab',
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            stepNumber: { type: Type.NUMBER },
-            title: { type: Type.STRING },
-            formula: { type: Type.STRING },
-            explanation: { type: Type.STRING },
-            color: { type: Type.STRING },
-          },
-          required: ['stepNumber', 'title', 'formula', 'explanation'],
-        },
-      },
-      fullSolutionMarkdown: {
-        type: Type.STRING,
-        description:
-          'Complete direct textbook/board-exam written answer with clear headings, separated equations, and final conclusion/Hence Proved.',
-      },
-      finalAnswer: {
-        type: Type.STRING,
-        description: 'Verified crisp final answer with exact units/correct option(s).',
-      },
-      liveBoardLines: {
-        type: Type.ARRAY,
-        description: '6-12 natural notebook lines for fallback board display if Live Voice drops.',
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.STRING },
-            lineNumber: { type: Type.NUMBER },
-            kind: { type: Type.STRING },
-            text: { type: Type.STRING },
-          },
-          required: ['lineNumber', 'text'],
-        },
-      },
-    },
-    required: ['steps', 'fullSolutionMarkdown', 'finalAnswer'],
-  },
-};
-
-/**
- * Dedicated Engine 2 (PRIMARY): One-Shot Live API Session (UNLIMITED RPD) strictly for Steps & Solution!
- * Opens a fast Live session, receives verified structured Steps + Solution via `save_steps_and_solution`,
- * and IMMEDIATELY calls `session.close()` so zero session resources linger.
- */
-async function generateStepsAndSolutionViaOneShotLive(params: {
-  questionText: string;
-  userPrompt: string;
-  userInstruction?: string;
-  diagramDescription?: string;
-  images?: Array<{ data: string; mimeType: string }>;
-  profileLine?: string;
-}): Promise<{
-  subjectTag?: string;
-  boardTitle?: string;
-  highlightedQuestion?: string;
-  fullExplanationIntro?: string;
-  steps: WhiteboardPremadeStep[];
-  fullSolutionMarkdown: string;
-  finalAnswer: string;
-  liveBoardLines: WhiteboardLiveBoardLine[];
-} | null> {
-  const liveAi = getWhiteboardLiveClient();
-  const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
-
-  const sysInstruction = [
-    `You are an ultra-accurate Indian exam solver preparing the Steps and Solution tabs for StudyQuiz AI${
-      params.profileLine ? ` (${params.profileLine})` : ''
-    }.`,
-    'ACCURACY IS CRITICAL: Independently solve and double-check every formula, arithmetic calculation, sign (+/-), unit, series/parallel resistance, and MCQ option BEFORE calling save_steps_and_solution. NEVER give a wrong answer or skip calculations!',
-    'When a photo and/or VERIFIED QUESTION is provided alongside a STUDENT INSTRUCTION (e.g. "hindi me explain karo"), solve ONLY the actual question shown in the photo/question text while obeying the student’s language/style instruction!',
-    'IMMEDIATELY call the tool save_steps_and_solution(...) once with:',
-    '- steps: clean numbered steps (Step 1, Step 2, ...) with exact formula and 1-2 line explanation.',
-    '- fullSolutionMarkdown: complete direct textbook/AI-chat style answer with clear headings (e.g. Given / To Find / Proof / Conclusion or Hindi equivalents), separated equations, and verified final answer.',
-    '- finalAnswer: crisp verified final answer with exact units or correct option.',
-    '- liveBoardLines: 6 to 12 natural flowing derivation lines ending with the verified conclusion.',
-    'Match the requested explanation language cleanly. Do NOT wrap equations in $...$ dollars.',
-  ].join('\n');
-
-  const promptParts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
-  if (params.images && params.images.length > 0) {
-    for (const img of params.images.slice(0, 2)) {
-      promptParts.push({ inlineData: { data: img.data, mimeType: img.mimeType } });
-    }
-  }
-  const instructionText = String(params.userInstruction || '').trim();
-  promptParts.push({
-    text: [
-      params.questionText ? `VERIFIED QUESTION:\n${params.questionText}` : '',
-      instructionText
-        ? `STUDENT INSTRUCTION (Language / Style ONLY — NOT the question):\n${instructionText}`
-        : params.userPrompt && params.userPrompt !== params.questionText
-          ? `STUDENT INSTRUCTION:\n${params.userPrompt}`
-          : '',
-      params.diagramDescription ? `DIAGRAM DETAILS:\n${params.diagramDescription}` : '',
-      'Solve completely with 100% accuracy and IMMEDIATELY call save_steps_and_solution.',
-    ]
-      .filter(Boolean)
-      .join('\n\n'),
-  });
-
-  // Cap Live One-Shot attempts to top 2 healthy models with a 4.8s bound so REST fallback rescues quickly within ~3s
-  for (const modelName of getOrderedHealthyModels(WHITEBOARD_STEPS_LIVE_MODELS).slice(0, 2)) {
-    try {
-      const rawArgs = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
-        let settled = false;
-        let sessionRef: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
-
-        const finish = (val: Record<string, unknown> | null, err?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeoutId);
-          try {
-            sessionRef?.close();
-          } catch {
-            // ignore
-          }
-          if (err) reject(err);
-          else resolve(val);
-        };
-
-        const timeoutId = setTimeout(() => {
-          finish(null, new Error(`One-shot Live steps timeout on ${modelName}`));
-        }, 4_800);
-
-        liveAi.live
-          .connect({
-            model: modelName,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: 'Puck' },
-                },
-              },
-              systemInstruction: { parts: [{ text: sysInstruction }] },
-              tools: [{ functionDeclarations: [SAVE_STEPS_AND_SOLUTION_TOOL] }],
-            },
-            callbacks: {
-              onmessage: (msg: LiveServerMessage) => {
-                const calls = msg.toolCall?.functionCalls ?? [];
-                for (const call of calls) {
-                  if (call.name === 'save_steps_and_solution' && call.args) {
-                    finish(call.args as Record<string, unknown>);
-                    return;
-                  }
-                }
-              },
-              onerror: (err) => {
-                const errMsg = String((err as { message?: string })?.message || 'Live error');
-                console.warn(`[WhiteboardOneShotLive] error on ${modelName}: ${errMsg}`);
-                finish(null, new Error(errMsg));
-              },
-              onclose: (ev) => {
-                const code = (ev as { code?: number })?.code;
-                const reason = (ev as { reason?: string })?.reason || '';
-                const info = [code, reason].filter((v) => v !== undefined && v !== '').join(': ') || 'closed';
-                console.warn(`[WhiteboardOneShotLive] closed before tool call on ${modelName} (${info})`);
-                finish(null, new Error(`Live closed before tool call (${info})`));
-              },
-            },
-          })
-          .then((s) => {
-            if (settled) {
-              try {
-                s.close();
-              } catch {
-                // ignore
-              }
-              return;
-            }
-            sessionRef = s;
-            s.sendClientContent({
-              turns: [{ role: 'user', parts: promptParts }],
-              turnComplete: true,
-            });
-          })
-          .catch((err) => {
-            finish(null, err instanceof Error ? err : new Error(String(err)));
-          });
-      });
-
-      if (!rawArgs) continue;
-      const rawSteps = Array.isArray(rawArgs.steps) ? rawArgs.steps : [];
-      const steps: WhiteboardPremadeStep[] = rawSteps
-        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
-        .filter((s) => Boolean(s.formula || s.explanation))
-        .slice(0, 14)
-        .map((s, idx) => ({
-          stepNumber: Number(s.stepNumber) || idx + 1,
-          title: String(s.title || `Step ${idx + 1}`).slice(0, 100),
-          formula: String(s.formula || '').slice(0, 420),
-          explanation: typeof s.explanation === 'string' ? s.explanation.slice(0, 420) : '',
-          color: typeof s.color === 'string' ? s.color : palette[idx % palette.length],
-        }));
-
-      const fullSolutionMarkdown =
-        typeof rawArgs.fullSolutionMarkdown === 'string' ? rawArgs.fullSolutionMarkdown.trim() : '';
-      const finalAnswer =
-        typeof rawArgs.finalAnswer === 'string' ? rawArgs.finalAnswer.trim() : '';
-
-      if (steps.length === 0 && !fullSolutionMarkdown) continue;
-
-      return {
-        subjectTag: typeof rawArgs.subjectTag === 'string' ? rawArgs.subjectTag.trim().slice(0, 40) : undefined,
-        boardTitle: typeof rawArgs.boardTitle === 'string' ? rawArgs.boardTitle.trim().slice(0, 80) : undefined,
-        highlightedQuestion:
-          typeof rawArgs.highlightedQuestion === 'string'
-            ? rawArgs.highlightedQuestion.trim().slice(0, 2800)
-            : undefined,
-        fullExplanationIntro:
-          typeof rawArgs.fullExplanationIntro === 'string' ? rawArgs.fullExplanationIntro.trim() : '',
-        steps,
-        fullSolutionMarkdown:
-          fullSolutionMarkdown ||
-          steps.map((st) => `### Step ${st.stepNumber}: ${st.title}\n${st.formula}\n${st.explanation}`).join('\n\n'),
-        finalAnswer,
-        liveBoardLines: parseLiveBoardLinesList(rawArgs.liveBoardLines),
-      };
-    } catch (err) {
-      markSmartboardModelCooldownIfNeeded(modelName, err);
-      console.warn(
-        `[WhiteboardStepsOneShotLive] ${modelName} failed:`,
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-  }
-
-  return null;
-}
 
 export async function prepareWhiteboardSolution(params: {
   prompt: string;
@@ -1294,179 +1026,92 @@ export async function prepareWhiteboardSolution(params: {
 
   if (!cleanPrompt && !cleanUserInstruction && images.length === 0 && !effectiveQuestionText) return fallback;
 
-  // Step 2 (PRIMARY — UNLIMITED RPD): Dedicated One-Shot Live API Session strictly for Steps & Solution!
-  if (effectiveQuestionText || images.length > 0) {
-    const liveOneShot = await generateStepsAndSolutionViaOneShotLive({
-      questionText: effectiveQuestionText,
-      userPrompt: cleanPrompt,
-      userInstruction: cleanUserInstruction || (images.length > 0 && cleanPrompt !== effectiveQuestionText ? cleanPrompt : ''),
-      diagramDescription: ocrResult?.diagramDescription,
-      images: images.length > 0 ? images : undefined,
-      profileLine,
-    });
-    if (liveOneShot && (liveOneShot.steps.length > 0 || liveOneShot.fullSolutionMarkdown)) {
-      return {
-        ...fallback,
-        subjectTag: liveOneShot.subjectTag || fallback.subjectTag,
-        boardTitle: liveOneShot.boardTitle || fallback.boardTitle,
-        highlightedQuestion: liveOneShot.highlightedQuestion || fallback.highlightedQuestion,
-        fullExplanationIntro: liveOneShot.fullExplanationIntro || '',
-        steps: liveOneShot.steps,
-        fullSolutionMarkdown: liveOneShot.fullSolutionMarkdown,
-        finalAnswer: liveOneShot.finalAnswer,
-        liveBoardLines: liveOneShot.liveBoardLines,
-      };
-    }
-  }
-
-  // Step 3 (AUTOMATIC HIGH-LIMIT REST FALLBACK CHAIN): gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-3.6-flash -> gemini-4-hydrogen -> gemma-4
-  const ai = getWhiteboardTextClient();
-  const systemText = [
-    `You are preparing THREE distinct, crystal-clear views for StudyQuiz AI Smartboard${profileLine ? ` (${profileLine})` : ''}:`,
-    'ACCURACY CHECK: Independently verify every calculation, sign (+/-), unit, circuit value, and MCQ option before responding. Never substitute any example problem.',
-    '1) "steps": Structured numbered steps (Step 1, Step 2, Step 3...) strictly for the Steps tab.',
-    '2) "fullSolutionMarkdown": A COMPLETE, direct, natural textbook/AI-chat style answer strictly for the Solution tab — clear headings, separated equations, and final conclusion/Hence Proved.',
-    '3) "liveBoardLines": 7 to 14 COMPLETE, natural notebook-style worked lines written directly under "Answer :" ending with a "conclusion" line stating the exact verified Final Answer.',
-    'Return ONLY valid JSON matching this exact shape (no markdown code fence):',
-    '{',
-    '  "extractedQuestion": "COMPLETE verbatim question text from image/prompt — NEVER return a language note like hindi me explain karo as extractedQuestion.",',
-    '  "diagramDescription": "Accurate description of any diagram/figure/circuit/graph in the image (empty string if none).",',
-    '  "diagramBox": [ymin, xmin, ymax, xmax] (integers 0..1000 tightly enclosing ONLY the visual diagram/figure inside the attached image; null if none),',
-    '  "subjectTag": "Physics | Maths | Chemistry | Biology | Hindi | English | Science | General",',
-    '  "boardTitle": "Short topic title (max 60 chars)",',
-    '  "highlightedQuestion": "Same COMPLETE exact question with 2-4 key focus terms wrapped in {{gold:...}}, {{cyan:...}}, {{pink:...}}, or {{green:...}}",',
-    '  "needsDiagram": true or false,',
-    '  "diagramCommands": [ { "tool": "draw_triangle" | "draw_shape" | "write_text", "args": { ... } } ],',
-    '  "liveBoardLines": [',
-    '    { "id": "line-1", "lineNumber": 1, "kind": "text" | "equation" | "note" | "conclusion", "text": "Natural notebook line", "speakKeywords": ["keyword1", "keyword2"], "highlightStyle": "none" | "underline" | "circle", "highlightColor": "#fbbf24" }',
-    '  ],',
-    '  "steps": [',
-    '    { "stepNumber": 1, "title": "Short step label", "formula": "Exact math equation using \\\\frac{a}{b}, x^2, \\\\sqrt{...}, ×", "explanation": "Concise 1-2 line explanation", "color": "#38bdf8" }',
-    '  ],',
-    '  "fullExplanationIntro": "Warm 1-sentence concept overview",',
-    '  "fullSolutionMarkdown": "Complete natural AI/board-exam style answer with clear headings, separated equation lines, explicit option-by-option check if MCQ, and final conclusion/Hence Proved",',
-    '  "finalAnswer": "Crisp verified final answer with exact correct option(s)/units"',
-    '}',
-    'RULES: Obey any STUDENT INSTRUCTION for explanation language/style faithfully while solving ONLY the actual question. NEVER wrap equations in $...$ or $$...$$ markdown dollars inside JSON strings. If an image is attached, set "diagramCommands": [].',
-  ].join('\n');
-
-  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
-  for (const img of images) {
-    parts.push({
-      inlineData: {
-        data: img.data,
-        mimeType: img.mimeType,
-      },
-    });
-  }
+  // Step 2 (STRICT UNLIMITED-RPM LIVE API ONLY): Zero text RPM consumption for Steps & Solution!
   const effectiveInstruction =
     cleanUserInstruction || (images.length > 0 && cleanPrompt !== effectiveQuestionText ? cleanPrompt : '');
-  parts.push({
-    text: effectiveQuestionText
-      ? [
-          `QUESTION:\n${effectiveQuestionText}`,
-          ocrResult?.diagramDescription ? `DIAGRAM DETAILS:\n${ocrResult.diagramDescription}` : '',
-          effectiveInstruction ? `STUDENT INSTRUCTION (Language/Style preference ONLY):\n${effectiveInstruction}` : '',
-          'Solve completely and return the JSON with steps, fullSolutionMarkdown, liveBoardLines, and finalAnswer.',
-        ]
-          .filter(Boolean)
-          .join('\n\n')
-      : [
-          'Carefully read the COMPLETE verbatim question, subjectTag, all numbers/symbols, ALL MCQ options (A, B, C, D), and locate the exact diagramBox [ymin, xmin, ymax, xmax] (0..1000) of any figure in the attached image, then solve it completely and return the JSON.',
-          effectiveInstruction ? `STUDENT INSTRUCTION (Language/Style preference ONLY — NOT the question): ${effectiveInstruction}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-  });
+  const detectedLanguage = /[\u0900-\u097F]/.test(`${effectiveQuestionText} ${effectiveInstruction}`)
+    ? 'Hindi Devanagari'
+    : /\b(hindi|hinglish|samjhao|batao|karo)\b/i.test(effectiveInstruction)
+      ? 'Hinglish'
+      : 'English';
 
-  for (const model of getOrderedHealthyModels(PREPARE_SOLUTION_MODELS)) {
-    // Gemma models are text-only if images are attached without OCR text
-    if (/^gemma-/i.test(model) && images.length > 0 && !effectiveQuestionText) continue;
-    const modelParts =
-      /^gemma-/i.test(model)
-        ? parts.filter((p): p is { text: string } => 'text' in p)
-        : parts;
-    try {
-      const resp = await ai.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts: modelParts }],
-        config: buildModelConfigForSmartboardJson(model, systemText, images.length > 0) as never,
-      });
-      const rawText = (resp.text || '').trim();
-      if (!rawText) continue;
-      const parsed = safeParseSmartboardJson<
-        Partial<WhiteboardPreparedSolution> & {
-          diagramBox?: unknown;
-          diagramCommands?: unknown;
-          liveBoardLines?: unknown;
-        }
-      >(rawText);
-      if (!parsed) continue;
-      const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
-      const steps: WhiteboardPremadeStep[] = Array.isArray(parsed.steps)
-        ? parsed.steps
-            .filter((s) => s && (s.formula || s.explanation))
-            .slice(0, 14)
-            .map((s, idx) => ({
-              stepNumber: Number(s.stepNumber) || idx + 1,
-              title: String(s.title || `Step ${idx + 1}`).slice(0, 100),
-              formula: String(s.formula || '').slice(0, 420),
-              explanation: typeof s.explanation === 'string' ? s.explanation.slice(0, 420) : '',
-              color: typeof s.color === 'string' ? s.color : palette[idx % palette.length],
-            }))
-        : [];
+  try {
+    const palette = ['#38bdf8', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c'];
+    const liveResult = await generateSmartboardStepsAndSolution({
+      question: effectiveQuestionText || cleanPrompt,
+      images: images.length > 0 ? images : undefined,
+      language: detectedLanguage,
+      userInstruction: effectiveInstruction,
+      diagramDescription: ocrResult?.diagramDescription,
+      profileLine,
+    });
 
-      const extractedQuestion = (
-        typeof parsed.extractedQuestion === 'string' && parsed.extractedQuestion.trim()
-          ? parsed.extractedQuestion.trim()
-          : fallback.extractedQuestion || cleanPrompt
-      ).slice(0, 2800);
+    const mappedSteps: WhiteboardPremadeStep[] = liveResult.steps.slice(0, 14).map((st, idx) => ({
+      stepNumber: st.stepNumber || idx + 1,
+      title: st.title.slice(0, 100),
+      formula: String(st.formula || '').slice(0, 420),
+      explanation: st.explanation.slice(0, 420),
+      color: palette[idx % palette.length],
+    }));
 
-      const diagramBox =
-        ocrResult?.diagramBox ?? (images.length > 0 ? normalizeDiagramBox(parsed.diagramBox) : null);
-
-      return {
-        extractedQuestion,
-        diagramDescription:
-          (typeof parsed.diagramDescription === 'string' ? parsed.diagramDescription.trim() : '') ||
-          fallback.diagramDescription,
-        diagramBox,
-        subjectTag:
-          typeof parsed.subjectTag === 'string' && parsed.subjectTag.trim()
-            ? parsed.subjectTag.trim().slice(0, 40)
-            : fallback.subjectTag,
-        highlightedQuestion: (
-          typeof parsed.highlightedQuestion === 'string' && parsed.highlightedQuestion.trim()
-            ? parsed.highlightedQuestion.trim()
-            : fallback.highlightedQuestion || extractedQuestion
-        ).slice(0, 2800),
-        boardTitle:
-          typeof parsed.boardTitle === 'string' && parsed.boardTitle.trim()
-            ? parsed.boardTitle.trim().slice(0, 80)
-            : fallback.boardTitle,
-        needsDiagram: Boolean(
-          (typeof parsed.needsDiagram === 'boolean' ? parsed.needsDiagram : fallback.needsDiagram) ||
-            diagramBox
-        ),
-        diagramCommands: images.length > 0 ? [] : parseDiagramCommandsList(parsed.diagramCommands),
-        liveBoardLines: parseLiveBoardLinesList(parsed.liveBoardLines),
-        steps,
-        fullExplanationIntro:
-          typeof parsed.fullExplanationIntro === 'string' ? parsed.fullExplanationIntro.trim() : '',
-        fullSolutionMarkdown:
-          typeof parsed.fullSolutionMarkdown === 'string' ? parsed.fullSolutionMarkdown.trim() : '',
-        finalAnswer: typeof parsed.finalAnswer === 'string' ? parsed.finalAnswer.trim() : '',
-      };
-    } catch (err) {
-      markSmartboardModelCooldownIfNeeded(model, err);
-      console.warn(
-        `[WhiteboardPrepareSolution] ${model} failed:`,
-        err instanceof Error ? err.message : String(err)
-      );
+    const liveBoardLines: WhiteboardLiveBoardLine[] = [];
+    let lineNo = 1;
+    for (const st of mappedSteps) {
+      if (st.formula) {
+        liveBoardLines.push({
+          id: `line-${lineNo}`,
+          lineNumber: lineNo,
+          kind: 'equation',
+          text: st.formula,
+          color: st.color,
+        });
+        lineNo += 1;
+      }
+      if (st.explanation) {
+        liveBoardLines.push({
+          id: `line-${lineNo}`,
+          lineNumber: lineNo,
+          kind: 'text',
+          text: st.explanation,
+        });
+        lineNo += 1;
+      }
     }
-  }
+    if (liveResult.verifiedAnswer) {
+      liveBoardLines.push({
+        id: `line-${lineNo}`,
+        lineNumber: lineNo,
+        kind: 'conclusion',
+        text: liveResult.verifiedAnswer,
+        color: '#34d399',
+        highlightStyle: 'underline',
+        highlightColor: '#34d399',
+      });
+    }
 
-  return fallback;
+    const fullSolutionMarkdown =
+      liveResult.fullSolutionMarkdown ||
+      mappedSteps
+        .map((st) => `### Step ${st.stepNumber}: ${st.title}\n${st.formula ? `${st.formula}\n` : ''}${st.explanation}`)
+        .join('\n\n');
+
+    return {
+      ...fallback,
+      subjectTag: liveResult.subjectTag || fallback.subjectTag,
+      boardTitle: liveResult.boardTitle || fallback.boardTitle,
+      steps: mappedSteps,
+      fullExplanationIntro: '',
+      fullSolutionMarkdown,
+      finalAnswer: liveResult.verifiedAnswer,
+      liveBoardLines,
+    };
+  } catch (liveErr) {
+    console.warn(
+      '[WhiteboardPrepareSolution] Unlimited-RPM Live API failed without touching text RPM quota:',
+      liveErr instanceof Error ? liveErr.message : String(liveErr)
+    );
+    return fallback;
+  }
 }
 
 /**

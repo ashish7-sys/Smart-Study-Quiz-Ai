@@ -1,17 +1,10 @@
-import { ThinkingLevel, type GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 import type { ChapterAiContext } from '../src/types.ts';
 import { buildStructuredMultiTurnContents, getGeminiClient } from './gemini.ts';
+import { FAST_CHAT_MODELS, trimChatHistory } from './fastModelRouter.ts';
 
 export const FAST_STREAM_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
-export const FAST_STREAM_FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-4-hydrogen',
-  'gemma-4-31b-it',
-  'gemma-4-26b-a4b-it',
-] as const;
+export const FAST_STREAM_FALLBACK_MODELS = FAST_CHAT_MODELS;
 
 export const DEEP_VISION_STREAM_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
@@ -204,6 +197,25 @@ const DEEP_VISION_INSPECTION_DIRECTIVE = [
   '- Show clear, complete, step-by-step reasoning referencing the exact values/labels visible in the image.',
 ].join('\n');
 
+const FAST_STREAM_MODEL_TIMEOUT_MS = 10_000;
+
+function withStreamTimeout<T>(promise: Promise<T>, ms: number, model: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Stream timeout after ${ms}ms on ${model}`));
+    }, ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 export function buildGeminiStreamContents(
   messages: StreamChatMessage[],
   images: StreamChatImage[] = [],
@@ -215,7 +227,7 @@ export function buildGeminiStreamContents(
     label: img.label,
   }));
   return buildStructuredMultiTurnContents(
-    messages.slice(-14),
+    trimChatHistory(messages, 8),
     normalizedImages,
     extractedImageContext
   );
@@ -224,7 +236,7 @@ export function buildGeminiStreamContents(
 function buildStreamModelConfig(
   model: string,
   systemInstruction: string,
-  hasVisualContext = false
+  _hasVisualContext = false
 ): Record<string, unknown> {
   const config: Record<string, unknown> = {};
   if (systemInstruction.trim()) {
@@ -233,18 +245,10 @@ function buildStreamModelConfig(
   if (/^gemma-/i.test(model)) {
     return config;
   }
-  if (/^gemini-3\.\d+-flash-lite/i.test(model)) {
+  // Instant 0-thinking latency on 15-RPM fast Gemini models; falls back cleanly on 400 if a model rejects thinkingBudget
+  if (/^gemini-/i.test(model)) {
     config.thinkingConfig = {
-      thinkingLevel: hasVisualContext ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-    };
-  } else if (/^gemini-3/i.test(model)) {
-    // Non-lite Gemini 3.x Flash models (e.g. gemini-3.8-flash) reject ThinkingLevel.MINIMAL with 400
-    config.thinkingConfig = {
-      thinkingLevel: ThinkingLevel.LOW,
-    };
-  } else if (/^gemini-4-/i.test(model)) {
-    config.thinkingConfig = {
-      thinkingLevel: hasVisualContext ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      thinkingBudget: 0,
     };
   }
   return config;
@@ -261,8 +265,8 @@ function deriveQuickChatTitle(messages: StreamChatMessage[], fullText: string): 
 }
 
 /**
- * Streams a Gemini response chunk-by-chunk using `gemini-2.5-flash` with `thinkingBudget: 0`
- * for fast text queries and `thinkingBudget: 1536` + Deep Vision Inspection when images are present.
+ * Streams a Gemini response chunk-by-chunk using 15-RPM priority `FAST_CHAT_MODELS` (`gemini-3.5-flash-lite` first)
+ * with `thinkingBudget: 0`, 8-message trimmed history, 10s per-model timeout, and 0ms failover delay.
  */
 export async function streamFastStudyChat(input: StreamChatInput): Promise<StreamChatResult> {
   const ai = input.aiClient ?? getGeminiClient();
@@ -288,7 +292,7 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
     ? `${baseSystemInstruction}\n\n${DEEP_VISION_INSPECTION_DIRECTIVE}`
     : baseSystemInstruction;
 
-  const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 350;
+  const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 0;
   let lastError: unknown = null;
   const rawChain = hasVisualContext
     ? DEEP_VISION_STREAM_FALLBACK_MODELS
@@ -303,7 +307,7 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
   const modelChain = activeModels.length > 0 ? activeModels : [...rawChain];
 
   for (const model of modelChain) {
-    // On transient 503/network error retry once quickly; on 429 or 404 fail over IMMEDIATELY to the next working model!
+    // Retry at most once on transient error if injected custom backoff, otherwise fail over cleanly with 0ms delay
     const maxRetriesForModel = 1;
 
     for (let attempt = 0; attempt <= maxRetriesForModel; attempt += 1) {
@@ -318,20 +322,28 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
       try {
         let stream: AsyncIterable<{ text?: string }>;
         try {
-          stream = (await ai.models.generateContentStream({
-            model,
-            contents,
-            config: baseConfig,
-          })) as AsyncIterable<{ text?: string }>;
+          stream = (await withStreamTimeout(
+            ai.models.generateContentStream({
+              model,
+              contents,
+              config: baseConfig,
+            }),
+            FAST_STREAM_MODEL_TIMEOUT_MS,
+            model
+          )) as AsyncIterable<{ text?: string }>;
         } catch (err) {
           // If a model rejects thinkingConfig (400 invalid argument), retry cleanly without thinkingConfig
           if (baseConfig.thinkingConfig && isThinkingConfigUnsupportedError(err)) {
             const { thinkingConfig: _removed, ...cleanConfig } = baseConfig;
-            stream = (await ai.models.generateContentStream({
-              model,
-              contents,
-              config: cleanConfig,
-            })) as AsyncIterable<{ text?: string }>;
+            stream = (await withStreamTimeout(
+              ai.models.generateContentStream({
+                model,
+                contents,
+                config: cleanConfig,
+              }),
+              FAST_STREAM_MODEL_TIMEOUT_MS,
+              model
+            )) as AsyncIterable<{ text?: string }>;
           } else {
             throw err;
           }
@@ -379,23 +391,25 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
 
         if (isRateLimitError(err)) {
           if (useCooldowns) streamModelCooldownUntil.set(model, Date.now() + 60_000);
-          console.warn(`[GeminiStream] ${model} rate-limited (429), failing over immediately to next model.`);
+          console.warn(`[GeminiStream] ${model} rate-limited (429), failing over immediately in 0ms to next model.`);
           break;
         }
 
         if (isTransientNetworkError(err)) {
           if (attempt < maxRetriesForModel) {
-            const backoffMs = baseBackoff * Math.pow(2, attempt);
+            const backoffMs = baseBackoff > 0 ? baseBackoff * Math.pow(2, attempt) : 0;
             console.warn(
               `[GeminiStream] ${model} hit transient error (attempt ${attempt + 1}), retrying in ${backoffMs}ms...`
             );
-            await sleep(backoffMs, input.signal);
+            if (backoffMs > 0) {
+              await sleep(backoffMs, input.signal);
+            }
             continue;
           }
           if (useCooldowns) streamModelCooldownUntil.set(model, Date.now() + 45_000);
         }
 
-        // Switch to next fallback model
+        // Switch to next fallback model immediately
         console.warn(`[GeminiStream] Switching fallback after ${model} failed:`, err);
         break;
       }

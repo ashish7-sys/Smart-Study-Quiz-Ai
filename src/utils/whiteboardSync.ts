@@ -232,7 +232,7 @@ export function computeVoiceSyncedHighlights(params: {
 
   for (let i = 0; i < highlightCommands.length; i += 1) {
     const cmd = highlightCommands[i];
-    const tid = (cmd.targetId || '').trim().toLowerCase();
+    const tid = (cmd.targetId || cmd.label || '').trim().toLowerCase();
     if (!tid) continue;
 
     let targetLine = aliasToLine.get(tid);
@@ -240,6 +240,37 @@ export function computeVoiceSyncedHighlights(params: {
       const numMatch = tid.match(/(\d+)/);
       if (numMatch) {
         targetLine = aliasToLine.get(`line-${numMatch[1]}`) || aliasToLine.get(`step-${numMatch[1]}`);
+      }
+    }
+    if (!targetLine) {
+      const normTarget = normalizeForSpeechMatch(tid);
+      const targetTokens = extractMatchTokens(tid);
+      let bestMatch: LiveNotebookLine | undefined;
+      let bestMatchScore = 0;
+      for (const line of lines) {
+        const normLine = normalizeForSpeechMatch(line.text);
+        if (normTarget && normLine.includes(normTarget)) {
+          bestMatch = line;
+          bestMatchScore = 99;
+          break;
+        }
+        if (targetTokens.length > 0) {
+          let hits = 0;
+          for (const tok of targetTokens) {
+            if (normLine.includes(tok)) hits += 1;
+          }
+          if (hits > bestMatchScore) {
+            bestMatchScore = hits;
+            bestMatch = line;
+          }
+        }
+      }
+      if (bestMatch && bestMatchScore >= 1) {
+        targetLine = bestMatch;
+      } else {
+        targetLine =
+          [...lines].reverse().find((l) => l.kind === 'equation' || l.kind === 'conclusion') ||
+          lines[lines.length - 1];
       }
     }
     if (!targetLine) continue;

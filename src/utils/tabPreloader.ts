@@ -1,3 +1,4 @@
+import React from 'react';
 import type { WorkspaceTab } from '../types';
 
 export type TabLoaderFn = () => Promise<unknown>;
@@ -28,6 +29,53 @@ export function createTabPreloader(loaders: Partial<Record<WorkspaceTab, TabLoad
   };
 
   return { preloadTab, resetCacheForTests };
+}
+
+/**
+ * Wraps a dynamic component loader with a synchronous resolved cache so once
+ * `load()` settles during the portal transition, mounting `Component` never
+ * triggers React `<Suspense>` fallback spinners after the animation completes.
+ */
+export function createPreloadableLazy<P extends object>(
+  loader: () => Promise<{ default: React.ComponentType<P> }>
+) {
+  let Resolved: React.ComponentType<P> | null = null;
+  let pending: Promise<{ default: React.ComponentType<P> }> | null = null;
+
+  const loadModule = (): Promise<{ default: React.ComponentType<P> }> => {
+    if (Resolved) {
+      return Promise.resolve({ default: Resolved });
+    }
+    if (!pending) {
+      pending = loader()
+        .then((mod) => {
+          Resolved = mod.default;
+          return mod;
+        })
+        .catch((err) => {
+          pending = null;
+          throw err;
+        });
+    }
+    return pending;
+  };
+
+  const LazyInner = React.lazy(loadModule);
+
+  const Component: React.FC<P> = (props) => {
+    if (Resolved) {
+      return React.createElement(Resolved, props);
+    }
+    return React.createElement(LazyInner, props);
+  };
+
+  return {
+    load: async () => {
+      await loadModule();
+    },
+    Component,
+    isLoaded: () => Resolved !== null,
+  };
 }
 
 /**

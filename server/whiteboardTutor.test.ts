@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateWhiteboardAutoTrigger } from '../src/types/whiteboardTutor.ts';
-import { ThinkingLevel } from '@google/genai';
 import {
   WHITEBOARD_LIVE_MODELS,
   WHITEBOARD_STEPS_LIVE_MODELS,
@@ -29,14 +28,14 @@ import { isDeviceAssistantPopup } from '../src/utils/assistantMode.ts';
 test('Smartboard maintains separate dedicated Live Solution, One-Shot Steps Live, and Vision OCR fallback chains', () => {
   assert.deepEqual(WHITEBOARD_LIVE_MODELS, [
     'gemini-2.5-flash-native-audio-preview-12-2025',
-    'gemini-4-live',
     'gemini-3.8-live',
+    'gemini-4-live',
     'gemini-3.1-flash-live-preview',
   ]);
   assert.deepEqual(WHITEBOARD_STEPS_LIVE_MODELS, [
     'gemini-2.5-flash-native-audio-preview-12-2025',
-    'gemini-4-live',
     'gemini-3.8-live',
+    'gemini-4-live',
     'gemini-3.1-flash-live-preview',
   ]);
   assert.equal(WHITEBOARD_VISION_OCR_MODELS[0], 'gemini-3.5-flash-lite');
@@ -109,7 +108,7 @@ test('evaluateWhiteboardAutoTrigger escalates on repeated confusion / 2nd+ retry
   assert.equal(strongConfusion.reason, 'repeated_confusion');
 });
 
-test('streamFastStudyChat uses ThinkingLevel.LOW and Deep Vision directive when images are attached, and MINIMAL for text-only', async () => {
+test('streamFastStudyChat uses thinkingBudget: 0 and includes Deep Vision directive when images are attached', async () => {
   const capturedConfigs: Array<Record<string, unknown>> = [];
 
   const mockAi = {
@@ -124,7 +123,7 @@ test('streamFastStudyChat uses ThinkingLevel.LOW and Deep Vision directive when 
     },
   };
 
-  // 1. Text-only call -> ThinkingLevel.MINIMAL, no Deep Vision directive
+  // 1. Text-only call -> thinkingBudget: 0, no Deep Vision directive
   await streamFastStudyChat({
     messages: [{ role: 'user', text: 'Define acceleration' }],
     onChunk: () => {},
@@ -132,7 +131,7 @@ test('streamFastStudyChat uses ThinkingLevel.LOW and Deep Vision directive when 
     baseBackoffMs: 1,
   });
 
-  // 2. Image call -> ThinkingLevel.LOW, includes DEEP VISION INSPECTION DIRECTIVE
+  // 2. Image call -> thinkingBudget: 0, includes DEEP VISION INSPECTION DIRECTIVE
   await streamFastStudyChat({
     messages: [{ role: 'user', text: 'Solve this image question' }],
     images: [{ mimeType: 'image/jpeg', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB' }],
@@ -142,12 +141,12 @@ test('streamFastStudyChat uses ThinkingLevel.LOW and Deep Vision directive when 
   });
 
   assert.equal(capturedConfigs.length, 2);
-  assert.deepEqual(capturedConfigs[0].thinkingConfig, { thinkingLevel: ThinkingLevel.MINIMAL });
+  assert.deepEqual(capturedConfigs[0].thinkingConfig, { thinkingBudget: 0 });
   assert.equal(
     String(capturedConfigs[0].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
     false
   );
-  assert.deepEqual(capturedConfigs[1].thinkingConfig, { thinkingLevel: ThinkingLevel.LOW });
+  assert.deepEqual(capturedConfigs[1].thinkingConfig, { thinkingBudget: 0 });
   assert.equal(
     String(capturedConfigs[1].systemInstruction || '').includes('DEEP VISION INSPECTION DIRECTIVE'),
     true
@@ -564,7 +563,7 @@ test('Smartboard prompts and schemas contain zero hardcoded √2/√3 sample Q&A
   assert.ok(tutorSrc.includes('3-5'), 'Must require 3-5 progressive voice-synced highlights');
 });
 
-test('WhiteboardTutorModal uses shared remote WS resolver, health wake retries, and 1500ms drop retry', () => {
+test('WhiteboardTutorModal uses shared remote WS resolver, health wake retries, 1500ms drop retry, and REST live-lesson player on initial open', () => {
   const modalSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src', 'components', 'WhiteboardTutorModal.tsx'),
     'utf8'
@@ -574,6 +573,7 @@ test('WhiteboardTutorModal uses shared remote WS resolver, health wake retries, 
   assert.ok(modalSrc.includes('separateImagePromptInstruction'));
   assert.ok(modalSrc.includes('retryQueuedForThisWs'), 'Must guard against onerror + onclose double-retry race');
   assert.ok(modalSrc.includes('1500'), 'Must wait 1500ms before retrying an unexpected WebSocket drop');
+  assert.ok(modalSrc.includes('launchRestLiveLesson'), 'Must use REST /api/smartboard/live-lesson player on initial open');
 });
 
 

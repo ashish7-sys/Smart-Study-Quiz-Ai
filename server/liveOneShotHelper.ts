@@ -9,8 +9,8 @@ import {
 // Clean, verified Gemini Live API fallback order (1M TPM most stable Live model first)
 export const LIVE_TUTOR_VOICE_MODELS = [
   'gemini-2.5-flash-native-audio-preview-12-2025',
-  'gemini-4-live',
   'gemini-3.8-live',
+  'gemini-4-live',
   'gemini-3.1-flash-live-preview',
 ] as const;
 
@@ -54,6 +54,7 @@ export interface LiveToolCallOptions {
   toolDeclaration: FunctionDeclaration;
   models?: readonly string[];
   timeoutMs?: number;
+  retries?: number;
 }
 
 function normalizeLiveModelName(model: string): string {
@@ -76,6 +77,7 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
   const ai = getLiveV1BetaClient();
   const models = opts.models ?? LIVE_ONE_SHOT_MODELS;
   const timeoutMs = opts.timeoutMs ?? 12_000;
+  const maxRetries = Math.max(0, Math.min(2, opts.retries ?? 0));
   let lastError: unknown = null;
 
   const imageList: Array<{ data: string; mimeType: string }> = [];
@@ -97,9 +99,10 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
     }
   }
 
-  for (const rawModel of models) {
-    const model = normalizeLiveModelName(rawModel);
-    try {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    for (const rawModel of models) {
+      const model = normalizeLiveModelName(rawModel);
+      try {
       const data = await new Promise<T>((resolve, reject) => {
         let settled = false;
         let sessionRef: { close?: () => void } | null = null;
@@ -204,13 +207,16 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
       });
 
       return { data, modelUsed: model };
-    } catch (err) {
-      lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (/api_key_invalid|permission_denied|gemini_api_key/i.test(errMsg)) {
-        throw err;
+      } catch (err) {
+        lastError = err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (/api_key_invalid|permission_denied|gemini_api_key/i.test(errMsg)) {
+          throw err;
+        }
+        console.warn(
+          `[LiveOneShot] ${model} failed (attempt ${attempt + 1}/${maxRetries + 1}: ${errMsg}), trying next Live model...`
+        );
       }
-      console.warn(`[LiveOneShot] ${model} failed (${errMsg}), trying next Live model...`);
     }
   }
 
@@ -219,6 +225,8 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
 
 export interface OneShotStepsSolutionResult {
   verifiedAnswer: string;
+  subjectTag?: string;
+  boardTitle?: string;
   steps: Array<{
     stepNumber: number;
     title: string;
@@ -235,6 +243,9 @@ export async function generateSmartboardStepsAndSolution(params: {
   imageMimeType?: string;
   images?: LiveOneShotImagePart[];
   language?: string;
+  userInstruction?: string;
+  diagramDescription?: string;
+  profileLine?: string;
 }): Promise<OneShotStepsSolutionResult> {
   const declaration: FunctionDeclaration = {
     name: 'submit_verified_solution',
@@ -242,6 +253,8 @@ export async function generateSmartboardStepsAndSolution(params: {
     parameters: {
       type: Type.OBJECT,
       properties: {
+        subjectTag: { type: Type.STRING },
+        boardTitle: { type: Type.STRING },
         verifiedAnswer: { type: Type.STRING, description: 'Double-checked final answer' },
         steps: {
           type: Type.ARRAY,
@@ -265,7 +278,19 @@ export async function generateSmartboardStepsAndSolution(params: {
     },
   };
 
+  const userPromptParts = [
+    `Language: ${params.language || 'Hinglish'}.`,
+    params.question ? `Question: ${params.question}` : '',
+    params.userInstruction
+      ? `Student Language/Style Instruction: ${params.userInstruction}`
+      : '',
+    params.diagramDescription ? `Diagram Details: ${params.diagramDescription}` : '',
+    'Verify carefully and call submit_verified_solution immediately.',
+  ].filter(Boolean);
+
   const { data, modelUsed } = await runLiveOneShotTool<{
+    subjectTag?: string;
+    boardTitle?: string;
     verifiedAnswer?: string;
     steps?: Array<{
       stepNumber?: number;
@@ -275,14 +300,16 @@ export async function generateSmartboardStepsAndSolution(params: {
     }>;
     fullSolutionMarkdown?: string;
   }>({
-    systemInstruction:
-      'You are an unbiased Indian Board Exam (CBSE/Bihar Board/JEE) expert teacher. Silently verify every math calculation and concept twice so there is ZERO mistake. Immediately call `submit_verified_solution` with accurate steps and full written solution. Do NOT speak long audio.',
-    userPrompt: `Language: ${params.language || 'Hinglish'}.\nQuestion: ${params.question}\nVerify carefully and call submit_verified_solution immediately.`,
+    systemInstruction: `You are an unbiased Indian Board Exam (CBSE/Bihar Board/JEE) expert teacher${
+      params.profileLine ? ` (${params.profileLine})` : ''
+    }. Silently verify every math calculation and concept twice so there is ZERO mistake. Immediately call \`submit_verified_solution\` with accurate steps and full written solution. Do NOT speak long audio.`,
+    userPrompt: userPromptParts.join('\n'),
     imageBase64: params.imageBase64,
     imageMimeType: params.imageMimeType,
     images: params.images,
     toolDeclaration: declaration,
-    timeoutMs: 13_000,
+    timeoutMs: 25_000,
+    retries: 1,
   });
 
   const steps = Array.isArray(data.steps)
@@ -298,10 +325,74 @@ export async function generateSmartboardStepsAndSolution(params: {
 
   return {
     verifiedAnswer: String(data.verifiedAnswer || '').trim(),
+    subjectTag: typeof data.subjectTag === 'string' ? data.subjectTag.trim().slice(0, 40) : undefined,
+    boardTitle: typeof data.boardTitle === 'string' ? data.boardTitle.trim().slice(0, 80) : undefined,
     steps,
     fullSolutionMarkdown: String(data.fullSolutionMarkdown || '').trim(),
     modelUsed,
   };
+}
+
+export async function explainQuestionViaLive(params: {
+  question: string;
+  options?: string[];
+  correctAnswer: string;
+  userAnswer?: string;
+  language?: string;
+  customDoubt?: string;
+  subject?: string;
+  conceptTag?: string;
+  studentClass?: string | null;
+}) {
+  const declaration: FunctionDeclaration = {
+    name: 'submit_full_explanation',
+    description: 'Submit clear, unbiased step-by-step concept explanation and memory trick.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        conceptSummary: { type: Type.STRING },
+        whyCorrect: { type: Type.STRING },
+        whyOthersWrong: { type: Type.STRING },
+        memoryTrick: { type: Type.STRING },
+        fullMarkdown: { type: Type.STRING },
+      },
+      required: ['conceptSummary', 'whyCorrect', 'fullMarkdown'],
+    },
+  };
+
+  const hasDevanagari = /[\u0900-\u097F]/.test(
+    `${params.question} ${params.customDoubt || ''}`
+  );
+  const effectiveLang = params.language || (hasDevanagari ? 'Hindi' : 'Hinglish');
+  const langRule =
+    effectiveLang.toLowerCase().includes('hindi') || hasDevanagari
+      ? 'Strictly write in pure Devanagari Hindi script ONLY. Never mix Urdu/Arabic script characters.'
+      : `Write clearly in ${effectiveLang}.`;
+
+  return runLiveOneShotTool<{
+    conceptSummary?: string;
+    whyCorrect?: string;
+    whyOthersWrong?: string;
+    memoryTrick?: string;
+    fullMarkdown?: string;
+  }>({
+    systemInstruction: `You are an unbiased NCERT/Board Exam teacher${
+      params.studentClass ? ` (${params.studentClass})` : ''
+    }. ${langRule} Immediately call \`submit_full_explanation\` with a clear 3-part explanation (concept, why correct vs wrong options, memory trick). Never defend a wrong stored key blindly; state the true NCERT/textbook answer clearly. Do NOT speak long audio.`,
+    userPrompt: [
+      params.subject ? `Subject: ${params.subject}${params.conceptTag ? ` · ${params.conceptTag}` : ''}` : '',
+      `Question: ${params.question}`,
+      `Options: ${(params.options || []).join(' | ')}`,
+      `Stored Key Answer: ${params.correctAnswer}`,
+      `User Selected: ${params.userAnswer || 'None'}`,
+      params.customDoubt ? `Student Doubt: ${params.customDoubt}` : '',
+      'Call submit_full_explanation immediately.',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    toolDeclaration: declaration,
+    timeoutMs: 22000,
+  });
 }
 
 export interface LiveVisionExtractionOutput {

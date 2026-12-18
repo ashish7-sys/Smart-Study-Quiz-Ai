@@ -724,6 +724,50 @@
   animation-delay: var(--q-delay, 0ms);
 }
 
+.quantum-prism-tile--in {
+  opacity: 0;
+  transform: scale(0.15) rotateX(75deg) rotateY(-45deg) translateZ(-70px);
+  animation: quantumTileIn calc(var(--q-dur, 2000ms) * 0.34) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation-delay: calc(var(--q-delay, 0ms) * 0.45);
+}
+
+.quantum-prism-tile--out {
+  opacity: 0.96;
+  transform: scale(1) rotateX(0deg) rotateY(0deg) translateZ(14px);
+  animation: quantumTileOut calc(var(--q-dur, 2000ms) * 0.42) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation-delay: calc(var(--q-delay, 0ms) * 0.45);
+}
+
+@keyframes quantumTileIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.15) rotateX(75deg) rotateY(-45deg) translateZ(-70px);
+  }
+  70% {
+    opacity: 0.95;
+    transform: scale(1.03) rotateX(0deg) rotateY(0deg) translateZ(18px);
+  }
+  100% {
+    opacity: 0.96;
+    transform: scale(1) rotateX(0deg) rotateY(0deg) translateZ(14px);
+  }
+}
+
+@keyframes quantumTileOut {
+  0% {
+    opacity: 0.96;
+    transform: scale(1) rotateX(0deg) rotateY(0deg) translateZ(14px);
+  }
+  45% {
+    opacity: 0.85;
+    transform: scale(0.92) rotateX(-16deg) rotateY(18deg) translateZ(28px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.1) rotateX(-70deg) rotateY(55deg) translateZ(-80px);
+  }
+}
+
 @keyframes quantumTileWave {
   0% {
     opacity: 0;

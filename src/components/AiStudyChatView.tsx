@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -21,6 +22,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Video,
   Volume2,
@@ -176,6 +178,16 @@ export function AiStudyChatView({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const lastConsumedHandoffIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const handleStopGeneration = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setImageProgressText(null);
+    setIsSending(false);
+  };
 
   const stopAudioPlayback = () => {
     if (audioRef.current) {
@@ -237,6 +249,7 @@ export function AiStudyChatView({
 
   useEffect(() => {
     return () => {
+      abortControllerRef.current?.abort();
       stopAudioPlayback();
     };
   }, []);
@@ -484,8 +497,8 @@ export function AiStudyChatView({
           id: aiMsgId,
           role: 'assistant',
           text: '',
-          modelUsed: 'gemini-2.5-flash',
-          modelLabel: 'Gemini 2.5 Flash',
+          modelUsed: 'gemini-3.5-flash-lite',
+          modelLabel: 'Gemini 3.5 Flash Lite',
           timestamp: new Date().toISOString(),
         };
         onSetMessages((prev) => [...prev, placeholderMsg]);
@@ -499,6 +512,9 @@ export function AiStudyChatView({
                 data: img.data,
                 label: img.label,
               }));
+
+        const streamAbort = new AbortController();
+        abortControllerRef.current = streamAbort;
 
         try {
           const streamRes = await api.streamAiChat(
@@ -530,30 +546,50 @@ export function AiStudyChatView({
                   )
                 );
               },
-            }
+            },
+            { signal: streamAbort.signal }
           );
 
-          if (!streamRes.fullText.trim()) {
+          if (!streamRes.fullText.trim() && !streamAbort.signal.aborted) {
             throw new Error('No response received. Please try again.');
           }
         } catch (err) {
-          const friendlyMsg =
-            err instanceof Error
-              ? err.message
-              : 'Too many requests right now — please wait a few seconds and try again.';
+          const wasAborted =
+            streamAbort.signal.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            (err instanceof Error && err.name === 'AbortError');
+          if (wasAborted) {
+            onSetMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? m.text.trim()
+                    ? m
+                    : { ...m, text: 'Generation stopped.' }
+                  : m
+              )
+            );
+          } else {
+            const friendlyMsg =
+              err instanceof Error
+                ? err.message
+                : 'Too many requests right now — please wait a few seconds and try again.';
 
-          // Preserve any partial text already streamed; otherwise show clean error bubble
-          onSetMessages((prev) =>
-            prev.map((m) =>
-              m.id === aiMsgId
-                ? m.text.trim()
-                  ? m
-                  : { ...m, text: friendlyMsg, isError: true }
-                : m
-            )
-          );
-          setLocalError(friendlyMsg);
+            // Preserve any partial text already streamed; otherwise show clean error bubble
+            onSetMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? m.text.trim()
+                    ? m
+                    : { ...m, text: friendlyMsg, isError: true }
+                  : m
+              )
+            );
+            setLocalError(friendlyMsg);
+          }
         } finally {
+          if (abortControllerRef.current === streamAbort) {
+            abortControllerRef.current = null;
+          }
           setImageProgressText(null);
           setIsSending(false);
         }
@@ -606,6 +642,7 @@ export function AiStudyChatView({
         },
       ]);
     } finally {
+      abortControllerRef.current = null;
       setImageProgressText(null);
       setIsSending(false);
     }
@@ -741,8 +778,10 @@ export function AiStudyChatView({
       </div>
 
       {/* OLD CHATS & SAVED SOLUTIONS HISTORY DRAWER (Gemini / ChatGPT Style) */}
-      {historyOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-xs">
+      {historyOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[80] flex justify-end bg-slate-950/60 backdrop-blur-xs">
           <button
             type="button"
             aria-label="Close chat history"
@@ -981,8 +1020,9 @@ export function AiStudyChatView({
               )}
             </div>
           </aside>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
 
       {/* Scrollable Message Thread */}
       <div className="flex-1 overflow-y-auto px-3.5 py-4 sm:px-6">
@@ -1052,29 +1092,37 @@ export function AiStudyChatView({
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-3xl space-y-5 pb-4">
+          <div className="mx-auto w-full max-w-4xl space-y-5 pb-4">
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
               return (
                 <div
                   key={msg.id}
-                  className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
+                  data-testid={isUser ? 'aichat-user-msg' : 'aichat-assistant-msg'}
+                  className={`flex ${isUser ? 'justify-end' : 'w-full justify-start'}`}
                 >
-                  {!isUser && (
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_14px_rgba(168,85,247,0.45)]">
-                      <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    </div>
-                  )}
-
                   <div
-                    className={`min-w-0 max-w-[88%] sm:max-w-[82%] ${
+                    className={`min-w-0 ${
                       isUser
-                        ? 'rounded-3xl rounded-tr-lg bg-gradient-to-br from-purple-600 to-indigo-600 px-4 py-3 text-sm text-white shadow-[0_8px_24px_-8px_rgba(124,58,237,0.65)]'
+                        ? 'max-w-[88%] sm:max-w-[82%] rounded-3xl rounded-tr-lg bg-gradient-to-br from-purple-600 to-indigo-600 px-4 py-3 text-sm text-white shadow-[0_8px_24px_-8px_rgba(124,58,237,0.65)]'
                         : msg.isError
-                          ? 'rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-200'
-                          : 'flex-1 rounded-3xl rounded-tl-lg border border-slate-200/80 bg-white/90 px-4 py-3.5 text-sm text-slate-800 shadow-xs dark:border-purple-500/25 dark:bg-[#130f34]/90 dark:text-indigo-50'
+                          ? 'w-full rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-200'
+                          : 'w-full rounded-3xl border border-slate-200/80 bg-white/90 px-4 py-3.5 text-sm text-slate-800 shadow-xs sm:px-5 dark:border-purple-500/25 dark:bg-[#130f34]/90 dark:text-indigo-50'
                     }`}
                   >
+                    {!isUser && (
+                      <div
+                        data-testid="aichat-assistant-header"
+                        className="mb-2 flex items-center gap-2"
+                      >
+                        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_12px_rgba(168,85,247,0.45)]">
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                        </div>
+                        <span className="text-xs font-extrabold tracking-wide text-purple-700 dark:text-cyan-200">
+                          StudyQuiz AI
+                        </span>
+                      </div>
+                    )}
                     {/* User Attached Photo Thumbnails */}
                     {msg.imagePreviews && msg.imagePreviews.length > 0 && (
                       <div className="mb-2.5 flex flex-wrap gap-1.5">
@@ -1228,11 +1276,16 @@ export function AiStudyChatView({
             })}
 
             {isSending && messages[messages.length - 1]?.role !== 'assistant' && (
-              <div className="flex items-start gap-2.5">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white">
-                  <Sparkles className="h-4 w-4 animate-pulse" aria-hidden="true" />
+              <div className="w-full rounded-3xl border border-slate-200/80 bg-white/85 px-4 py-3.5 text-xs font-medium text-slate-600 dark:border-purple-500/25 dark:bg-[#130f34]/90 dark:text-indigo-200">
+                <div className="mb-2 flex items-center gap-2">
+                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white">
+                    <Sparkles className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+                  </div>
+                  <span className="text-xs font-extrabold tracking-wide text-purple-700 dark:text-cyan-200">
+                    StudyQuiz AI
+                  </span>
                 </div>
-                <div className="flex items-center gap-2 rounded-3xl rounded-tl-lg border border-slate-200/80 bg-white/85 px-4 py-3 text-xs font-medium text-slate-600 dark:border-purple-500/25 dark:bg-[#130f34]/90 dark:text-indigo-200">
+                <div className="flex items-center gap-2">
                   <Loader2 className="h-4 w-4 animate-spin text-cyan-400" aria-hidden="true" />
                   <span>
                     {imageProgressText
@@ -1254,7 +1307,7 @@ export function AiStudyChatView({
 
       {/* Bottom Gemini-Mobile-Style Composer */}
       <div className="shrink-0 border-t border-slate-200/80 bg-white/90 px-3 pt-2.5 pb-3 backdrop-blur-xl sm:px-5 dark:border-purple-500/20 dark:bg-[#09071d]/95">
-        <div className="mx-auto max-w-3xl">
+        <div className="mx-auto w-full max-w-4xl">
           {chapterContext && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-2xl border border-fuchsia-400/40 bg-gradient-to-r from-purple-900/25 via-fuchsia-900/20 to-rose-900/20 px-3 py-2 text-xs dark:border-fuchsia-400/40 dark:bg-[#190e38]/90">
               <div className="flex min-w-0 items-center gap-2">
@@ -1475,8 +1528,15 @@ export function AiStudyChatView({
             <textarea
               ref={textareaRef}
               rows={1}
+              data-testid="aichat-prompt-input"
               value={inputText}
               onChange={handleTextareaChange}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !isSending) {
+                  e.preventDefault();
+                  void sendMessage();
+                }
+              }}
               placeholder={
                 quizMode
                   ? 'Enter quiz topic or chapter...'
@@ -1485,49 +1545,62 @@ export function AiStudyChatView({
               className="max-h-44 min-h-[36px] flex-1 resize-none overflow-y-auto bg-transparent py-2 text-sm leading-5 text-slate-900 placeholder:truncate placeholder:text-slate-400 focus:outline-none dark:text-white dark:placeholder:text-indigo-300/60"
             />
 
-            <button
-              type="button"
-              data-radius="999"
-              onClick={() => void sendMessage()}
-              disabled={isSending || (!inputText.trim() && stagedImages.length === 0)}
-              aria-label="Send message"
-              className="glow-target flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_16px_rgba(168,85,247,0.55)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 disabled:hover:scale-100"
-            >
-              {isSending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
+            {isSending ? (
+              <button
+                type="button"
+                data-testid="aichat-stop-btn"
+                onClick={handleStopGeneration}
+                aria-label="Stop generation"
+                title="Stop generating"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-fuchsia-600 text-white shadow-[0_0_14px_rgba(244,63,94,0.5)] transition-transform hover:scale-105 active:scale-95"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="aichat-send-btn"
+                data-radius="999"
+                onClick={() => void sendMessage()}
+                disabled={!inputText.trim() && stagedImages.length === 0}
+                aria-label="Send message"
+                className="glow-target flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-fuchsia-500 via-purple-600 to-cyan-500 text-white shadow-[0_0_16px_rgba(168,85,247,0.55)] transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 disabled:hover:scale-100"
+              >
                 <ArrowUp className="h-5 w-5" />
-              )}
-            </button>
+              </button>
+            )}
           </div>
         </div>
       </div>
 
       {/* Classroom Smartboard Interactive Whiteboard Tutor Modal (loaded on demand) */}
-      {whiteboardState.open && (
-        <Suspense fallback={null}>
-          <WhiteboardTutorModal
-            isOpen={whiteboardState.open}
-            onClose={() =>
-              setWhiteboardState((prev) => ({ ...prev, open: false, savedSolution: null }))
-            }
-            initialPrompt={whiteboardState.prompt}
-            initialImages={whiteboardState.images}
-            triggerReason={whiteboardState.reason}
-            savedSolution={whiteboardState.savedSolution}
-            onSolutionSaved={() => {
-              setSavedSolutions(listSavedWhiteboardSolutions());
-            }}
-            studentContext={{
-              studentName: userName || undefined,
-              classLabel: chapterContext?.classLabel || undefined,
-              boardLabel: chapterContext?.boardName || undefined,
-              subject: chapterContext?.subjectName || undefined,
-              chapter: chapterContext?.chapterName || undefined,
-            }}
-          />
-        </Suspense>
-      )}
+      {whiteboardState.open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <Suspense fallback={null}>
+            <WhiteboardTutorModal
+              isOpen={whiteboardState.open}
+              onClose={() =>
+                setWhiteboardState((prev) => ({ ...prev, open: false, savedSolution: null }))
+              }
+              initialPrompt={whiteboardState.prompt}
+              initialImages={whiteboardState.images}
+              triggerReason={whiteboardState.reason}
+              savedSolution={whiteboardState.savedSolution}
+              onSolutionSaved={() => {
+                setSavedSolutions(listSavedWhiteboardSolutions());
+              }}
+              studentContext={{
+                studentName: userName || undefined,
+                classLabel: chapterContext?.classLabel || undefined,
+                boardLabel: chapterContext?.boardName || undefined,
+                subject: chapterContext?.subjectName || undefined,
+                chapter: chapterContext?.chapterName || undefined,
+              }}
+            />
+          </Suspense>,
+          document.body
+        )}
     </div>
   );
 }

@@ -139,17 +139,39 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
       }
     };
 
+function isInsideQuizSection(el: Element | null): boolean {
+  if (!el) return false;
+  return Boolean(
+    el.closest(
+      '[data-quiz-section], [data-quiz-runner], #quiz-runner, .quiz-runner-container, [data-quiz-active]'
+    )
+  );
+}
+
     const cacheTargets = () => {
       if (!activeRef.current) {
         targets = [];
         return;
       }
-      const els = document.querySelectorAll<HTMLElement>('.glow-target');
+      const els = document.querySelectorAll<HTMLElement>(
+        '.glow-target, button, [role="button"], a[href], .glass-card, input, select, textarea'
+      );
       const next: CachedTarget[] = [];
       for (let i = 0; i < els.length; i += 1) {
         const el = els[i];
+        if (isInsideQuizSection(el)) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < vh) {
+        if (
+          rect.width >= 24 &&
+          rect.height >= 20 &&
+          rect.width <= vw * 0.98 &&
+          rect.height <= vh * 0.95 &&
+          rect.bottom > 0 &&
+          rect.top < vh
+        ) {
+          const computed = window.getComputedStyle(el);
+          const borderR =
+            parseFloat(computed.borderRadius) || parseFloat(el.dataset.radius || '14') || 12;
           next.push({
             x: rect.left,
             y: rect.top,
@@ -157,8 +179,9 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
             h: rect.height,
             cx: rect.left + rect.width * 0.5,
             cy: rect.top + rect.height * 0.5,
-            r: parseFloat(el.dataset.radius || '14'),
+            r: Math.min(borderR, 28),
           });
+          if (next.length >= 64) break;
         }
       }
       targets = next;
@@ -387,6 +410,7 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
 
     const onPointerDown = (e: PointerEvent) => {
       if (!activeRef.current) return;
+      if (isInsideQuizSection(e.target as Element)) return;
       isDragging = true;
       lastDragX = e.clientX;
       lastDragY = e.clientY;
@@ -397,6 +421,7 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
 
     const onPointerMove = (e: PointerEvent) => {
       if (!activeRef.current || !isDragging || !settingsRef.current.dragTrail) return;
+      if (isInsideQuizSection(e.target as Element)) return;
       const now = performance.now();
       const dist = Math.hypot(e.clientX - lastDragX, e.clientY - lastDragY);
       if (dist > 46 && now - lastDragTime > 85) {
@@ -422,10 +447,10 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
     resize();
     window.addEventListener('resize', resize);
     window.addEventListener('scroll', onScroll, { passive: true, capture: true });
-    window.addEventListener('pointerdown', onPointerDown, { passive: true });
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('pointerup', stopDrag, { passive: true });
-    window.addEventListener('pointercancel', stopDrag, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
+    window.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
+    window.addEventListener('pointerup', stopDrag, { passive: true, capture: true });
+    window.addEventListener('pointercancel', stopDrag, { passive: true, capture: true });
 
     let autoTimer: number | null = null;
     if (!disabled && settings.enabled && settings.autoPulse) {
@@ -449,10 +474,10 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
       window.clearTimeout(lateRecacheTimer);
       window.removeEventListener('resize', resize);
       window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', stopDrag);
-      window.removeEventListener('pointercancel', stopDrag);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerup', stopDrag, true);
+      window.removeEventListener('pointercancel', stopDrag, true);
     };
   }, [disabled, routeKey, settings.enabled, settings.autoPulse]);
 
@@ -464,15 +489,15 @@ export const NeonWaveTouchOverlay: React.FC<NeonWaveTouchOverlayProps> = ({
         ref={bgCanvasRef}
         data-testid="neon-wave-bg-canvas"
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 z-[1] h-full w-full"
-        style={{ willChange: 'contents', transform: 'translateZ(0)' }}
+        className="pointer-events-none fixed inset-0 z-[85] h-full w-full"
+        style={{ willChange: 'contents', transform: 'translateZ(0)', mixBlendMode: 'screen' }}
       />
       <canvas
         ref={glowCanvasRef}
         data-testid="neon-wave-glow-canvas"
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 z-[35] h-full w-full"
-        style={{ willChange: 'contents', transform: 'translateZ(0)' }}
+        className="pointer-events-none fixed inset-0 z-[86] h-full w-full"
+        style={{ willChange: 'contents', transform: 'translateZ(0)', mixBlendMode: 'screen' }}
       />
     </>
   );

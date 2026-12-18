@@ -1155,8 +1155,8 @@ export const api = {
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let fullText = '';
-      let modelUsed = 'gemini-2.5-flash';
-      let modelLabel = 'Gemini 2.5 Flash';
+      let modelUsed = 'gemini-3.5-flash-lite';
+      let modelLabel = 'Gemini 3.5 Flash Lite';
       let chatTitle: string | undefined;
 
       while (true) {
@@ -1527,8 +1527,8 @@ export const api = {
                   importantIds,
                   reasonsById: parsed.reasonsById ?? {},
                   totalEvaluated: payload.questions.length,
-                  modelUsed: chatRes.modelUsed || 'gemini-2.5-flash',
-                  modelLabel: chatRes.modelLabel || 'Gemini Flash',
+                  modelUsed: chatRes.modelUsed || 'gemini-3.5-flash-lite',
+                  modelLabel: chatRes.modelLabel || 'Gemini 3.5 Flash Lite',
                 };
               }
             }
@@ -1551,8 +1551,8 @@ export const api = {
             importantIds: selected.map((q) => q.id),
             reasonsById,
             totalEvaluated: payload.questions.length,
-            modelUsed: 'gemini-2.5-flash',
-            modelLabel: 'Gemini Flash',
+            modelUsed: 'gemini-3.5-flash-lite',
+            modelLabel: 'Gemini 3.5 Flash Lite',
           };
         }
       },
@@ -2710,8 +2710,8 @@ export const api = {
       const updatedSection: import('../types').ChapterSectionRecord = {
         ...existingSection,
         content: (chatRes.reply || '').trim(),
-        modelUsed: chatRes.modelUsed || 'gemini-2.5-flash',
-        modelLabel: chatRes.modelLabel || 'Gemini Flash',
+        modelUsed: chatRes.modelUsed || 'gemini-3.5-flash-lite',
+        modelLabel: chatRes.modelLabel || 'Gemini 3.5 Flash Lite',
         status: 'SAVED',
         verificationStatus: 'verified',
         errorMessage: null,
@@ -3494,6 +3494,41 @@ export const api = {
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 1200));
       }
+    }
+    return null;
+  },
+
+  async generateSmartboardLiveLesson(params: {
+    question: string;
+    userInstruction?: string;
+    images?: Array<{ data: string; mimeType: string }>;
+    studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
+  }): Promise<import('../types/whiteboardTutor').SmartboardLiveLessonResponse | null> {
+    if (!canReachExpressBackend()) return null;
+    const firstImg = params.images?.[0];
+    try {
+      const res = await fetchJsonWithTimeout<
+        import('../types/whiteboardTutor').SmartboardLiveLessonResponse
+      >(
+        '/api/smartboard/live-lesson',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            question: params.question,
+            userInstruction: params.userInstruction || undefined,
+            images: params.images,
+            imageBase64: firstImg?.data,
+            imageMimeType: firstImg?.mimeType,
+            studentContext: params.studentContext,
+          }),
+        },
+        45_000
+      );
+      if (res && Array.isArray(res.beats) && res.beats.length > 0) {
+        return res;
+      }
+    } catch {
+      // Handled by caller
     }
     return null;
   },

@@ -29,6 +29,7 @@ export const QUANTUM_THEMES: Record<
 interface QuantumTransitionOverlayProps {
   active: boolean;
   theme: QuantumThemeKey;
+  phase?: 'idle' | 'implode' | 'materialize';
   durationMs?: number; // Default 2000ms (range 1000ms - 3000ms)
 }
 
@@ -38,10 +39,22 @@ const ROWS = 9;
 export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> = ({
   active,
   theme,
+  phase,
   durationMs = 2000,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const materializeStartRef = useRef<number | null>(null);
   const palette = QUANTUM_THEMES[theme];
+
+  useEffect(() => {
+    if (phase === 'materialize') {
+      materializeStartRef.current = performance.now();
+    } else if (phase === 'implode') {
+      materializeStartRef.current = null;
+    }
+  }, [phase, active]);
 
   const tiles = useMemo(() => {
     const cx = (COLS - 1) / 2;
@@ -90,7 +103,20 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
     const start = performance.now();
 
     const frame = (now: number) => {
-      const t = Math.min(1, (now - start) / durationMs);
+      const currentPhase = phaseRef.current;
+      let t: number;
+      if (currentPhase === 'implode') {
+        // Progress smoothly up to the core hold (t = 0.48) and stay alive while chunk finishes loading
+        const implodeDur = Math.max(350, durationMs * 0.46);
+        t = Math.min(0.48, ((now - start) / implodeDur) * 0.48);
+      } else if (currentPhase === 'materialize') {
+        const matStart = materializeStartRef.current ?? now;
+        const matDur = Math.max(400, durationMs * 0.54);
+        t = Math.min(1, 0.48 + ((now - matStart) / matDur) * 0.52);
+      } else {
+        t = Math.min(1, (now - start) / durationMs);
+      }
+
       ctx.clearRect(0, 0, W, H);
 
       const collapse =
@@ -130,12 +156,13 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
         ctx.stroke();
       }
 
-      // Swirling Quantum Particles (fast additive halo + core, zero shadowBlur lag)
+      // Swirling Quantum Particles (keep spinning continuously if holding on implode while loading)
+      const spinElapsed = (now - start) / durationMs;
       const sizeScale = 0.6 + coreStrength * 0.7;
       for (let i = 0; i < particles.length; i += 1) {
         const p = particles[i];
         const r = 8 + p.maxR * collapse;
-        const a = p.angle + t * p.spin;
+        const a = p.angle + (currentPhase === 'implode' ? spinElapsed : t) * p.spin;
         const x = cx + Math.cos(a) * r;
         const y = cy + Math.sin(a) * r;
         const radius = p.size * sizeScale;
@@ -154,7 +181,7 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
 
       ctx.restore();
 
-      if (t < 1) {
+      if (currentPhase === 'implode' || t < 1) {
         rafId = requestAnimationFrame(frame);
       } else {
         ctx.clearRect(0, 0, W, H);
@@ -166,6 +193,13 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
   }, [active, palette, durationMs]);
 
   if (!active) return null;
+
+  const tilePhaseClass =
+    phase === 'implode'
+      ? 'quantum-prism-tile quantum-prism-tile--in'
+      : phase === 'materialize'
+        ? 'quantum-prism-tile quantum-prism-tile--out'
+        : 'quantum-prism-tile';
 
   return (
     <>
@@ -182,7 +216,7 @@ export const QuantumTransitionOverlay: React.FC<QuantumTransitionOverlayProps> =
         {tiles.map((tile) => (
           <div
             key={tile.key}
-            className="quantum-prism-tile"
+            className={tilePhaseClass}
             style={{ '--q-delay': `${tile.delayMs}ms` } as React.CSSProperties}
           />
         ))}

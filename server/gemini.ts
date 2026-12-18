@@ -1,6 +1,5 @@
 import {
   GoogleGenAI,
-  InteractionStatus,
   Modality,
   ThinkingLevel,
   Type,
@@ -26,6 +25,8 @@ import {
   type VerifiedWebSource,
 } from '../src/utils/examIntelligence.ts';
 import { fetchLegalLiveWebContext } from './webSearch.ts';
+import { FAST_CHAT_MODELS, HEAVY_GENERATION_MODELS, trimChatHistory } from './fastModelRouter.ts';
+import { explainQuestionViaLive } from './liveOneShotHelper.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Extensible Multi-Model Registry (22 Free-Tier Models across 5 Pools)
@@ -74,6 +75,7 @@ const DISALLOWED_MODEL_PATTERNS = [
   /genie-4/i,
   /gemini-3\.1-pro/i,
   /gemini-2\.5-pro/i,
+  /^gemini-2\.5-flash$/i,
   /gemini-2(\.0)?-flash/i,
   /gemini-2\.0-pro/i,
   /gemini-1\./i,
@@ -259,24 +261,15 @@ const DEFAULT_MODEL_REGISTRY: RegisteredModelSpec[] = [
 
 const MODEL_COOLDOWN_MS = 60_000;
 const MODEL_404_COOLDOWN_MS = 30 * 60_000;
-const CHAT_TIMEOUT_MS = 13_000;
+const CHAT_TIMEOUT_MS = 10_000;
 const CHAT_HEDGE_DELAY_MS = 2_200;
 const GENERATE_TIMEOUT_MS = 35_000;
 const BATCH_GENERATE_TIMEOUT_MS = 55_000;
-const LIVE_SESSION_TIMEOUT_MS = 15_000;
 const MAX_QUIZ_QUESTIONS_PER_REQUEST = 200;
 const QUIZ_EXTRACTION_BATCH_SIZE = 20;
 
-// Fast sub-2s multi-model order for quick questions, definitions & everyday chat
-const CHAT_FAST_MODEL_IDS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-4-hydrogen',
-  'gemma-4-31b-it',
-  'gemma-4-26b-a4b-it',
-];
+// Fast 15-RPM priority multi-model order for quick questions, definitions & everyday chat
+const CHAT_FAST_MODEL_IDS = [...FAST_CHAT_MODELS];
 
 // High-accuracy multi-model order for screen images, diagrams, math/science & board exam MCQs
 const CHAT_PREFERRED_MODEL_IDS = [
@@ -989,11 +982,13 @@ async function extractSingleQuestionBatch(
 
   const routingSteps: Array<{
     pool: ModelPoolId;
+    priorityIds?: string[];
     filter?: (spec: RegisteredModelSpec) => boolean;
     execute: (spec: RegisteredModelSpec) => Promise<string>;
   }> = [
     {
       pool: 'vision_quiz',
+      priorityIds: batchCount >= 15 ? [...HEAVY_GENERATION_MODELS] : undefined,
       execute: async (spec) => {
         const config: Record<string, unknown> = { ...schemaConfig };
         if (spec.thinkingLevel) {
@@ -1357,130 +1352,8 @@ export async function extractQuestionsWithGemini(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Pool C (Live API Unlimited RPD) -> Pool B (Gemma 4) -> Pool A ("Full Explain")
+// 5. Pool C (Unlimited-RPM Live API Tool Calling) -> Single Silent 3.5 Flash Lite Fallback ("Full Explain")
 // ---------------------------------------------------------------------------
-
-async function runLiveApiTextQuery(
-  ai: GoogleGenAI,
-  spec: RegisteredModelSpec,
-  systemInstruction: string,
-  userPrompt: string
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    let settled = false;
-    let sessionRef: { close?: () => void } | null = null;
-    const textChunks: string[] = [];
-    const transcriptChunks: string[] = [];
-
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      try {
-        sessionRef?.close?.();
-      } catch {
-        // Ignore close errors
-      }
-      if (err) {
-        reject(err);
-        return;
-      }
-      const combined = (textChunks.join('') || transcriptChunks.join('')).trim();
-      if (!combined) {
-        reject(new Error(`${spec.id} Live session completed without text output.`));
-        return;
-      }
-      resolve(combined);
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      const partial = (textChunks.join('') || transcriptChunks.join('')).trim();
-      if (partial.length >= 40) {
-        finish();
-      } else {
-        finish(new Error(`${spec.id} Live API timed out after 15s`));
-      }
-    }, LIVE_SESSION_TIMEOUT_MS);
-
-    const liveConfig: Record<string, unknown> = {
-      responseModalities: [Modality.AUDIO],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: 'Puck' },
-        },
-      },
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-    };
-
-    ai.live
-      .connect({
-        model: spec.id,
-        config: liveConfig,
-        callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            const sc = message.serverContent;
-            if (sc?.outputTranscription?.text) {
-              transcriptChunks.push(sc.outputTranscription.text);
-            }
-            for (const part of sc?.modelTurn?.parts ?? []) {
-              if (typeof part.text === 'string' && part.text) {
-                textChunks.push(part.text);
-              }
-            }
-            if (spec.liveExtendedThinking) {
-              if (
-                sc?.interactionStatus === InteractionStatus.IDLE &&
-                (textChunks.length > 0 || transcriptChunks.length > 0)
-              ) {
-                finish();
-              }
-            } else if (sc?.turnComplete) {
-              finish();
-            }
-          },
-          onerror: (evt: unknown) => {
-            const msg =
-              evt && typeof evt === 'object' && 'message' in evt
-                ? String((evt as { message?: unknown }).message)
-                : 'Live WebSocket error';
-            finish(new Error(`${spec.id}: ${msg}`));
-          },
-          onclose: () => {
-            if (!settled) {
-              const partial = (textChunks.join('') || transcriptChunks.join('')).trim();
-              if (partial.length >= 20) {
-                finish();
-              } else {
-                finish(new Error(`${spec.id} Live session closed before turnComplete.`));
-              }
-            }
-          },
-        },
-      })
-      .then((session) => {
-        if (settled) {
-          try {
-            session.close();
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        sessionRef = session;
-        try {
-          session.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: userPrompt }] }],
-            turnComplete: true,
-          });
-        } catch (sendErr) {
-          finish(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
-        }
-      })
-      .catch((connErr) => {
-        finish(connErr instanceof Error ? connErr : new Error(String(connErr)));
-      });
-  });
-}
 
 const LIVE_SLIDE_SIDE_TIMEOUT_MS = 12_000;
 
@@ -1771,10 +1644,13 @@ export function parseVerifiedOptionTag(rawText: string): {
   };
 }
 
+function stripStrayUrduArabicScript(text: string): string {
+  return text.replace(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+/g, '').trim();
+}
+
 export async function explainQuestionFullWithRouter(
   input: FullExplainRequestPayload
 ): Promise<FullExplainResult> {
-  const ai = getGeminiClient();
   const letters = ['A', 'B', 'C', 'D'];
   const formattedOptions = input.options
     .slice(0, 4)
@@ -1795,27 +1671,83 @@ export async function explainQuestionFullWithRouter(
       ? `${letters[input.correctIndex]}. ${input.options[input.correctIndex]}`
       : input.correctOptionText;
 
-  const isQuestionHindi = /[\u0900-\u097F]/.test(input.question);
+  const isQuestionHindi = /[\u0900-\u097F]/.test(`${input.question} ${input.customDoubt || ''}`);
+
+  // 1. Primary (Unlimited-RPM Live API via forced `submit_full_explanation` function call)
+  try {
+    const liveRes = await explainQuestionViaLive({
+      question: input.question,
+      options: input.options.slice(0, 4).map((opt, idx) => `${letters[idx]}. ${opt}`),
+      correctAnswer: correctChoiceLine,
+      userAnswer: userChoiceLine,
+      language: isQuestionHindi ? 'Hindi' : 'English',
+      customDoubt: input.customDoubt,
+      subject: input.subject,
+      conceptTag: input.conceptTag,
+      studentClass: input.studentClass,
+    });
+
+    const d = liveRes.data;
+    const rawMarkdown =
+      (d.fullMarkdown && d.fullMarkdown.trim()) ||
+      [
+        d.conceptSummary ? `### मूल अवधारणा / Concept\n${d.conceptSummary}` : '',
+        d.whyCorrect ? `### सही उत्तर की व्याख्या\n${d.whyCorrect}` : '',
+        d.whyOthersWrong ? `### अन्य विकल्प क्यों गलत हैं\n${d.whyOthersWrong}` : '',
+        d.memoryTrick ? `### मुख्य सूत्र / Exam Trick\n${d.memoryTrick}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+    if (rawMarkdown.trim()) {
+      const { cleanedText, verifiedCorrectIndex } = parseVerifiedOptionTag(rawMarkdown);
+      const sanitized = isQuestionHindi ? stripStrayUrduArabicScript(cleanedText) : cleanedText;
+      const keyDisagreesWithApp =
+        verifiedCorrectIndex !== null &&
+        typeof input.correctIndex === 'number' &&
+        input.correctIndex >= 0 &&
+        verifiedCorrectIndex !== input.correctIndex;
+
+      return {
+        explanation: formatMathAndChemistry(sanitized),
+        verifiedCorrectIndex,
+        keyDisagreesWithApp,
+        modelUsed: liveRes.modelUsed,
+        modelLabel: liveRes.modelUsed,
+        poolUsed: 'live_unlimited',
+        attemptedModels: [liveRes.modelUsed],
+      };
+    }
+  } catch (liveErr) {
+    console.warn(
+      '[FullExplain] All Live API models failed, using silent single fallback to gemini-3.5-flash-lite:',
+      liveErr instanceof Error ? liveErr.message : String(liveErr)
+    );
+  }
+
+  // 2. Single silent REST fallback ONLY when all Live models fail
+  const ai = getGeminiClient();
   const systemInstruction = [
     'You are an honest, expert Indian Board (BSEB / NCERT / CBSE) & Competitive Exam teacher.',
     buildStudentAcademicContext(input.studentClass),
     RICH_FORMATTING_DIRECTIVE,
-    'CRITICAL ANTI-BIAS & INDEPENDENT FACT-CHECKING RULE:',
+    'CRITICAL ANTI-BIAS & LANGUAGE RULE:',
     '1. NEVER blindly trust or forcefully defend any pre-marked answer key. Independently verify the TRUE factually correct option from official NCERT / Bihar Board (BSEB) textbooks.',
-    '2. If the app’s unverified stored answer key is WRONG, openly state at the top: =={{glow-red:⚠️ Answer Key सुधार: ऐप की उत्तर कुंजी गलत है। वास्तविक सही उत्तर विकल्प [X] है।}}== (or in English if the question is in English) — NEVER make excuses to defend a wrong option!',
+    '2. If the app’s unverified stored answer key is WRONG, openly state at the top: =={{glow-red:⚠️ Answer Key सुधार: ऐप की उत्तर कुंजी गलत है। वास्तविक सही उत्तर विकल्प [X] है।}}== (or in English if the question is in English).',
     '3. Put ONLY `[[VERIFIED_OPTION:X]]` (X = A, B, C, or D) on line 1, then write the explanation starting on line 2.',
-    '4. Always respond in the exact same language as the question / student doubt.',
+    isQuestionHindi
+      ? '4. Strictly write in pure Devanagari Hindi script ONLY. Never mix Urdu/Arabic characters.'
+      : '4. Always respond in the exact same language as the question / student doubt.',
   ].join('\n');
 
   const userPrompt = input.customDoubt
     ? [
-        'Independently fact-check the question first (output [[VERIFIED_OPTION:X]] on line 1), then answer the student’s doubt clearly in the same language as their doubt / question:',
+        'Independently fact-check the question first (output [[VERIFIED_OPTION:X]] on line 1), then answer the student’s doubt clearly:',
         `Question: ${input.question}`,
         `Options:\n${formattedOptions}`,
-        `Unverified App Stored Key (DO NOT assume right — verify independently from NCERT/BSEB textbooks and correct openly if wrong): ${correctChoiceLine}`,
-        input.existingExplanation ? `Brief Unverified Explanation: ${input.existingExplanation}` : '',
+        `Stored Key: ${correctChoiceLine}`,
+        input.existingExplanation ? `Brief Note: ${input.existingExplanation}` : '',
         `Student Doubt: ${input.customDoubt}`,
-        'Give an accurate, independently verified, step-by-step explanation (including exact textbook/poem/chapter reference if literary).',
       ]
         .filter(Boolean)
         .join('\n')
@@ -1826,86 +1758,42 @@ export async function explainQuestionFullWithRouter(
           `प्रश्न: ${input.question}`,
           `विकल्प:\n${formattedOptions}`,
           `छात्र का चुना हुआ विकल्प: ${userChoiceLine}`,
-          `ऐप में संग्रहीत कुंजी (असत्यापित संकेत — इसे आंख मूंदकर सही न मानें, NCERT/BSEB पाठ्यपुस्तक से स्वयं जांचें और गलत होने पर स्पष्ट सुधार करें): ${correctChoiceLine}`,
-          '',
-          'कृपया उत्तर को इन 3 स्पष्ट भागों में समझाएँ (और यदि यह किसी पाठ्यपुस्तक की कविता/कहानी की पंक्ति है तो पाठ और लेखक का नाम अवश्य बताएँ):',
-          '1. वास्तविक सही उत्तर कौन-सा है और क्यों सही है (सटीक तथ्य / पाठ संदर्भ व सरल अवधारणा)',
-          '2. अन्य विकल्प क्यों गलत हैं (संक्षेप में प्रत्येक गलत विकल्प का कारण)',
-          '3. मुख्य सूत्र / अवधारणा / याद रखने की ट्रिक (परीक्षा के लिए उपयोगी)',
+          `ऐप में संग्रहीत कुंजी: ${correctChoiceLine}`,
+          '1. सही उत्तर और कारण · 2. अन्य विकल्प क्यों गलत हैं · 3. मुख्य सूत्र / याद रखने की ट्रिक',
         ]
           .filter(Boolean)
           .join('\n')
       : [
-          'Independently verify this question (put ONLY [[VERIFIED_OPTION:X]] on line 1) and write a clear, factually verified, step-by-step explanation in the exact same language as this question:',
+          'Independently verify this question (put ONLY [[VERIFIED_OPTION:X]] on line 1) and explain in 3 clear parts:',
           input.subject ? `Subject: ${input.subject}${input.conceptTag ? ` · Topic: ${input.conceptTag}` : ''}` : '',
           `Question: ${input.question}`,
           `Options:\n${formattedOptions}`,
           `Student Selected: ${userChoiceLine}`,
-          `Unverified App Stored Key (DO NOT assume right — verify independently from NCERT/BSEB textbooks and correct openly if wrong): ${correctChoiceLine}`,
-          '',
-          'Structure the explanation into 3 clear parts (and cite exact textbook chapter/poem/author if it is a literature question):',
-          '1. Which option is truly correct and why (clear step-by-step concept / textbook fact)',
-          '2. Why the other options are incorrect (briefly explain each wrong option)',
-          '3. Key formula, rule, or quick memory trick for exams',
+          `Stored Key: ${correctChoiceLine}`,
+          '1. Correct option & why · 2. Why other options are wrong · 3. Key formula / exam trick',
         ]
           .filter(Boolean)
           .join('\n');
 
-  const promptFitsGemma = userPrompt.length < 32000;
-
-  const routed = await runAcrossPools<string>([
-    // 1. Primary: Pool C (Live API — Unlimited RPD: Gemini 3.8 Live -> 3 Flash Live -> 3.8 Live Extended Thinking)
-    {
-      pool: 'live_unlimited',
-      filter: (spec) => spec.liveTextCapable !== false,
-      execute: (spec) => runLiveApiTextQuery(ai, spec, systemInstruction, userPrompt),
-    },
-    // 2. Fallback 1: Pool B (High-Quota Gemma 4 31B -> Gemma 4 26B — 14.4K RPD)
-    ...(promptFitsGemma
-      ? [
-          {
-            pool: 'text_high_quota' as ModelPoolId,
-            execute: async (spec: RegisteredModelSpec) => {
-              const response = await withTimeout(
-                ai.models.generateContent({
-                  model: spec.id,
-                  contents: `${systemInstruction}\n\n${userPrompt}`,
-                }),
-                GENERATE_TIMEOUT_MS,
-                spec.id
-              );
-              const text = (response.text ?? '').trim();
-              if (!text) throw new Error(`${spec.id} returned empty explanation.`);
-              return text;
-            },
-          },
-        ]
-      : []),
-    // 3. Fallback 2: Pool A (Gemini 3.5 Flash Lite -> 3.1 Flash Lite -> ... -> 4 Hydrogen)
-    {
-      pool: 'vision_quiz',
-      execute: async (spec) => {
-        const config: Record<string, unknown> = { systemInstruction };
-        if (spec.thinkingLevel) {
-          config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
-        }
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: spec.id,
-            contents: userPrompt,
-            config,
-          }),
-          GENERATE_TIMEOUT_MS,
-          spec.id
-        );
-        const text = (response.text ?? '').trim();
-        if (!text) throw new Error(`${spec.id} returned empty explanation.`);
-        return text;
+  const fallbackModel = 'gemini-3.5-flash-lite';
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: fallbackModel,
+      contents: userPrompt,
+      config: {
+        systemInstruction,
+        thinkingConfig: { thinkingBudget: 0 },
       },
-    },
-  ]);
-
-  const { cleanedText, verifiedCorrectIndex } = parseVerifiedOptionTag(routed.result);
+    }),
+    GENERATE_TIMEOUT_MS,
+    fallbackModel
+  );
+  const rawFallbackText = (response.text ?? '').trim();
+  if (!rawFallbackText) {
+    throw new Error('Could not generate Full Explain right now. Please try again.');
+  }
+  const { cleanedText, verifiedCorrectIndex } = parseVerifiedOptionTag(rawFallbackText);
+  const sanitized = isQuestionHindi ? stripStrayUrduArabicScript(cleanedText) : cleanedText;
   const keyDisagreesWithApp =
     verifiedCorrectIndex !== null &&
     typeof input.correctIndex === 'number' &&
@@ -1913,13 +1801,13 @@ export async function explainQuestionFullWithRouter(
     verifiedCorrectIndex !== input.correctIndex;
 
   return {
-    explanation: formatMathAndChemistry(cleanedText),
+    explanation: formatMathAndChemistry(sanitized),
     verifiedCorrectIndex,
     keyDisagreesWithApp,
-    modelUsed: routed.modelUsed,
-    modelLabel: routed.modelLabel,
-    poolUsed: routed.poolUsed,
-    attemptedModels: routed.attemptedModels,
+    modelUsed: fallbackModel,
+    modelLabel: 'Gemini 3.5 Flash Lite',
+    poolUsed: 'vision_quiz',
+    attemptedModels: [fallbackModel],
   };
 }
 
@@ -2551,9 +2439,10 @@ export function buildStructuredMultiTurnContents(
 
 export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<StudyAiChatResult> {
   const ai = getGeminiClient();
-  const cleanMessages = input.messages
-    .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
-    .slice(-14);
+  const cleanMessages = trimChatHistory(
+    input.messages.filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0),
+    8
+  );
   const latestUserMessage = [...cleanMessages].reverse().find((m) => m.role === 'user');
   const latestText = latestUserMessage?.text.trim() ?? '';
   const hasImages = Boolean(input.images && input.images.length > 0);
@@ -2809,23 +2698,11 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         ? [{ googleSearch: {} }, { urlContext: {} }]
         : [{ googleSearch: {} }];
     }
-    if (/^gemini-4-/i.test(spec.id)) {
-      // Gemini 4 models strictly require thinkingLevel (LOW/MEDIUM/HIGH/XHIGH), never MINIMAL or thinkingBudget
-      config.thinkingConfig = {
-        thinkingLevel: hasVisualPayload ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-      };
-    } else if (/^gemini-3\.1-flash-lite/i.test(spec.id)) {
-      config.thinkingConfig = {
-        thinkingLevel: isComplexQuery ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
-      };
-    } else if (/^gemini-3/i.test(spec.id)) {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    } else if (/^gemini-2\.5-flash/i.test(spec.id)) {
-      config.thinkingConfig = {
-        thinkingBudget: hasVisualPayload ? 1536 : isComplexQuery && !useWebGrounding ? 384 : 0,
-      };
-    } else if (spec.thinkingLevel) {
-      config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
+    if (/^gemma-/i.test(spec.id)) {
+      return config;
+    }
+    if ((FAST_CHAT_MODELS as readonly string[]).includes(spec.id) || /^gemini-/i.test(spec.id)) {
+      config.thinkingConfig = { thinkingBudget: 0 };
     }
     return config;
   };
@@ -4196,8 +4073,8 @@ export async function analyzeVideoLinkWithGemini(input: {
   const allMarkdownSections: string[] = [];
   const allImportantQuestions: VideoImportantQuestionDraft[] = [];
   const allQuizDrafts: IncomingQuestionDraft[] = [];
-  let lastModelUsed = 'gemini-2.5-flash';
-  let lastModelLabel = 'Gemini 2.5 Flash';
+  let lastModelUsed = 'gemini-3.5-flash-lite';
+  let lastModelLabel = 'Gemini 3.5 Flash Lite';
   let segmentsProcessed = 0;
 
   // Safe batch cap of 20 MCQs per single Gemini JSON call prevents mid-JSON truncation completely!

@@ -35,6 +35,8 @@ import { WhiteboardTutorCanvas } from './WhiteboardTutorCanvas';
 import { WhiteboardMathText } from './WhiteboardMathText';
 import type {
   SavedWhiteboardSolution,
+  SmartboardBoardAction,
+  SmartboardTeachingBeat,
   WhiteboardAudioChunkRecord,
   WhiteboardDrawCommand,
   WhiteboardInitialImage,
@@ -235,6 +237,162 @@ function getPlannedLinesFromPrepared(
   return [];
 }
 
+function convertRestBoardActionToCommands(
+  action: SmartboardBoardAction,
+  state: { lineCounter: number; shapeIdx: number; hasPhotoDiagram: boolean }
+): WhiteboardDrawCommand[] {
+  const p = (action?.payload || {}) as Record<string, unknown>;
+  switch (action.type) {
+    case 'highlight_question_part': {
+      const targetText = String(p.targetText || p.text || '').trim();
+      if (!targetText) return [];
+      const rawStyle = String(p.style || '').toLowerCase();
+      const style =
+        rawStyle === 'circle' || rawStyle === 'underline' ? rawStyle : 'highlight';
+      return [
+        {
+          type: 'highlight_question_part',
+          id: `hq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          targetText,
+          style,
+          color: typeof p.color === 'string' && p.color ? p.color : '#fbbf24',
+        },
+      ];
+    }
+    case 'write_formula_step': {
+      const stepNum =
+        typeof p.stepNumber === 'number' && p.stepNumber > 0
+          ? Math.round(p.stepNumber)
+          : state.lineCounter + 1;
+      state.lineCounter = Math.max(state.lineCounter + 1, stepNum);
+      const formula = String(p.formula || p.text || '').trim();
+      const explanation = typeof p.explanation === 'string' ? p.explanation.trim() : '';
+      const title = typeof p.title === 'string' ? p.title.trim() : '';
+      if (!formula && !explanation && !title) return [];
+      return [
+        {
+          type: 'write_formula_step',
+          id: `step-${stepNum}`,
+          stepNumber: stepNum,
+          title: title || undefined,
+          formula: formula || explanation || title,
+          explanation: formula && explanation ? explanation : undefined,
+          color: typeof p.color === 'string' && p.color ? p.color : '#38bdf8',
+        },
+      ];
+    }
+    case 'highlight_element': {
+      const targetId = String(p.targetId || p.targetText || p.label || p.text || '').trim();
+      if (!targetId) return [];
+      const rawStyle = String(p.style || '').toLowerCase();
+      const style =
+        rawStyle === 'underline' || rawStyle === 'box' || rawStyle === 'pulse'
+          ? rawStyle
+          : 'circle';
+      return [
+        {
+          type: 'highlight_element',
+          id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          targetId,
+          style,
+          color: typeof p.color === 'string' && p.color ? p.color : '#fbbf24',
+          label: typeof p.targetText === 'string' ? p.targetText : typeof p.label === 'string' ? p.label : undefined,
+        },
+      ];
+    }
+    case 'draw_arrow': {
+      const fromLabel = String(p.fromLabel || p.from || 'Given').trim();
+      const toLabel = String(p.toLabel || p.to || 'Result').trim();
+      return [
+        {
+          type: 'draw_arrow',
+          id: `arr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          fromLabel,
+          toLabel,
+          color: typeof p.color === 'string' && p.color ? p.color : '#38bdf8',
+        },
+      ];
+    }
+    case 'draw_triangle': {
+      if (state.hasPhotoDiagram) return [];
+      const p1Obj = p.p1 as { x?: number; y?: number } | undefined;
+      const p2Obj = p.p2 as { x?: number; y?: number } | undefined;
+      const p3Obj = p.p3 as { x?: number; y?: number } | undefined;
+      const p1 =
+        typeof p1Obj?.x === 'number' && typeof p1Obj?.y === 'number'
+          ? { x: p1Obj.x, y: p1Obj.y }
+          : { x: 240, y: 110 };
+      const p2 =
+        typeof p2Obj?.x === 'number' && typeof p2Obj?.y === 'number'
+          ? { x: p2Obj.x, y: p2Obj.y }
+          : { x: 240, y: 340 };
+      const p3 =
+        typeof p3Obj?.x === 'number' && typeof p3Obj?.y === 'number'
+          ? { x: p3Obj.x, y: p3Obj.y }
+          : { x: 540, y: 340 };
+      const labelsRaw = (p.labels || {}) as Record<string, unknown>;
+      return [
+        {
+          type: 'draw_triangle',
+          id: `tri-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          p1,
+          p2,
+          p3,
+          labels: {
+            p1: typeof labelsRaw.p1 === 'string' ? labelsRaw.p1 : 'A',
+            p2: typeof labelsRaw.p2 === 'string' ? labelsRaw.p2 : 'B',
+            p3: typeof labelsRaw.p3 === 'string' ? labelsRaw.p3 : 'C',
+          },
+          rightAngleAt:
+            p.rightAngleAt === 'p1' || p.rightAngleAt === 'p2' || p.rightAngleAt === 'p3'
+              ? p.rightAngleAt
+              : 'p2',
+          color: typeof p.color === 'string' && p.color ? p.color : '#22d3ee',
+        },
+      ];
+    }
+    case 'draw_shape': {
+      if (state.hasPhotoDiagram) return [];
+      state.shapeIdx += 1;
+      const rawShape = String(p.shape || 'circle').toLowerCase();
+      const shape =
+        rawShape === 'line' ||
+        rawShape === 'arrow' ||
+        rawShape === 'circle' ||
+        rawShape === 'rect' ||
+        rawShape === 'ellipse' ||
+        rawShape === 'arc' ||
+        rawShape === 'curve' ||
+        rawShape === 'axes' ||
+        rawShape === 'polygon'
+          ? rawShape
+          : 'circle';
+      const offset = (state.shapeIdx - 1) * 70;
+      const x1 = typeof p.x1 === 'number' ? p.x1 : Math.min(580, 260 + offset);
+      const y1 = typeof p.y1 === 'number' ? p.y1 : 210;
+      const x2 = typeof p.x2 === 'number' ? p.x2 : x1 + 160;
+      const y2 = typeof p.y2 === 'number' ? p.y2 : y1 + 110;
+      const radius = typeof p.radius === 'number' ? p.radius : 72;
+      return [
+        {
+          type: 'draw_shape',
+          id: `shp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          shape,
+          x1,
+          y1,
+          x2,
+          y2,
+          radius,
+          label: typeof p.label === 'string' ? p.label : typeof p.text === 'string' ? p.text : undefined,
+          color: typeof p.color === 'string' && p.color ? p.color : '#a78bfa',
+        },
+      ];
+    }
+    default:
+      return [];
+  }
+}
+
 export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   isOpen,
   onClose,
@@ -340,6 +498,12 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
   } | null>(null);
   const captionsEndRef = useRef<HTMLDivElement | null>(null);
   const boardActionQueueRef = useRef<VoicePacedBoardQueue | null>(null);
+  const restPlaybackAbortRef = useRef<AbortController | null>(null);
+  const ttsAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioUrlRef = useRef<string | null>(null);
+  const restBeatsRef = useRef<SmartboardTeachingBeat[]>([]);
+  const restReplayTimersRef = useRef<number[]>([]);
+  const restLessonFailedRef = useRef(false);
 
   // Keep latest prop refs synced without triggering WebSocket reconnects!
   studentContextRef.current = studentContext;
@@ -436,6 +600,24 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     if (playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
       nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
     }
+    if (ttsAudioElRef.current) {
+      try {
+        ttsAudioElRef.current.pause();
+        ttsAudioElRef.current.onended = null;
+        ttsAudioElRef.current.onerror = null;
+      } catch {
+        // ignore
+      }
+      ttsAudioElRef.current = null;
+    }
+    if (ttsAudioUrlRef.current) {
+      try {
+        URL.revokeObjectURL(ttsAudioUrlRef.current);
+      } catch {
+        // ignore
+      }
+      ttsAudioUrlRef.current = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -457,6 +639,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       window.clearTimeout(t);
     }
     completionTimersRef.current = [];
+    for (const t of restReplayTimersRef.current) {
+      window.clearTimeout(t);
+    }
+    restReplayTimersRef.current = [];
   }, [cancelTurnWatchdogs]);
 
   const commitLiveDrawCommand = useCallback(
@@ -665,7 +851,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       startExplanationRecordingIfNeeded();
       setIsDrawingTurn(true);
       setStatusError(null);
-      setConnectionState((prev) => (prev === 'error' ? 'ready' : prev));
+      connectionPhaseRef.current = 'ready';
+      setConnectionState('ready');
 
       for (const t of completionTimersRef.current) {
         window.clearTimeout(t);
@@ -985,6 +1172,255 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     ]
   );
   runRestFallbackLessonRef.current = runRestFallbackLesson;
+
+  const waitWhilePaused = useCallback(async (signal: AbortSignal) => {
+    while (isPausedRef.current && !signal.aborted) {
+      await new Promise((r) => window.setTimeout(r, 120));
+    }
+  }, []);
+
+  const speakBeatAudio = useCallback(
+    async (text: string, signal: AbortSignal) => {
+      const cleaned = text.trim();
+      if (!cleaned || signal.aborted) return;
+
+      const wordCount = Math.max(1, cleaned.split(/\s+/).length);
+      const fallbackPauseMs = Math.min(2800, Math.max(900, wordCount * 150));
+
+      if (speakerMutedRef.current) {
+        await new Promise((r) => window.setTimeout(r, fallbackPauseMs));
+        return;
+      }
+
+      // Try short-timeout /api/tts/speak first, else fall back cleanly to window.speechSynthesis
+      let playedRemoteAudio = false;
+      try {
+        const ttsPromise = api.speakHindiAudio(cleaned.slice(0, 500));
+        const res = await Promise.race([
+          ttsPromise,
+          new Promise<null>((r) => window.setTimeout(() => r(null), 2800)),
+        ]);
+        if (signal.aborted) return;
+        if (res?.audioBase64 && !speakerMutedRef.current) {
+          const binary = atob(res.audioBase64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const blob = new Blob([bytes], { type: res.mimeType || 'audio/wav' });
+          const url = URL.createObjectURL(blob);
+          ttsAudioUrlRef.current = url;
+          const audio = new Audio(url);
+          ttsAudioElRef.current = audio;
+
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              if (ttsAudioElRef.current === audio) ttsAudioElRef.current = null;
+              if (ttsAudioUrlRef.current === url) {
+                URL.revokeObjectURL(url);
+                ttsAudioUrlRef.current = null;
+              }
+              resolve();
+            };
+            const maxTimer = window.setTimeout(finish, Math.max(4500, wordCount * 480));
+            const onAbort = () => {
+              window.clearTimeout(maxTimer);
+              try {
+                audio.pause();
+              } catch {
+                // ignore
+              }
+              finish();
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            audio.onended = () => {
+              window.clearTimeout(maxTimer);
+              signal.removeEventListener('abort', onAbort);
+              finish();
+            };
+            audio.onerror = () => {
+              window.clearTimeout(maxTimer);
+              signal.removeEventListener('abort', onAbort);
+              finish();
+            };
+            void audio.play().catch(() => {
+              window.clearTimeout(maxTimer);
+              signal.removeEventListener('abort', onAbort);
+              finish();
+            });
+          });
+          playedRemoteAudio = true;
+        }
+      } catch {
+        // Silent fallthrough to instant browser speechSynthesis
+      }
+
+      if (playedRemoteAudio || signal.aborted) return;
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            resolve();
+          };
+          const safetyMs = Math.min(5200, Math.max(1100, wordCount * 280));
+          const timer = window.setTimeout(finish, safetyMs);
+          try {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(cleaned);
+            utter.lang = /[\u0900-\u097F]/.test(cleaned) ? 'hi-IN' : 'en-IN';
+            utter.rate = 1.04;
+            utter.onend = () => {
+              window.clearTimeout(timer);
+              finish();
+            };
+            utter.onerror = () => {
+              window.clearTimeout(timer);
+              finish();
+            };
+            window.speechSynthesis.speak(utter);
+          } catch {
+            window.clearTimeout(timer);
+            finish();
+          }
+        });
+      } else {
+        await new Promise((r) => window.setTimeout(r, fallbackPauseMs));
+      }
+    },
+    []
+  );
+
+  const playRestBeatsSequentially = useCallback(
+    async (
+      beats: SmartboardTeachingBeat[],
+      hasPhotoDiagram: boolean,
+      signal: AbortSignal
+    ) => {
+      restBeatsRef.current = beats;
+      startExplanationRecordingIfNeeded();
+      connectionPhaseRef.current = 'ready';
+      setConnectionState('ready');
+      setStatusError(null);
+      setIsPreparingSolution(false);
+      setIsDrawingTurn(true);
+
+      const actionState = { lineCounter: 0, shapeIdx: 0, hasPhotoDiagram };
+
+      for (const beat of beats) {
+        if (signal.aborted) return;
+        await waitWhilePaused(signal);
+        if (signal.aborted) return;
+
+        // 1) Reveal this beat's board actions in sync
+        const actions = Array.isArray(beat.boardActions) ? beat.boardActions : [];
+        for (let aIdx = 0; aIdx < actions.length; aIdx += 1) {
+          if (signal.aborted) return;
+          const cmds = convertRestBoardActionToCommands(actions[aIdx], actionState);
+          for (const cmd of cmds) {
+            commitLiveDrawCommand(cmd);
+          }
+          if (aIdx < actions.length - 1) {
+            await new Promise((r) => window.setTimeout(r, 180));
+          }
+        }
+
+        // 2) Record caption & speak voice synced with this beat
+        if (beat.speechText?.trim()) {
+          const capT = getCurrentRecordTimestamp();
+          setEvents((prev) => [
+            ...prev,
+            {
+              id: `beat-cap-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              tMs: capT,
+              kind: 'caption',
+              role: 'assistant',
+              text: beat.speechText.trim(),
+            },
+          ]);
+          setDurationMs((d) => Math.max(d, capT + 600));
+          if (isAtLiveEdgeRef.current && !isPausedRef.current && viewModeRef.current === 'live') {
+            setPlayheadMs(capT);
+          }
+
+          setIsSpeaking(true);
+          await speakBeatAudio(beat.speechText, signal);
+          if (!signal.aborted) {
+            setIsSpeaking(false);
+          }
+        }
+      }
+
+      if (!signal.aborted) {
+        setIsSpeaking(false);
+        setIsDrawingTurn(false);
+        window.setTimeout(() => persistCurrentSolution(true), 250);
+      }
+    },
+    [
+      commitLiveDrawCommand,
+      getCurrentRecordTimestamp,
+      persistCurrentSolution,
+      speakBeatAudio,
+      startExplanationRecordingIfNeeded,
+      waitWhilePaused,
+    ]
+  );
+
+  const launchRestLiveLesson = useCallback(
+    async (
+      questionText: string,
+      userInstructionText: string,
+      safeImgs: WhiteboardInitialImage[],
+      signal: AbortSignal
+    ) => {
+      connectionPhaseRef.current = 'connecting';
+      setConnectionState('connecting');
+      setStatusError(null);
+      restLessonFailedRef.current = false;
+
+      try {
+        const lesson = await api.generateSmartboardLiveLesson({
+          question: questionText,
+          userInstruction: userInstructionText || undefined,
+          images: safeImgs,
+          studentContext: studentContextRef.current,
+        });
+        if (signal.aborted) return;
+
+        if (lesson && Array.isArray(lesson.beats) && lesson.beats.length > 0) {
+          if (lesson.extractedQuestion?.trim()) {
+            setActiveQuestion(lesson.extractedQuestion.trim());
+          }
+          if (lesson.subject?.trim()) {
+            setSubjectTag(lesson.subject.trim());
+          }
+          await playRestBeatsSequentially(lesson.beats, safeImgs.length > 0, signal);
+          return;
+        }
+      } catch {
+        // Fall through cleanly below
+      }
+
+      if (signal.aborted) return;
+      restLessonFailedRef.current = true;
+      if (completeRemainingLinesFromPrepared(true)) {
+        connectionPhaseRef.current = 'ready';
+        setConnectionState('ready');
+        setIsPreparingSolution(false);
+        return;
+      }
+      if (!fallbackTriggeredRef.current) {
+        await runRestFallbackLesson(questionText, safeImgs);
+      }
+    },
+    [completeRemainingLinesFromPrepared, playRestBeatsSequentially, runRestFallbackLesson]
+  );
 
   const connectLiveSocket = useCallback(
     (
@@ -1461,6 +1897,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     if (!isOpen || !sessionOpenKey) return;
 
     let cancelled = false;
+    const restController = new AbortController();
+    restPlaybackAbortRef.current = restController;
     const saved = savedSolutionRef.current;
     const prompt = initialPromptRef.current.trim();
     const imgs = (initialImagesRef.current || []).filter((i) => i?.data).slice(0, 4);
@@ -1483,6 +1921,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     connectionPhaseRef.current = 'idle';
     latestBlueprintRef.current = undefined;
     initialPromptSpecRef.current = null;
+    restBeatsRef.current = [];
+    restLessonFailedRef.current = false;
     clearFallbackTimers();
     audioChunksRef.current = [];
     pendingLiveAudioRef.current = [];
@@ -1509,7 +1949,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       setIsDrawingTurn(false);
       setReplaySeed((s) => s + 1);
     } else {
-      // FRESH LIVE CLASSROOM SESSION — recording stays at 00:00 until AI explanation actually begins!
+      // FRESH LIVE CLASSROOM SESSION — Zero-Drop 15-RPM REST + Voice-Synced Board Player!
+      // (WebSocket Live API is strictly reserved for explicit Mic tap / live voice barge-in!)
       sessionIdRef.current = `wbsol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       recordingStartedRef.current = false;
       setIsRecordingStarted(false);
@@ -1540,7 +1981,6 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
       if (prompt || imgs.length > 0) {
         setIsPreparingSolution(true);
-        // Set initial prompt spec synchronously BEFORE opening Live WS so an early WS drop never sees null!
         initialPromptSpecRef.current = {
           text: sep.questionCardFallback,
           images: imgs,
@@ -1549,8 +1989,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             : { hasPhotoDiagram: imgs.length > 0 },
         };
 
-        // Helper: launch independent Steps & Solution engine (One-Shot Live API primary + REST fallback).
-        // Completely decoupled from Live Solution WS — populates Steps & Solution even if Live WS drops!
+        // Helper: launch independent Steps & Solution engine on Unlimited-RPM Live API tool calling
         const launchIndependentStepsAndSolution = (
           safeImgs: WhiteboardInitialImage[],
           preExtracted?: {
@@ -1579,7 +2018,6 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               if (firstSol && (firstSol.steps?.length > 0 || firstSol.fullSolutionMarkdown?.trim())) {
                 return firstSol;
               }
-              // Auto-retry once independently after 1.5s so Steps & Solution NEVER stay blank
               await new Promise((r) => window.setTimeout(r, 1500));
               if (cancelled) return null;
               return runOnce();
@@ -1598,14 +2036,17 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               ) {
                 setActiveQuestion(sol.highlightedQuestion);
               }
-              // ONLY auto-fill Live board from Steps if Live WS explicitly errored/exhausted retries
-              // (NEVER steal the board while Live WS is still waking up, connecting, or retrying!)
               if (
-                connectionPhaseRef.current === 'error' &&
+                (connectionPhaseRef.current === 'error' || restLessonFailedRef.current) &&
                 !liveConnectedForSessionRef.current &&
                 countWrittenSolutionLines(eventsRef.current) === 0
               ) {
-                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
+                fallbackTriggeredRef.current = true;
+                if (completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0)) {
+                  connectionPhaseRef.current = 'ready';
+                  setConnectionState('ready');
+                  setStatusError(null);
+                }
               }
             })
             .catch(() => null)
@@ -1615,63 +2056,11 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
         };
 
         if (imgs.length === 0) {
-          // =========================================================================
-          // TEXT-ONLY QUESTION: ZERO DELAY!
-          // 1) Live Solution connects & starts IMMEDIATELY
-          // 2) Independent POST /api/smartboard/steps-solution runs in parallel IMMEDIATELY
-          //    so Steps & Solution ALWAYS populate within ~3s even if Live WS retries!
-          // =========================================================================
-          connectLiveSocket({
-            text: prompt,
-            images: [],
-          });
+          // TEXT-ONLY: Run 15-RPM REST Live Lesson Player & Unlimited-RPM Steps/Solution in parallel (ZERO initial WebSocket!)
+          void launchRestLiveLesson(prompt, sep.userInstruction, [], restController.signal);
           launchIndependentStepsAndSolution([], null);
         } else {
-          // =========================================================================
-          // IMAGE QUESTION: 3 DEDICATED SEPARATE ENGINES
-          // 1) Dedicated high-limit Vision OCR (~0.9s, max 4.5s bound) extracts question + diagramBox
-          // 2) Live Solution starts IMMEDIATELY after OCR (ZERO wait for Steps/Solution!)
-          // 3) Independent One-Shot Live API solves & saves Steps + Full Solution in parallel!
-          // =========================================================================
-          let resolveWsReady: ((ws: WebSocket | null) => void) | null = null;
-          let wsReadyTimerId: number | null = null;
-          let wsReadySettled = false;
-          const wsReadyPromise = new Promise<WebSocket | null>((resolve) => {
-            resolveWsReady = (wsOrNull) => {
-              if (wsReadySettled) return;
-              wsReadySettled = true;
-              if (wsReadyTimerId !== null) {
-                window.clearTimeout(wsReadyTimerId);
-                wsReadyTimerId = null;
-              }
-              resolve(wsOrNull);
-            };
-            const scheduleReadyTimeout = (waitMs: number) => {
-              wsReadyTimerId = window.setTimeout(() => {
-                wsReadyTimerId = null;
-                if (wsReadySettled) return;
-                if (retryScheduledRef.current) {
-                  scheduleReadyTimeout(3500);
-                  return;
-                }
-                resolveWsReady?.(wsRef.current?.readyState === WebSocket.OPEN ? wsRef.current : null);
-              }, waitMs);
-            };
-            scheduleReadyTimeout(22_000);
-          });
-          connectLiveSocket(undefined, (readyWs) => {
-            resolveWsReady?.(readyWs);
-          });
-
-          let latestExtractedOcr: {
-            extractedQuestion?: string;
-            highlightedQuestion?: string;
-            subjectTag?: string;
-            needsDiagram?: boolean;
-            diagramDescription?: string;
-            diagramBox?: [number, number, number, number] | null;
-          } | null = null;
-
+          // IMAGE QUESTION: Fast Vision OCR (~0.9s) -> parallel REST Live Lesson + Live Steps/Solution (ZERO initial WebSocket!)
           const fastOcrPromise = preparedImgsPromise
             .then((safeImgs) => {
               if (!cancelled) {
@@ -1690,7 +2079,6 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             })
             .then((extracted) => {
               if (!cancelled && extracted) {
-                latestExtractedOcr = extracted;
                 if (extracted.extractedQuestion) {
                   setActiveQuestion(extracted.extractedQuestion);
                 }
@@ -1698,7 +2086,6 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                   setSubjectTag(extracted.subjectTag);
                 }
                 if (extracted.extractedQuestion || extracted.diagramBox) {
-                  // Show extracted question + diagram box immediately at tMs=0 (does NOT start recording clock!)
                   setEvents((prev) => [
                     ...prev,
                     {
@@ -1719,66 +2106,35 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             })
             .catch(() => null);
 
-          // Kick off independent Steps & Solution immediately once fast OCR finishes (no waiting on Live WS!)
-          void Promise.all([preparedImgsPromise, fastOcrPromise]).then(([safeImgs, extracted]) => {
-            if (cancelled) return;
-            launchIndependentStepsAndSolution(safeImgs, extracted);
-          });
-
-          // Launch Live Solution freely right after fast OCR (4.5s max race so Live WS NEVER idles/times out!)
           const boundedOcrPromise = Promise.race([
             fastOcrPromise,
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4200)),
           ]);
 
-          void Promise.all([preparedImgsPromise, boundedOcrPromise, wsReadyPromise]).then(
-            ([safeImgs, extracted, readyWs]) => {
-              if (cancelled) return;
-              const bestOcr = latestExtractedOcr || extracted;
-              const resolvedQuestion = bestOcr?.extractedQuestion || sep.questionCardFallback;
-              const blueprint: LivePromptBlueprint = {
-                extractedQuestion: resolvedQuestion,
-                userInstruction: sep.userInstruction || undefined,
-                diagramDescription: bestOcr?.diagramDescription || '',
-                diagramBox: bestOcr?.diagramBox ?? null,
-                hasPhotoDiagram: true,
-              };
-              latestBlueprintRef.current = blueprint;
-              const effectivePrompt = resolvedQuestion;
-              initialPromptSpecRef.current = {
-                text: effectivePrompt,
-                images: safeImgs,
-                blueprint,
-              };
-
-              if (readyWs && readyWs.readyState === WebSocket.OPEN) {
-                void sendPromptOverSocket(readyWs, effectivePrompt, safeImgs, blueprint, {
-                  isInitialSessionPrompt: true,
-                });
-              } else if (wsRetryCountRef.current < 1 && !retryScheduledRef.current) {
-                wsRetryCountRef.current += 1;
-                connectLiveSocket({
-                  text: effectivePrompt,
-                  images: safeImgs,
-                  blueprint,
-                });
-              } else if (getPlannedLinesFromPrepared(preparedSolutionRef.current).length > 0) {
-                completeRemainingLinesFromPrepared(audioChunksRef.current.length === 0);
-              } else if (!fallbackTriggeredRef.current) {
-                void runRestFallbackLesson(effectivePrompt, safeImgs);
-              }
-            }
-          );
+          void Promise.all([preparedImgsPromise, boundedOcrPromise]).then(([safeImgs, extracted]) => {
+            if (cancelled) return;
+            const resolvedQuestion = extracted?.extractedQuestion || sep.questionCardFallback;
+            latestBlueprintRef.current = {
+              extractedQuestion: resolvedQuestion,
+              userInstruction: sep.userInstruction || undefined,
+              diagramDescription: extracted?.diagramDescription || '',
+              diagramBox: extracted?.diagramBox ?? null,
+              hasPhotoDiagram: true,
+            };
+            void launchRestLiveLesson(resolvedQuestion, sep.userInstruction, safeImgs, restController.signal);
+            launchIndependentStepsAndSolution(safeImgs, extracted);
+          });
         }
-      } else {
-        connectLiveSocket();
       }
     }
 
     return () => {
       cancelled = true;
+      restController.abort();
+      if (restPlaybackAbortRef.current === restController) {
+        restPlaybackAbortRef.current = null;
+      }
       clearFallbackTimers();
-      // Save whatever was taught before closing!
       persistCurrentSolution(false);
       stopMicrophone();
       stopAudioPlayback();
@@ -1798,10 +2154,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     clearFallbackTimers,
     closeSocketOnly,
     completeRemainingLinesFromPrepared,
-    connectLiveSocket,
+    launchRestLiveLesson,
     persistCurrentSolution,
-    runRestFallbackLesson,
-    sendPromptOverSocket,
     stopAudioPlayback,
     stopMicrophone,
   ]);
@@ -1919,12 +2273,40 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     if (playbackCtxRef.current && playbackCtxRef.current.state === 'running') {
       void playbackCtxRef.current.suspend();
     }
+    if (ttsAudioElRef.current && !ttsAudioElRef.current.paused) {
+      try {
+        ttsAudioElRef.current.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.pause();
+      } catch {
+        // ignore
+      }
+    }
   }, []);
 
   const resumePlaybackAndLive = useCallback(() => {
     setIsPaused(false);
     if (playbackCtxRef.current && playbackCtxRef.current.state === 'suspended') {
       void playbackCtxRef.current.resume();
+    }
+    if (ttsAudioElRef.current && ttsAudioElRef.current.paused) {
+      try {
+        void ttsAudioElRef.current.play();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
     }
     if (isAtLiveEdgeRef.current && pendingLiveAudioRef.current.length > 0) {
       const queued = pendingLiveAudioRef.current.splice(0, 60);
@@ -1988,7 +2370,8 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     }
 
     try {
-      // If viewing saved replay, connect live socket first so student can ask voice doubts on the saved board!
+      // Explicit Mic tap stops REST beat player & opens Live Voice WS for real-time voice barge-in!
+      restPlaybackAbortRef.current?.abort();
       if (!liveConnectedForSessionRef.current) {
         connectLiveSocket();
       }
@@ -2047,6 +2430,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       sendPromptOverSocket(wsRef.current, contextualFollowUp);
     } else {
+      // Stop any active REST beat playback and solve follow-up via Live Voice WS (or REST if mic wasn't started)
+      restPlaybackAbortRef.current?.abort();
+      stopAudioPlayback();
       connectLiveSocket({ text: contextualFollowUp });
     }
   };
@@ -2348,15 +2734,10 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
                       })
                       .finally(() => setIsPreparingSolution(false));
                   }
-                  connectLiveSocket({
-                    text: retryPrompt,
-                    images: imgs,
-                    blueprint: {
-                      ...(latestBlueprintRef.current || {}),
-                      userInstruction: retrySep.userInstruction || undefined,
-                      hasPhotoDiagram: imgs.length > 0,
-                    },
-                  });
+                  restPlaybackAbortRef.current?.abort();
+                  const retryCtrl = new AbortController();
+                  restPlaybackAbortRef.current = retryCtrl;
+                  void launchRestLiveLesson(retryPrompt, retrySep.userInstruction, imgs, retryCtrl.signal);
                 }}
                 className="shrink-0 rounded-lg border border-rose-300/45 bg-rose-500/25 px-2.5 py-1 text-[11px] font-extrabold text-white transition hover:bg-rose-500/40"
               >

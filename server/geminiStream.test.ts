@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ThinkingLevel } from '@google/genai';
 import {
   FAST_STREAM_FALLBACK_MODELS,
   FAST_STREAM_PRIMARY_MODEL,
@@ -17,7 +16,7 @@ async function* makeAsyncChunks(chunks: string[], failAfterIndex?: number): Asyn
   }
 }
 
-test('streamFastStudyChat uses gemini-3.5-flash-lite primary model with ThinkingLevel.MINIMAL and streams chunks in order', async () => {
+test('streamFastStudyChat uses gemini-3.5-flash-lite primary model with thinkingBudget: 0 and streams chunks in order', async () => {
   assert.equal(FAST_STREAM_PRIMARY_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(FAST_STREAM_FALLBACK_MODELS[0], 'gemini-3.5-flash-lite');
 
@@ -41,7 +40,7 @@ test('streamFastStudyChat uses gemini-3.5-flash-lite primary model with Thinking
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].model, 'gemini-3.5-flash-lite');
-  assert.deepEqual(calls[0].config?.thinkingConfig, { thinkingLevel: ThinkingLevel.MINIMAL });
+  assert.deepEqual(calls[0].config?.thinkingConfig, { thinkingBudget: 0 });
   assert.deepEqual(emitted, ['प्रकाश ', 'के परावर्तन ', 'के दो नियम हैं।']);
   assert.equal(res.fullText, 'प्रकाश के परावर्तन के दो नियम हैं।');
   assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');

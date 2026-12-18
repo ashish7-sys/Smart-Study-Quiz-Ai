@@ -17,6 +17,8 @@ import {
   generateSmartboardFallbackLesson,
   prepareWhiteboardSolution,
 } from './server/whiteboardLiveTutor.ts';
+import { generateVoiceSyncedBoardLesson } from './server/liveLessonGenerator.ts';
+import { detectStudentDepthMode } from './server/tutorPedagogyEngine.ts';
 import {
   extractImagesBatchWithLiveAPI,
   type ExtractImageInput,
@@ -4025,6 +4027,61 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Could not prepare smartboard steps and solution.',
+      });
+    }
+  });
+
+  // Zero-Drop 15-RPM REST endpoint for Voice-Synced Smartboard Live Lesson beats
+  app.post('/api/smartboard/live-lesson', async (req, res) => {
+    markLiveUserActivity(15_000);
+    try {
+      const questionRaw =
+        typeof req.body?.question === 'string' && req.body.question.trim()
+          ? req.body.question.trim()
+          : typeof req.body?.prompt === 'string'
+            ? req.body.prompt.trim()
+            : '';
+      const userInstruction =
+        typeof req.body?.userInstruction === 'string' ? req.body.userInstruction.trim() : '';
+      const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+      const firstImage = rawImages.find(
+        (i: unknown): i is { data: string; mimeType?: string } =>
+          Boolean(i && typeof i === 'object' && typeof (i as { data?: unknown }).data === 'string')
+      );
+      const imageBase64 =
+        typeof req.body?.imageBase64 === 'string' && req.body.imageBase64.trim()
+          ? req.body.imageBase64.trim()
+          : firstImage?.data?.trim();
+      const imageMimeType =
+        typeof req.body?.imageMimeType === 'string' && req.body.imageMimeType.trim()
+          ? req.body.imageMimeType.trim()
+          : firstImage?.mimeType || 'image/jpeg';
+
+      const combinedQuestion =
+        questionRaw && userInstruction && questionRaw !== userInstruction
+          ? `${questionRaw}\n${userInstruction}`
+          : questionRaw || userInstruction;
+
+      const language =
+        typeof req.body?.language === 'string' && req.body.language.trim()
+          ? req.body.language.trim()
+          : /[\u0900-\u097F]/.test(combinedQuestion)
+            ? 'Hindi'
+            : 'Hinglish';
+
+      const depthMode = detectStudentDepthMode(questionRaw || userInstruction, userInstruction);
+      const lesson = await generateVoiceSyncedBoardLesson({
+        question: combinedQuestion || 'Solve the attached problem step by step',
+        imageBase64,
+        imageMimeType,
+        language,
+        depthMode,
+      });
+
+      res.json(lesson);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate live board lesson.',
       });
     }
   });

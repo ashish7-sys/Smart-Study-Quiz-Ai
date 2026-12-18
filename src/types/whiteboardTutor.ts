@@ -193,6 +193,30 @@ export interface WhiteboardFallbackLesson extends WhiteboardPreparedSolution {
   narrationText: string;
 }
 
+export interface SmartboardBoardAction {
+  type:
+    | 'highlight_question_part'
+    | 'draw_triangle'
+    | 'draw_shape'
+    | 'write_formula_step'
+    | 'highlight_element'
+    | 'draw_arrow';
+  payload: Record<string, unknown>;
+}
+
+export interface SmartboardTeachingBeat {
+  beatId: string;
+  speechText: string;
+  boardActions: SmartboardBoardAction[];
+}
+
+export interface SmartboardLiveLessonResponse {
+  extractedQuestion: string;
+  subject: string;
+  beats: SmartboardTeachingBeat[];
+  modelUsed?: string;
+}
+
 export type WhiteboardTimelineEvent =
   | {
       id: string;
