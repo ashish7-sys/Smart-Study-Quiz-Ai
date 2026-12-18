@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { getActiveApiBaseUrl } from '../services/api';
-import { resolveSmartboardBackendHttpUrl, wakeBackendHealth } from '../utils/apiBase';
+import { getApiBaseUrl, wakeBackendHealth } from '../utils/apiBase';
 import { WhiteboardTutorModal } from './WhiteboardTutorModal';
+import { compressImageForAi } from '../utils/imageCompress';
 import type {
   WhiteboardAutoTriggerReason,
   WhiteboardInitialImage,
@@ -69,21 +69,36 @@ export default function EmbeddedSmartboardOverlayHost() {
   useEffect(() => {
     // Wake the remote Render backend proactively inside Android Assistant overlay WebViews
     const controller = new AbortController();
-    const backendHttpUrl = resolveSmartboardBackendHttpUrl({
-      isEmbeddedOverlay: true,
-      activeApiBase: getActiveApiBaseUrl(),
-    });
+    const backendHttpUrl = getApiBaseUrl();
     void wakeBackendHealth(backendHttpUrl, {
       maxRetries: 2,
       totalBudgetMs: 15_000,
       signal: controller.signal,
     });
 
-    window.__HINATA_LAUNCH_SMARTBOARD__ = (next: EmbeddedSmartboardPayload) => {
+    window.__HINATA_LAUNCH_SMARTBOARD__ = async (next: EmbeddedSmartboardPayload) => {
       if (!next) return;
+      const rawImgs = Array.isArray(next.images) ? next.images : [];
+      const compressedImgs = await Promise.all(
+        rawImgs.map(async (img) => {
+          if (!img?.data) return img;
+          try {
+            const dataUrl = img.data.startsWith('data:')
+              ? img.data
+              : `data:${img.mimeType || 'image/jpeg'};base64,${img.data}`;
+            const res = await compressImageForAi(dataUrl, 1024, 0.72);
+            return {
+              data: res.base64,
+              mimeType: res.mimeType,
+            };
+          } catch {
+            return img;
+          }
+        })
+      );
       setPayload({
         prompt: String(next.prompt || '').trim(),
-        images: Array.isArray(next.images) ? next.images : [],
+        images: compressedImgs,
         reason: next.reason || 'toggle_on',
         studentName: next.studentName,
         classLabel: next.classLabel,

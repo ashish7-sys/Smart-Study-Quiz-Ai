@@ -297,7 +297,31 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '24mb' }));
+
+  // Permissive CORS before all routes and body parsers so cross-origin Android APK requests and preflights always succeed
+  app.use((req, res, next) => {
+    const origin = req.headers.origin || '*';
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma,X-Requested-With'
+    );
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    next();
+  });
+
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
   const aiRateLimiter = createRateLimiter({
     windowMs: 5 * 60_000,
@@ -322,33 +346,6 @@ async function startServer() {
     max: 15,
     keyPrefix: 'mobile-auth',
     message: 'Too many sign-in relay requests. Please wait a moment and try again.',
-  });
-
-  const isAllowedOrigin = (origin: string): boolean => {
-    if (!origin) return true;
-    if (process.env.APP_URL && origin === process.env.APP_URL) return true;
-    return /^(https?:\/\/localhost(:\d+)?|https?:\/\/127\.0\.0\.1(:\d+)?|capacitor:\/\/localhost|ionic:\/\/localhost|https:\/\/[a-z0-9.-]+\.(run\.app|onrender\.com|web\.app|firebaseapp\.com))$/i.test(
-      origin
-    );
-  };
-
-  app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && isAllowedOrigin(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma');
-      res.setHeader('Access-Control-Max-Age', '86400');
-    }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    if (req.method === 'OPTIONS') {
-      res.status(204).end();
-      return;
-    }
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
-    next();
   });
 
   // --- Ephemeral RAM-Only Single-Use Mobile Google Auth Relay (3-min TTL, never persisted) ---

@@ -41,6 +41,8 @@ import {
   extractImagesContextViaBackend,
   MAX_CHAT_IMAGES,
 } from '../services/liveVisionClient';
+import { compressImageForAi } from '../utils/imageCompress';
+import { getApiBaseUrl } from '../utils/apiBase';
 import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
 const WhiteboardTutorModal = lazy(() =>
@@ -272,12 +274,12 @@ export function AiStudyChatView({
         );
       }
       const selected = allSelected.slice(0, remainingSlots);
-      // Compress in gentle groups of 4 (1600px, JPEG 0.85) for sharp deep-vision legibility on formulas & diagrams
+      // Compress in gentle groups of 4 (1024px, JPEG 0.72) for compact, high-speed mobile network payloads
       const compressed: CapturedImagePayload[] = [];
       for (let i = 0; i < selected.length; i += 4) {
         const chunk = selected.slice(i, i + 4);
         const batchResults = await Promise.all(
-          chunk.map((f) => compressChatImageFile(f, 1600, 0.85))
+          chunk.map((f) => compressChatImageFile(f, 1024, 0.72))
         );
         compressed.push(...batchResults);
       }
@@ -351,10 +353,30 @@ export function AiStudyChatView({
     overrideForceQuiz?: boolean
   ) => {
     const textToSend = (overrideText ?? inputText).trim();
-    const imagesToSend = [...stagedImages];
+    const rawImages = [...stagedImages];
     const shouldForceQuiz = overrideForceQuiz ?? quizMode;
 
-    if ((!textToSend && imagesToSend.length === 0) || isSending) return;
+    if ((!textToSend && rawImages.length === 0) || isSending) return;
+
+    // Always compress attached images with compressImageForAi(image, 1024, 0.72) BEFORE sending
+    const imagesToSend: CapturedImagePayload[] = await Promise.all(
+      rawImages.map(async (img) => {
+        try {
+          const dataUrl = img.data.startsWith('data:')
+            ? img.data
+            : `data:${img.mimeType || 'image/jpeg'};base64,${img.data}`;
+          const res = await compressImageForAi(dataUrl, 1024, 0.72);
+          return {
+            ...img,
+            data: res.base64,
+            mimeType: res.mimeType,
+            previewUrl: `data:${res.mimeType};base64,${res.base64}`,
+          };
+        } catch {
+          return img;
+        }
+      })
+    );
 
     setLocalError(null);
     setImageWarning(null);
@@ -569,22 +591,72 @@ export function AiStudyChatView({
               )
             );
           } else {
-            const friendlyMsg =
-              err instanceof Error
-                ? err.message
-                : 'Too many requests right now — please wait a few seconds and try again.';
+            // AUTOMATIC SILENT FALLBACK: If POST /api/ai-chat/stream fails or throws on Android WebView,
+            // immediately retry the same request via standard JSON POST /api/chat (the exact same reliable
+            // JSON mechanism used by Hinata Pop-Up) before ever showing "Could not reach StudyQuiz AI server right now"!
+            let fallbackSucceeded = false;
+            try {
+              const apiBase = getApiBaseUrl();
+              const chatUrl = `${apiBase}/api/chat`;
+              const fbRes = await fetch(chatUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  messages: apiMessages,
+                  images: directVisionImages,
+                  extractedImageContext,
+                  chapterContext: chapterContext ?? undefined,
+                  forceQuiz: false,
+                }),
+                signal: streamAbort.signal,
+              });
+              if (fbRes.ok) {
+                const fbData = (await fbRes.json().catch(() => ({}))) as {
+                  reply?: string;
+                  modelUsed?: string;
+                  modelLabel?: string;
+                  chatTitle?: string;
+                };
+                if (fbData?.reply) {
+                  fallbackSucceeded = true;
+                  onSetMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === aiMsgId
+                        ? {
+                            ...m,
+                            text: fbData.reply!.replace(/^\s*\[\[\s*CHAT_TITLE\s*:[^\]]*\]\]\s*/i, ''),
+                            modelUsed: fbData.modelUsed || 'gemini-3.5-flash-lite',
+                            modelLabel: fbData.modelLabel || 'Gemini 3.5 Flash Lite',
+                            ...(fbData.chatTitle ? { chatTitle: fbData.chatTitle } : {}),
+                            isError: false,
+                          }
+                        : m
+                    )
+                  );
+                }
+              }
+            } catch {
+              // fallback failed
+            }
 
-            // Preserve any partial text already streamed; otherwise show clean error bubble
-            onSetMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId
-                  ? m.text.trim()
-                    ? m
-                    : { ...m, text: friendlyMsg, isError: true }
-                  : m
-              )
-            );
-            setLocalError(friendlyMsg);
+            if (!fallbackSucceeded) {
+              const friendlyMsg =
+                err instanceof Error
+                  ? err.message
+                  : 'Could not reach StudyQuiz AI server right now — please try again.';
+
+              // Preserve any partial text already streamed; otherwise show clean error bubble
+              onSetMessages((prev) =>
+                prev.map((m) =>
+                  m.id === aiMsgId
+                    ? m.text.trim()
+                      ? m
+                      : { ...m, text: friendlyMsg, isError: true }
+                    : m
+                )
+              );
+              setLocalError(friendlyMsg);
+            }
           }
         } finally {
           if (abortControllerRef.current === streamAbort) {

@@ -163,6 +163,17 @@ export function resolveSmartboardBackendHttpUrl(env?: Partial<SmartboardUrlEnvir
 }
 
 /**
+ * Resolves the absolute backend API URL.
+ * Guarantees https://studyquiz-ai-api.onrender.com on Capacitor Android APKs,
+ * Assistant Pop-Up WebViews, or any environment where relative fetch would fail.
+ */
+export function getApiBaseUrl(): string {
+  const resolved = resolveSmartboardBackendHttpUrl();
+  if (resolved) return resolved;
+  return DEPLOYED_SMARTBOARD_API_URL;
+}
+
+/**
  * Resolves the Live Tutor WebSocket URL (`/ws/whiteboard-tutor`).
  * Guarantees `wss://studyquiz-ai-api.onrender.com/ws/whiteboard-tutor` (or configured remote host)
  * on Capacitor Android APKs and Device Assistant Pop-Ups — NEVER `wss://localhost/ws/whiteboard-tutor`.

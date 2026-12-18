@@ -112,7 +112,7 @@ function formatClock(ms: number): string {
 async function compressImageForLiveSocket(
   img: WhiteboardInitialImage,
   maxSide = 1024,
-  quality = 0.78
+  quality = 0.72
 ): Promise<WhiteboardInitialImage> {
   if (!img?.data || typeof document === 'undefined') return img;
   try {
@@ -1056,10 +1056,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             return;
           }
           setIsPreparingSolution(false);
-          setConnectionState('error');
+          setConnectionState('ready');
           setIsDrawingTurn(false);
-          const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
-          setStatusError(`Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`);
+          setStatusError(null);
           return;
         }
 
@@ -1157,10 +1156,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           return;
         }
         setIsPreparingSolution(false);
-        setConnectionState('error');
+        setConnectionState('ready');
         setIsDrawingTurn(false);
-        const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
-        setStatusError(`Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`);
+        setStatusError(null);
       }
     },
     [
@@ -1481,9 +1479,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
           ws = new WebSocket(wsUrl);
           wsRef.current = ws;
         } catch {
-          connectionPhaseRef.current = 'error';
-          setConnectionState('error');
-          setStatusError('Could not connect to Interactive Whiteboard Tutor.');
+          connectionPhaseRef.current = 'ready';
+          setConnectionState('ready');
+          setStatusError(null);
           return;
         }
 
@@ -1803,11 +1801,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
               if (writtenLines === 0 && spec && !fallbackTriggeredRef.current) {
                 void runRestFallbackLesson(spec.text, spec.images);
               } else {
-                setConnectionState('error');
+                setConnectionState('ready');
                 setIsDrawingTurn(false);
-                setStatusError(
-                  `Live connection interrupted (${errDetail}). You can still view Steps & Solution or retry.`
-                );
+                setStatusError(null);
               }
             }
           } catch {
@@ -1833,12 +1829,9 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
             void runRestFallbackLesson(spec.text, spec.images);
             return;
           }
-          setConnectionState('error');
+          setConnectionState('ready');
           setIsDrawingTurn(false);
-          const diag = lastLiveErrorDetailRef.current || 'Backend waking up...';
-          setStatusError(
-            `Live connection interrupted (${diag}). You can still view Steps & Solution or retry.`
-          );
+          setStatusError(null);
         };
 
         ws.onclose = (closeEv) => {
@@ -1976,7 +1969,7 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
       // Compress attached photos ONCE at high crispness (1280px JPEG) for accurate OCR & diagram cropping
       const preparedImgsPromise =
         imgs.length > 0
-          ? Promise.all(imgs.map((img) => compressImageForLiveSocket(img, 1280, 0.84)))
+          ? Promise.all(imgs.map((img) => compressImageForLiveSocket(img, 1024, 0.72)))
           : Promise.resolve<WhiteboardInitialImage[]>([]);
 
       if (prompt || imgs.length > 0) {

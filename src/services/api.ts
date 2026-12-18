@@ -242,6 +242,12 @@ export function getActiveApiBaseUrl(): string {
   return '';
 }
 
+export function getApiBaseUrl(): string {
+  const active = getActiveApiBaseUrl();
+  if (active) return active;
+  return resolveSmartboardBackendHttpUrl({ activeApiBase: FALLBACK_PRODUCTION_API_URL }) || FALLBACK_PRODUCTION_API_URL;
+}
+
 function isLocalhostUrlSafe(url: string): boolean {
   return !normalizeRemoteHttpBase(url);
 }
@@ -1118,7 +1124,7 @@ export const api = {
     try {
       resetInactivityTimer();
 
-      const baseUrl = getActiveApiBaseUrl();
+      const baseUrl = getApiBaseUrl();
       const targetUrl = `${baseUrl}/api/ai-chat/stream`;
       let response: Response;
       try {
@@ -3397,29 +3403,31 @@ export const api = {
     diagramDescription: string;
     diagramBox: [number, number, number, number] | null;
   } | null> {
-    if (!canReachExpressBackend()) return null;
+    const apiBase = getApiBaseUrl();
+    const targetUrl = apiBase ? `${apiBase}/api/whiteboard/extract-question` : '/api/whiteboard/extract-question';
     try {
-      const res = await fetchJsonWithTimeout<{
-        extracted?: {
-          extractedQuestion: string;
-          highlightedQuestion: string;
-          subjectTag: string;
-          needsDiagram: boolean;
-          diagramDescription: string;
-          diagramBox: [number, number, number, number] | null;
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          extracted?: {
+            extractedQuestion: string;
+            highlightedQuestion: string;
+            subjectTag: string;
+            needsDiagram: boolean;
+            diagramDescription: string;
+            diagramBox: [number, number, number, number] | null;
+          } | null;
         } | null;
-      }>(
-        '/api/whiteboard/extract-question',
-        {
-          method: 'POST',
-          body: JSON.stringify(params),
-        },
-        14_000
-      );
-      return res.extracted ?? null;
+        return data?.extracted ?? null;
+      }
     } catch {
       return null;
     }
+    return null;
   },
 
   async prepareWhiteboardSolution(params: {
@@ -3436,29 +3444,32 @@ export const api = {
       diagramBox?: [number, number, number, number] | null;
     } | null;
   }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
-    if (!canReachExpressBackend()) return null;
-    const endpoints = ['/api/smartboard/steps-solution', '/api/whiteboard/prepare-solution'];
+    const apiBase = getApiBaseUrl();
+    const endpoints = [
+      apiBase ? `${apiBase}/api/smartboard/steps-solution` : '/api/smartboard/steps-solution',
+      apiBase ? `${apiBase}/api/whiteboard/prepare-solution` : '/api/whiteboard/prepare-solution',
+    ];
     const firstImg = params.images?.[0];
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const endpoint = endpoints[attempt] || endpoints[0];
       try {
-        const res = await fetchJsonWithTimeout<{
-          solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
-        }>(
-          endpoint,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              ...params,
-              question: params.preExtracted?.extractedQuestion || params.prompt,
-              userInstruction: params.userInstruction || '',
-              imageBase64: firstImg?.data,
-              imageMimeType: firstImg?.mimeType,
-            }),
-          },
-          42_000
-        );
-        if (res.solution) return res.solution;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...params,
+            question: params.preExtracted?.extractedQuestion || params.prompt,
+            userInstruction: params.userInstruction || '',
+            imageBase64: firstImg?.data,
+            imageMimeType: firstImg?.mimeType,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as {
+            solution?: import('../types/whiteboardTutor').WhiteboardPreparedSolution;
+          } | null;
+          if (data?.solution) return data.solution;
+        }
       } catch {
         // Retry once after brief backoff to absorb Cloud Run / Render cold starts
       }
@@ -3474,20 +3485,21 @@ export const api = {
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').WhiteboardFallbackLesson | null> {
-    if (!canReachExpressBackend()) return null;
+    const apiBase = getApiBaseUrl();
+    const url = apiBase ? `${apiBase}/api/whiteboard-fallback` : '/api/whiteboard-fallback';
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const res = await fetchJsonWithTimeout<{
-          lesson?: import('../types/whiteboardTutor').WhiteboardFallbackLesson;
-        }>(
-          '/api/whiteboard-fallback',
-          {
-            method: 'POST',
-            body: JSON.stringify(params),
-          },
-          45_000
-        );
-        if (res.lesson) return res.lesson;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as {
+            lesson?: import('../types/whiteboardTutor').WhiteboardFallbackLesson;
+          } | null;
+          if (data?.lesson) return data.lesson;
+        }
       } catch {
         // Retry once after brief backoff
       }
@@ -3504,28 +3516,27 @@ export const api = {
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').SmartboardLiveLessonResponse | null> {
-    if (!canReachExpressBackend()) return null;
+    const apiBase = getApiBaseUrl();
+    const url = apiBase ? `${apiBase}/api/smartboard/live-lesson` : '/api/smartboard/live-lesson';
     const firstImg = params.images?.[0];
     try {
-      const res = await fetchJsonWithTimeout<
-        import('../types/whiteboardTutor').SmartboardLiveLessonResponse
-      >(
-        '/api/smartboard/live-lesson',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            question: params.question,
-            userInstruction: params.userInstruction || undefined,
-            images: params.images,
-            imageBase64: firstImg?.data,
-            imageMimeType: firstImg?.mimeType,
-            studentContext: params.studentContext,
-          }),
-        },
-        45_000
-      );
-      if (res && Array.isArray(res.beats) && res.beats.length > 0) {
-        return res;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: params.question,
+          userInstruction: params.userInstruction || undefined,
+          images: params.images,
+          imageBase64: firstImg?.data,
+          imageMimeType: firstImg?.mimeType,
+          studentContext: params.studentContext,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as import('../types/whiteboardTutor').SmartboardLiveLessonResponse | null;
+        if (data && Array.isArray(data.beats) && data.beats.length > 0) {
+          return data;
+        }
       }
     } catch {
       // Handled by caller
