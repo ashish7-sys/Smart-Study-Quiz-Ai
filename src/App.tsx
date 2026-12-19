@@ -222,6 +222,15 @@ const FirstLaunchPermissionsModal = lazy(() =>
     default: m.FirstLaunchPermissionsModal,
   }))
 );
+const ApiKeySetupGateModal = lazy(() =>
+  import('./components/ApiKeySetupGateModal').then((m) => ({
+    default: m.ApiKeySetupGateModal,
+  }))
+);
+import {
+  hydratePersonalGeminiKeyFromDevice,
+  isByokSkippedThisSession,
+} from './utils/userApiKeyStore';
 import { APP_VERSION_NAME } from './config/appVersion';
 import {
   checkForAppUpdate,
@@ -843,6 +852,7 @@ function StudyQuizMainApp() {
   const [hinataAssistantOpen, setHinataAssistantOpen] = useState(false);
   const [hinataAssistantMinimized, setHinataAssistantMinimized] = useState(false);
   const [firstLaunchPermsOpen, setFirstLaunchPermsOpen] = useState(false);
+  const [showApiKeyGate, setShowApiKeyGate] = useState(false);
   const [hinataPendingScreenImage, setHinataPendingScreenImage] = useState<{
     imageBase64: string;
     mimeType: 'image/jpeg' | 'image/png';
@@ -4363,6 +4373,23 @@ function StudyQuizMainApp() {
     !hasOptimisticOrLiveSession &&
     !skippedAuthThisSession;
 
+  const isOverlayAssistant = isDeviceAssistantPopup() || shouldBypassAuthForEmbeddedSmartboard();
+  useEffect(() => {
+    if (!hasOptimisticOrLiveSession || isOverlayAssistant || isChallengeFlowActive) {
+      return;
+    }
+    let active = true;
+    void hydratePersonalGeminiKeyFromDevice().then((key) => {
+      if (!active) return;
+      if (!key && !isByokSkippedThisSession()) {
+        setShowApiKeyGate(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [hasOptimisticOrLiveSession, isOverlayAssistant, isChallengeFlowActive]);
+
   return (
     <>
       {bootSplashOverlay}
@@ -4386,6 +4413,20 @@ function StudyQuizMainApp() {
           />
         </Suspense>
       )}
+      {showApiKeyGate &&
+        hasOptimisticOrLiveSession &&
+        !showAuthScreen &&
+        !firstLaunchPermsOpen &&
+        !isChallengeFlowActive &&
+        !isOverlayAssistant && (
+          <Suspense fallback={null}>
+            <ApiKeySetupGateModal
+              isOpen={showApiKeyGate}
+              onClose={() => setShowApiKeyGate(false)}
+              allowSkip
+            />
+          </Suspense>
+        )}
       <Suspense fallback={null}>
         {updateModalOpen && !isChallengeFlowActive && (
           <AppUpdateModal

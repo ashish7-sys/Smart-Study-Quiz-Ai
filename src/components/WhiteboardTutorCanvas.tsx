@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Contrast, Image as ImageIcon, Loader2, Sparkles, X, ZoomIn } from 'lucide-react';
+import { AlertTriangle, ArrowDown, Contrast, Image as ImageIcon, Loader2, RotateCcw, Sparkles, X, ZoomIn } from 'lucide-react';
 import { autoHighlightQuestionForBoard, WhiteboardMathText } from './WhiteboardMathText';
 import {
   buildLiveNotebookLines,
@@ -587,6 +587,9 @@ export interface WhiteboardTutorCanvasProps {
   isSpeaking?: boolean;
   assistantSpeechText?: string;
   recentSpeechChunk?: string;
+  questionHeaderActions?: React.ReactNode;
+  solveError?: string | null;
+  onRetrySolve?: () => void;
 }
 
 export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
@@ -604,6 +607,9 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
   isSpeaking = false,
   assistantSpeechText = '',
   recentSpeechChunk = '',
+  questionHeaderActions,
+  solveError = null,
+  onRetrySolve,
 }) => {
   const [zoomedImg, setZoomedImg] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
@@ -996,18 +1002,21 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
               )}
             </div>
 
-            {questionImageUrl && (
-              <button
-                type="button"
-                data-testid="whiteboard-view-photo-btn"
-                onClick={() => setZoomedImg(true)}
-                title="View attached photo"
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-extrabold text-cyan-200 transition hover:bg-cyan-500/25"
-              >
-                <ImageIcon className="h-3 w-3" />
-                Photo
-              </button>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {questionHeaderActions}
+              {questionImageUrl && (
+                <button
+                  type="button"
+                  data-testid="whiteboard-view-photo-btn"
+                  onClick={() => setZoomedImg(true)}
+                  title="View attached photo"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-extrabold text-cyan-200 transition hover:bg-cyan-500/25"
+                >
+                  <ImageIcon className="h-3 w-3" />
+                  Photo
+                </button>
+              )}
+            </div>
           </div>
 
           {effectiveHighlightedQuestion ? (
@@ -1515,20 +1524,42 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
             </div>
           )}
 
-          {/* Friendly waiting state ONLY when genuinely 0 board content yet */}
+          {/* Friendly waiting or error+retry state ONLY when genuinely 0 board content yet */}
           {!hasLiveBoardContent && (
             <div className="flex flex-1 flex-col items-center justify-center py-8 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-fuchsia-400/40 bg-fuchsia-500/15 shadow-[0_0_24px_rgba(217,70,239,0.28)]">
-                <Sparkles className={`h-6 w-6 text-fuchsia-300 ${isLiveDrawing ? 'animate-pulse' : ''}`} />
-              </div>
-              <p className="mt-3 text-sm font-bold text-indigo-100">
-                {isLiveDrawing
-                  ? 'Teacher is writing on the board...'
-                  : 'Classroom Smartboard Ready'}
-              </p>
-              <p className="mt-1 max-w-xs text-xs text-indigo-200/70">
-                Clean line-by-line solution with diagrams and voice-synced marks will appear here.
-              </p>
+              {solveError ? (
+                <div
+                  data-testid="whiteboard-solve-error-card"
+                  className="flex max-w-sm flex-col items-center gap-2.5 rounded-2xl border border-rose-400/35 bg-rose-500/10 px-5 py-4"
+                >
+                  <AlertTriangle className="h-6 w-6 text-amber-300" />
+                  <p className="text-sm font-bold text-rose-100">{solveError}</p>
+                  {onRetrySolve && (
+                    <button
+                      type="button"
+                      onClick={onRetrySolve}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-cyan-500/20 px-4 py-1.5 text-xs font-extrabold text-cyan-100 transition hover:bg-cyan-500/30"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-fuchsia-400/40 bg-fuchsia-500/15 shadow-[0_0_24px_rgba(217,70,239,0.28)]">
+                    <Sparkles className={`h-6 w-6 text-fuchsia-300 ${isLiveDrawing ? 'animate-pulse' : ''}`} />
+                  </div>
+                  <p className="mt-3 text-sm font-bold text-indigo-100">
+                    {isLiveDrawing
+                      ? 'Teacher is writing on the board...'
+                      : 'Classroom Smartboard Ready'}
+                  </p>
+                  <p className="mt-1 max-w-xs text-xs text-indigo-200/70">
+                    Clean line-by-line solution with diagrams and voice-synced marks will appear here.
+                  </p>
+                </>
+              )}
             </div>
           )}
 
@@ -1564,8 +1595,24 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
               <p className="text-xs font-bold text-cyan-100">Preparing Step 1, Step 2, Step 3...</p>
             </div>
           ) : effectiveSteps.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-indigo-200/75">
-              Steps are being prepared automatically for this question...
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-10 text-center text-xs text-indigo-200/75">
+              {solveError ? (
+                <>
+                  <p className="font-semibold text-rose-200">{solveError}</p>
+                  {onRetrySolve && (
+                    <button
+                      type="button"
+                      onClick={onRetrySolve}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-cyan-500/20 px-3.5 py-1.5 text-xs font-extrabold text-cyan-100 hover:bg-cyan-500/30"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Retry
+                    </button>
+                  )}
+                </>
+              ) : (
+                'Steps are being prepared automatically for this question...'
+              )}
             </div>
           ) : (
             <>
@@ -1630,8 +1677,24 @@ export const WhiteboardTutorCanvas: React.FC<WhiteboardTutorCanvasProps> = ({
               </p>
             </div>
           ) : solutionBlocks.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-indigo-200/75">
-              Complete written solution is being generated for this question...
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-10 text-center text-xs text-indigo-200/75">
+              {solveError ? (
+                <>
+                  <p className="font-semibold text-rose-200">{solveError}</p>
+                  {onRetrySolve && (
+                    <button
+                      type="button"
+                      onClick={onRetrySolve}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-cyan-500/20 px-3.5 py-1.5 text-xs font-extrabold text-cyan-100 hover:bg-cyan-500/30"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Retry
+                    </button>
+                  )}
+                </>
+              ) : (
+                'Complete written solution is being generated for this question...'
+              )}
             </div>
           ) : (
             <div className="flex flex-col gap-2.5 rounded-2xl border border-purple-400/20 bg-[#130c36]/88 px-4 py-4 shadow-[0_8px_28px_rgba(4,2,16,0.5)] sm:px-5 sm:py-5">

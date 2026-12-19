@@ -37,6 +37,7 @@ import {
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
 import { LearnAboutModal } from './LearnAboutModal';
+import { SecretsApiKeySection } from './SecretsApiKeySection';
 import { UpdateHistoryFooterButton } from './UpdateHistoryFooterButton';
 import { getActiveLocalWebBundleVersion } from '../services/otaWebUpdater';
 import {
@@ -280,6 +281,8 @@ export function SettingsView({
           {errorMessage}
         </div>
       )}
+
+      <SecretsApiKeySection />
 
       {/* BENTO LAYOUT */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">

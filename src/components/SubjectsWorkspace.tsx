@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   AlertCircle,
@@ -64,6 +64,9 @@ import {
 } from '../utils/firestoreQuotaGuard';
 import { localOfflineStore } from '../services/localOfflineStore';
 import { containsAsciiDiagram } from '../utils/svgDiagramUtils';
+const JeetInteractiveTutorModal = lazy(() =>
+  import('./JeetInteractiveTutorModal').then((m) => ({ default: m.JeetInteractiveTutorModal }))
+);
 import type {
   BoardId,
   ChapterAiContext,
@@ -426,6 +429,12 @@ export function SubjectsWorkspace({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [autopilotStatus, setAutopilotStatus] = useState<SubjectsAutopilotStatus | null>(null);
   const [generatingChapterId, setGeneratingChapterId] = useState<string | null>(null);
+  const [jeetModalState, setJeetModalState] = useState<{
+    open: boolean;
+    topic: string;
+    classLevel: string;
+    language: string;
+  }>({ open: false, topic: '', classLevel: 'Class 10 / JEE Foundation', language: 'Hinglish' });
   const lastAutopilotCompletedRef = useRef<number>(-1);
 
   const pollTimerRef = useRef<number | null>(null);
@@ -2303,6 +2312,28 @@ export function SubjectsWorkspace({
                             style={{ width: `${Math.max(pct, savedCount > 0 ? 8 : 0)}%` }}
                           />
                         </div>
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid={`subject-jeet-btn-${chapter.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setJeetModalState({
+                                open: true,
+                                topic: chapter.hindiName
+                                  ? `${chapter.name} (${chapter.hindiName})`
+                                  : chapter.name,
+                                classLevel: `${classLabel}${boardId ? ` (${boardId.toUpperCase()})` : ''}`,
+                                language: 'Hinglish',
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-200 transition hover:border-emerald-300 hover:bg-emerald-500/25 hover:text-white"
+                          >
+                            <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Start Live AI Class (Jeet Mode)</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -2381,6 +2412,24 @@ export function SubjectsWorkspace({
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="chapter-workspace-jeet-btn"
+                        onClick={() => {
+                          setJeetModalState({
+                            open: true,
+                            topic: bundle.chapter.hindiName
+                              ? `${bundle.chapter.name} (${bundle.chapter.hindiName})`
+                              : bundle.chapter.name,
+                            classLevel: `${classLabel}${boardId ? ` (${boardId.toUpperCase()})` : ''}`,
+                            language: 'Hinglish',
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-3.5 py-2 text-xs font-extrabold text-emerald-100 shadow-[0_0_14px_rgba(16,185,129,0.28)] transition hover:bg-emerald-500/30"
+                      >
+                        <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Start Live AI Class (Jeet Mode)</span>
+                      </button>
                       {bundle.progress.failedSections > 0 && (
                         <button
                           type="button"
@@ -3509,6 +3558,18 @@ export function SubjectsWorkspace({
             </div>
           </div>
         </div>
+      )}
+
+      {jeetModalState.open && (
+        <Suspense fallback={null}>
+          <JeetInteractiveTutorModal
+            isOpen={jeetModalState.open}
+            onClose={() => setJeetModalState((prev) => ({ ...prev, open: false }))}
+            topic={jeetModalState.topic}
+            classLevel={jeetModalState.classLevel}
+            language={jeetModalState.language}
+          />
+        </Suspense>
       )}
     </div>
   );

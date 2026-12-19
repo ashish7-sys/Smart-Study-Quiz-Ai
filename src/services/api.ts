@@ -43,7 +43,9 @@ import {
 const CUSTOM_API_URL_KEY = 'studyquiz_custom_api_url';
 const REMOTE_API_URL_KEY = 'studyquiz_remote_api_url';
 const ENV_API_BASE_URL =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, '') || '';
+  ((import.meta as unknown as { env?: Record<string, unknown> })?.env?.VITE_API_BASE_URL as string | undefined)
+    ?.trim()
+    .replace(/\/+$/, '') || '';
 
 let backendOfflineUntilMs = 0;
 let warmUpTriggered = false;
@@ -164,7 +166,11 @@ if (typeof window !== 'undefined') {
   window.setTimeout(() => warmUpAiServerInBackground(), 600);
 }
 
-import { normalizeRemoteHttpBase, resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+import {
+  buildSmartboardHeaders,
+  normalizeRemoteHttpBase,
+  resolveSmartboardBackendHttpUrl,
+} from '../utils/apiBase';
 
 function getEmbeddedAndroidApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
@@ -397,7 +403,7 @@ async function fetchJsonWithTimeout<T>(
       ...init,
       signal: controller.signal,
       headers: {
-        'Content-Type': 'application/json',
+        ...buildSmartboardHeaders(),
         ...(init?.headers ?? {}),
       },
     });
@@ -1130,7 +1136,7 @@ export const api = {
       try {
         response = await fetch(targetUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildSmartboardHeaders(),
           body: JSON.stringify(requestBody),
           signal: controller.signal,
         });
@@ -3408,7 +3414,7 @@ export const api = {
     try {
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildSmartboardHeaders(),
         body: JSON.stringify(params),
       });
       if (res.ok) {
@@ -3444,7 +3450,7 @@ export const api = {
       diagramBox?: [number, number, number, number] | null;
     } | null;
   }): Promise<import('../types/whiteboardTutor').WhiteboardPreparedSolution | null> {
-    const apiBase = getApiBaseUrl();
+    const apiBase = resolveSmartboardBackendHttpUrl({ activeApiBase: getActiveApiBaseUrl() }).replace(/\/$/, '');
     const endpoints = [
       apiBase ? `${apiBase}/api/smartboard/steps-solution` : '/api/smartboard/steps-solution',
       apiBase ? `${apiBase}/api/whiteboard/prepare-solution` : '/api/whiteboard/prepare-solution',
@@ -3455,7 +3461,7 @@ export const api = {
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildSmartboardHeaders(),
           body: JSON.stringify({
             ...params,
             question: params.preExtracted?.extractedQuestion || params.prompt,
@@ -3485,13 +3491,13 @@ export const api = {
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').WhiteboardFallbackLesson | null> {
-    const apiBase = getApiBaseUrl();
+    const apiBase = resolveSmartboardBackendHttpUrl({ activeApiBase: getActiveApiBaseUrl() }).replace(/\/$/, '');
     const url = apiBase ? `${apiBase}/api/whiteboard-fallback` : '/api/whiteboard-fallback';
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const res = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildSmartboardHeaders(),
           body: JSON.stringify(params),
         });
         if (res.ok) {
@@ -3516,13 +3522,13 @@ export const api = {
     images?: Array<{ data: string; mimeType: string }>;
     studentContext?: import('../types/whiteboardTutor').WhiteboardStudentContext;
   }): Promise<import('../types/whiteboardTutor').SmartboardLiveLessonResponse | null> {
-    const apiBase = getApiBaseUrl();
+    const apiBase = resolveSmartboardBackendHttpUrl({ activeApiBase: getActiveApiBaseUrl() }).replace(/\/$/, '');
     const url = apiBase ? `${apiBase}/api/smartboard/live-lesson` : '/api/smartboard/live-lesson';
     const firstImg = params.images?.[0];
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildSmartboardHeaders(),
         body: JSON.stringify({
           question: params.question,
           userInstruction: params.userInstruction || undefined,

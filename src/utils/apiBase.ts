@@ -285,3 +285,27 @@ export async function wakeBackendHealth(
 
   return false;
 }
+
+export const PERSONAL_GEMINI_KEY_STORAGE_KEY = 'studyquiz_personal_gemini_key_v1';
+
+export function getUserPersonalGeminiKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage?.getItem(PERSONAL_GEMINI_KEY_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function buildSmartboardHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(extra || {}),
+  };
+  const userKey = getUserPersonalGeminiKey();
+  if (userKey) {
+    headers['x-user-gemini-key'] = userKey;
+  }
+  return headers;
+}
+

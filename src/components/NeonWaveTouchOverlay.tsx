@@ -244,7 +244,7 @@ function isInsideQuizSection(el: Element | null): boolean {
         return;
       }
 
-      const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+      const dt = Math.max(0, Math.min((now - lastFrameTime) / 1000, 0.05));
       lastFrameTime = now;
       clearBoth();
 
@@ -280,8 +280,10 @@ function isInsideQuizSection(el: Element | null): boolean {
         const colorCount = colors.length;
         const ringAlpha = Math.min(fade, 1.25);
 
+        if (w.radius <= 0.5) continue;
+
         // Brief touch-origin spark flash
-        const age = (now - w.born) / 1000;
+        const age = Math.max(0, (now - w.born) / 1000);
         if (age < 0.18) {
           const sparkFade = (1 - age / 0.18) * ringAlpha;
           const sc = colors[0];

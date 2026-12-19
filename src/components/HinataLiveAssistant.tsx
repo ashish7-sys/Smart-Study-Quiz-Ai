@@ -31,6 +31,7 @@ import {
   nativeHinataAssistant,
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
+import { getPersonalKeyHeaders } from '../utils/userApiKeyStore';
 
 export const MAX_POPUP_IMAGES = 10;
 
@@ -290,7 +291,7 @@ export function HinataLiveAssistant({
 
     const extractionPromise = fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
       body: JSON.stringify({
         images: stagedImages.map((img) => ({
           data: img.base64,
@@ -696,7 +697,7 @@ export function HinataLiveAssistant({
         try {
           const res = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
             body: JSON.stringify({
               question: cleanQuestion,
               imageBase64: targetImages[0]?.base64,

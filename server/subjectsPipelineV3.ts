@@ -54,9 +54,13 @@ const FREE_TIER_FALLBACK_CHAIN = [
 ] as const;
 
 const LIVE_OVERFLOW_MODELS = [
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
-  'models/gemini-2.5-flash-native-audio-latest',
+  'gemini-4-live',
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
 ] as const;
+
+const LIVE_OVERFLOW_COOLDOWN_MS = 3 * 60_000;
 
 const INTER_PASS_DELAY_MS = 800;
 const pipelineModelCooldownUntil = new Map<string, number>();
@@ -277,43 +281,53 @@ async function callFreeTierModelJson<T>(
 
   // Automatic Live One-Shot high-TPM overflow fallback (Unlimited RPM & 1M TPM) whenever REST models hit 429/quota
   if (sawRateLimitOrQuota) {
-    try {
-      const jsonTool: FunctionDeclaration = {
-        name: 'submit_curriculum_json',
-        description: 'Submit the exact complete JSON response string for this curriculum pass.',
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            jsonText: {
-              type: Type.STRING,
-              description: 'Valid JSON object string matching the requested schema.',
-            },
+    const jsonTool: FunctionDeclaration = {
+      name: 'submit_curriculum_json',
+      description: 'Submit the exact complete JSON response string for this curriculum pass.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          jsonText: {
+            type: Type.STRING,
+            description: 'Valid JSON object string matching the requested schema.',
           },
-          required: ['jsonText'],
         },
-      };
+        required: ['jsonText'],
+      },
+    };
 
-      const { data: toolData, modelUsed } = await runLiveOneShotTool<{ jsonText?: string }>({
-        systemInstruction: `${systemInstruction}\n\nCRITICAL: Immediately invoke \`submit_curriculum_json\` with \`jsonText\` set to the complete valid JSON string. Do not speak.`,
-        userPrompt: prompt,
-        toolDeclaration: jsonTool,
-        models: LIVE_OVERFLOW_MODELS,
-        timeoutMs: 28_000,
-      });
+    const liveNow = Date.now();
+    const healthyLiveModels = LIVE_OVERFLOW_MODELS.filter(
+      (m) => (pipelineModelCooldownUntil.get(`live:${m}`) ?? 0) <= liveNow
+    );
 
-      const rawJson = String(toolData?.jsonText || '').trim();
-      if (rawJson.length > 10) {
-        return {
-          data: safeParseGeminiJson<T>(rawJson),
-          modelUsed: modelUsed.replace(/^models\//, ''),
-        };
+    for (const liveModel of healthyLiveModels) {
+      try {
+        const { data: toolData, modelUsed } = await runLiveOneShotTool<{ jsonText?: string }>({
+          systemInstruction: `${systemInstruction}\n\nCRITICAL: Immediately invoke \`submit_curriculum_json\` with \`jsonText\` set to the complete valid JSON string. Do not speak.`,
+          userPrompt: prompt,
+          toolDeclaration: jsonTool,
+          models: [liveModel],
+          timeoutMs: 45_000,
+        });
+
+        const rawJson = String(toolData?.jsonText || '').trim();
+        if (rawJson.length > 10) {
+          pipelineModelCooldownUntil.delete(`live:${liveModel}`);
+          return {
+            data: safeParseGeminiJson<T>(rawJson),
+            modelUsed: modelUsed.replace(/^models\//, ''),
+          };
+        }
+        throw new Error(`Empty JSON tool response from ${liveModel}`);
+      } catch (liveErr) {
+        pipelineModelCooldownUntil.set(`live:${liveModel}`, Date.now() + LIVE_OVERFLOW_COOLDOWN_MS);
+        console.warn(
+          `[SubjectsV3] Pass ${passIndex + 1} Live One-Shot overflow fallback (${liveModel}) failed:`,
+          liveErr instanceof Error ? liveErr.message : String(liveErr)
+        );
+        lastErr = liveErr;
       }
-    } catch (liveErr) {
-      console.warn(
-        `[SubjectsV3] Pass ${passIndex + 1} Live One-Shot overflow fallback failed:`,
-        liveErr instanceof Error ? liveErr.message : String(liveErr)
-      );
-      lastErr = liveErr;
     }
   }
 

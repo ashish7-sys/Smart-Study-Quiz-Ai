@@ -27,6 +27,7 @@ import {
 import { fetchLegalLiveWebContext } from './webSearch.ts';
 import { FAST_CHAT_MODELS, HEAVY_GENERATION_MODELS, trimChatHistory } from './fastModelRouter.ts';
 import { explainQuestionViaLive } from './liveOneShotHelper.ts';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Extensible Multi-Model Registry (22 Free-Tier Models across 5 Pools)
@@ -396,7 +397,8 @@ export function getAiRouterStatusSnapshot(): AiPoolRuntimeInfo[] {
 // ---------------------------------------------------------------------------
 
 export function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const userKey = getRequestUserGeminiKey();
+  const apiKey = userKey || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
       'GEMINI_API_KEY is not configured. Add your free Gemini API key in Settings > Secrets to enable AI features.'

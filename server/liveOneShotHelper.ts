@@ -5,6 +5,7 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 // Clean, verified Gemini Live API fallback order (1M TPM most stable Live model first)
 export const LIVE_TUTOR_VOICE_MODELS = [
@@ -20,6 +21,19 @@ let cachedLiveOneShotClient: GoogleGenAI | null = null;
 let cachedLiveOneShotKey = '';
 
 export function getLiveV1BetaClient(): GoogleGenAI {
+  const userKey = getRequestUserGeminiKey();
+  if (userKey) {
+    return new GoogleGenAI({
+      apiKey: userKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        apiVersion: 'v1beta',
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
@@ -106,10 +120,23 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
       const data = await new Promise<T>((resolve, reject) => {
         let settled = false;
         let sessionRef: { close?: () => void } | null = null;
+        let turnGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const clearTimers = () => {
+          clearTimeout(timer);
+          if (turnGraceTimer) {
+            clearTimeout(turnGraceTimer);
+            turnGraceTimer = null;
+          }
+        };
 
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
+            if (turnGraceTimer) {
+              clearTimeout(turnGraceTimer);
+              turnGraceTimer = null;
+            }
             try {
               sessionRef?.close?.();
             } catch {
@@ -122,7 +149,7 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          clearTimers();
           try {
             sessionRef?.close?.();
           } catch {
@@ -157,6 +184,24 @@ export async function runLiveOneShotTool<T = Record<string, unknown>>(
                     calls.find((c) => c?.name === opts.toolDeclaration.name) ?? calls[0];
                   const args = (matched?.args ?? {}) as T;
                   finish(() => resolve(args));
+                  return;
+                }
+                if (msg?.goAway) {
+                  finish(() => reject(new Error(`Live server sent goAway on ${model}`)));
+                  return;
+                }
+                if (msg?.serverContent?.turnComplete && !turnGraceTimer) {
+                  turnGraceTimer = setTimeout(() => {
+                    if (!settled) {
+                      finish(() =>
+                        reject(
+                          new Error(
+                            `Turn completed without calling ${opts.toolDeclaration.name} on ${model}`
+                          )
+                        )
+                      );
+                    }
+                  }, 400);
                 }
               },
               onerror: (err: unknown) => {

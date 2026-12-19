@@ -1,0 +1,313 @@
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  CheckCircle2,
+  ClipboardPaste,
+  ExternalLink,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { getActiveApiBaseUrl } from '../services/api';
+import { resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+import {
+  analyzeGeminiKeyFormat,
+  savePersonalGeminiKey,
+  skipByokForCurrentSession,
+} from '../utils/userApiKeyStore';
+import { ApiKeyWalkthroughGuide } from './ApiKeyWalkthroughGuide';
+
+interface ApiKeySetupGateModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  allowSkip?: boolean;
+}
+
+const AI_STUDIO_HOME_URL = 'https://aistudio.google.com';
+const AI_STUDIO_APIKEY_URL = 'https://aistudio.google.com/apikey';
+
+function resolveVerifyBaseUrl(): string {
+  return resolveSmartboardBackendHttpUrl({ activeApiBase: getActiveApiBaseUrl() }).replace(/\/$/, '');
+}
+
+export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
+  isOpen,
+  onClose,
+  allowSkip = true,
+}) => {
+  const [inputKey, setInputKey] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || allowSkip) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [allowSkip, isOpen, onClose]);
+
+  if (!isOpen || typeof document === 'undefined') return null;
+
+  const analysis = analyzeGeminiKeyFormat(inputKey);
+
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setInputKey(text.trim());
+        setApiError(null);
+      }
+    } catch {
+      setApiError('Clipboard access unavailable. Please paste manually into the input box.');
+    }
+  };
+
+  const handleVerifyAndSave = async () => {
+    if (!analysis.isValidFormat || verifying) return;
+    setVerifying(true);
+    setApiError(null);
+    try {
+      const base = resolveVerifyBaseUrl();
+      const res = await fetch(`${base}/api/verify-user-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: inputKey.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { valid?: boolean; error?: string };
+      if (!res.ok || !data?.valid) {
+        setApiError(
+          data?.error ||
+            'API key is not working. Please verify your key in Google AI Studio and try again.'
+        );
+        return;
+      }
+      savePersonalGeminiKey(inputKey.trim());
+      setInputKey('');
+      onClose();
+    } catch {
+      setApiError('API key is not working: Unable to reach verification server.');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleSkip = () => {
+    skipByokForCurrentSession();
+    onClose();
+  };
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="byok-gate-modal-title"
+      data-testid="byok-gate-modal"
+      className="fixed inset-0 z-[130] flex items-center justify-center overflow-y-auto bg-[#070518]/90 p-3 text-white backdrop-blur-md"
+    >
+      <div className="my-auto w-full max-w-lg space-y-4 rounded-3xl border border-cyan-400/30 bg-[#0c0826] p-5 shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="rounded-xl bg-cyan-500/20 p-2 text-cyan-300">
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <h2
+              id="byok-gate-modal-title"
+              className="text-base font-bold tracking-wide text-white"
+            >
+              Please paste your API KEY
+            </h2>
+          </div>
+          {!allowSkip && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl bg-white/5 p-1.5 text-slate-300 hover:bg-white/10"
+              aria-label="Close modal"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Input Box with Instant Format Analysis & Green Tick */}
+        <div className="space-y-2">
+          <div className="relative flex items-center">
+            <input
+              type="text"
+              data-testid="byok-key-input"
+              value={inputKey}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                setInputKey(e.target.value);
+                setApiError(null);
+              }}
+              placeholder="Paste your AQ.... or AIza... Gemini API key"
+              className="w-full rounded-2xl border border-white/15 bg-[#070518] py-3 pr-20 pl-3.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+            />
+            <div className="absolute right-2.5 flex items-center gap-1.5">
+              {inputKey.trim().length > 0 &&
+                (analysis.isValidFormat ? (
+                  <CheckCircle2
+                    data-testid="byok-format-valid"
+                    className="h-5 w-5 text-emerald-400"
+                    aria-label="Valid API key format"
+                  />
+                ) : (
+                  <XCircle
+                    data-testid="byok-format-invalid"
+                    className="h-5 w-5 text-rose-400"
+                    aria-label="Invalid API key format"
+                  />
+                ))}
+              <button
+                type="button"
+                onClick={() => void handlePaste()}
+                className="rounded-lg bg-white/10 p-1.5 text-cyan-300 hover:bg-white/15"
+                title="Paste from clipboard"
+                aria-label="Paste from clipboard"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {analysis.message && (
+            <div
+              data-testid="byok-format-message"
+              className={`px-1 text-[11px] ${
+                analysis.isValidFormat ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              {analysis.message}
+            </div>
+          )}
+
+          {apiError && (
+            <div
+              role="alert"
+              data-testid="byok-api-error"
+              className="rounded-xl border border-rose-400/35 bg-rose-500/15 p-2.5 text-xs text-rose-200"
+            >
+              {apiError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            data-testid="byok-verify-save-btn"
+            disabled={!analysis.isValidFormat || verifying}
+            onClick={() => void handleVerifyAndSave()}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-cyan-500 to-fuchsia-500 py-3 text-xs font-bold text-slate-950 shadow-lg transition hover:brightness-110 disabled:opacity-40"
+          >
+            {verifying ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Checking API key status...
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="h-4 w-4" />
+                Verify &amp; Save API Key
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Middle Guide: Steps above + Animated 5-Step Interactive Walkthrough */}
+        <div className="space-y-3 pt-1">
+          {/* Steps with exact links */}
+          <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.04] p-3.5">
+            <div className="text-[11px] font-bold tracking-wider text-cyan-300 uppercase">
+              HOW CAN I FIND MY API KEY
+            </div>
+            <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
+              <li className="flex items-start gap-1.5">
+                <span className="shrink-0 text-amber-300">☆</span>
+                <span>
+                  Click on this link{' '}
+                  <a
+                    href={AI_STUDIO_APIKEY_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 break-all font-semibold text-cyan-300 underline underline-offset-2 hover:text-cyan-200"
+                  >
+                    Find API Key
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
+                </span>
+              </li>
+
+              <li className="flex items-start gap-1.5">
+                <span className="shrink-0 text-amber-300">☆</span>
+                <span>
+                  Login on{' '}
+                  <a
+                    href={AI_STUDIO_HOME_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-fuchsia-300 underline underline-offset-2 hover:text-fuchsia-200"
+                  >
+                    Google AI Studio
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>{' '}
+                  <span className="text-[11px] text-slate-400">
+                    (your default API key is already auto-created on first login)
+                  </span>
+                </span>
+              </li>
+
+              <li className="flex items-start gap-1.5">
+                <span className="shrink-0 text-amber-300">☆</span>
+                <span>Copy API key</span>
+              </li>
+
+              <li className="flex items-start gap-1.5">
+                <span className="shrink-0 text-amber-300">☆</span>
+                <span>Paste here</span>
+              </li>
+            </ul>
+          </div>
+
+          {/* 5-Step Interactive Google AI Studio Walkthrough Preview */}
+          <ApiKeyWalkthroughGuide />
+        </div>
+
+        {/* Bottom About Section */}
+        <div className="space-y-1.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+            <span className="text-cyan-300">○</span> About
+          </div>
+          <ul className="space-y-1 pl-1 text-[11px] text-slate-300">
+            <li>● It&apos;s optional (for better experience)</li>
+            <li>● 18+ only / parental permission required for younger users</li>
+            <li>● Your key is fully private</li>
+            <li>● Remove when you want</li>
+          </ul>
+        </div>
+
+        {/* Session-only Skip Button */}
+        {allowSkip && (
+          <div className="pt-1 text-center">
+            <button
+              type="button"
+              data-testid="byok-skip-btn"
+              onClick={handleSkip}
+              className="w-full rounded-2xl border border-white/10 bg-white/5 py-2.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/10"
+            >
+              Skip for now
+            </button>
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body
+  );
+};
+
+export default ApiKeySetupGateModal;

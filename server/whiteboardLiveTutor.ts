@@ -8,6 +8,7 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   HighlightAnnotationStyle,
@@ -74,6 +75,19 @@ let cachedLiveClient: GoogleGenAI | null = null;
 let cachedLiveApiKey = '';
 
 function getWhiteboardLiveClient(): GoogleGenAI {
+  const userKey = getRequestUserGeminiKey();
+  if (userKey) {
+    return new GoogleGenAI({
+      apiKey: userKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        apiVersion: 'v1beta',
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
@@ -691,6 +705,18 @@ let cachedTextClient: GoogleGenAI | null = null;
 let cachedTextApiKey = '';
 
 function getWhiteboardTextClient(): GoogleGenAI {
+  const userKey = getRequestUserGeminiKey();
+  if (userKey) {
+    return new GoogleGenAI({
+      apiKey: userKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
@@ -1354,7 +1380,7 @@ export async function generateSmartboardFallbackLesson(params: {
 }
 
 interface ClientWhiteboardPacket {
-  type?: 'config' | 'prompt' | 'audio' | 'image' | 'end_turn';
+  type?: 'config' | 'prompt' | 'narrate' | 'audio' | 'image' | 'end_turn';
   text?: string;
   userInstruction?: string;
   audio?: string; // base64 16kHz PCM16 mono
@@ -2018,6 +2044,23 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
           if (finalPrompt) {
             session.sendClientContent({
               turns: [{ role: 'user', parts: [{ text: finalPrompt }] }],
+              turnComplete: true,
+            });
+          }
+        } else if (packet.type === 'narrate') {
+          const narrationText = String(packet.text || '').trim().slice(0, 2200);
+          if (narrationText) {
+            session.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `Please speak this teacher explanation aloud warmly and naturally for the student. Do NOT call any board tools (do NOT call clear_board or write_board_line) because the solution is already displayed:\n\n${narrationText}`,
+                    },
+                  ],
+                },
+              ],
               turnComplete: true,
             });
           }

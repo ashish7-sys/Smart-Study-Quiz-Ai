@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileQuestion,
   Globe,
+  GraduationCap,
   ImagePlus,
   Languages,
   Loader2,
@@ -43,10 +44,14 @@ import {
 } from '../services/liveVisionClient';
 import { compressImageForAi } from '../utils/imageCompress';
 import { getApiBaseUrl } from '../utils/apiBase';
+import { getPersonalKeyHeaders } from '../utils/userApiKeyStore';
 import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
 const WhiteboardTutorModal = lazy(() =>
   import('./WhiteboardTutorModal').then((m) => ({ default: m.WhiteboardTutorModal }))
+);
+const JeetInteractiveTutorModal = lazy(() =>
+  import('./JeetInteractiveTutorModal').then((m) => ({ default: m.JeetInteractiveTutorModal }))
 );
 import {
   evaluateWhiteboardAutoTrigger,
@@ -172,6 +177,49 @@ export function AiStudyChatView({
     reason: WhiteboardAutoTriggerReason;
     savedSolution: SavedWhiteboardSolution | null;
   }>({ open: false, prompt: '', images: [], reason: 'none', savedSolution: null });
+  const [jeetState, setJeetState] = useState<{
+    open: boolean;
+    topic: string;
+    imageBase64?: string;
+    imageMimeType?: string;
+  }>({ open: false, topic: '' });
+
+  const handleOpenJeetMode = async () => {
+    const typed = inputText.trim();
+    const lastUserText = [...messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
+    const hasImg = stagedImages.length > 0;
+    const topic =
+      typed ||
+      lastUserText ||
+      (hasImg ? 'Explain the attached question image' : chapterContext?.chapterName || '');
+
+    if (!topic) {
+      setLocalError('Enter a topic or question first to start Live AI Class (Jeet Mode).');
+      textareaRef.current?.focus();
+      return;
+    }
+
+    setLocalError(null);
+    let imageBase64: string | undefined;
+    let imageMimeType: string | undefined;
+    if (hasImg) {
+      const first = stagedImages[0];
+      try {
+        const dataUrl = first.previewUrl || `data:${first.mimeType};base64,${first.data}`;
+        const compressed = await compressImageForAi(dataUrl, 1024, 0.72);
+        const raw = compressed.base64.replace(/^data:[^;]+;base64,/, '');
+        if (raw) {
+          imageBase64 = raw;
+          imageMimeType = compressed.mimeType || first.mimeType || 'image/jpeg';
+        }
+      } catch {
+        imageBase64 = first.data;
+        imageMimeType = first.mimeType || 'image/jpeg';
+      }
+    }
+
+    setJeetState({ open: true, topic, imageBase64, imageMimeType });
+  };
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -600,7 +648,7 @@ export function AiStudyChatView({
               const chatUrl = `${apiBase}/api/chat`;
               const fbRes = await fetch(chatUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
                 body: JSON.stringify({
                   messages: apiMessages,
                   images: directVisionImages,
@@ -1496,6 +1544,16 @@ export function AiStudyChatView({
 
               <button
                 type="button"
+                data-testid="aichat-jeet-btn"
+                onClick={() => void handleOpenJeetMode()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-700 transition-colors hover:border-emerald-400 hover:bg-emerald-500/25 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:text-white"
+              >
+                <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Start Live AI Class (Jeet Mode)</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setQuizMode((v) => !v)}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                   quizMode
@@ -1669,6 +1727,23 @@ export function AiStudyChatView({
                 subject: chapterContext?.subjectName || undefined,
                 chapter: chapterContext?.chapterName || undefined,
               }}
+            />
+          </Suspense>,
+          document.body
+        )}
+
+      {jeetState.open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <Suspense fallback={null}>
+            <JeetInteractiveTutorModal
+              isOpen={jeetState.open}
+              onClose={() => setJeetState((prev) => ({ ...prev, open: false }))}
+              topic={jeetState.topic}
+              classLevel={chapterContext?.classLabel || 'Class 10 / JEE Foundation'}
+              language="Hinglish"
+              imageBase64={jeetState.imageBase64}
+              imageMimeType={jeetState.imageMimeType}
             />
           </Suspense>,
           document.body

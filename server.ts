@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request } from 'express';
+import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,6 +18,35 @@ import {
   generateSmartboardFallbackLesson,
   prepareWhiteboardSolution,
 } from './server/whiteboardLiveTutor.ts';
+import { registerSmartboardRoutes } from './server/smartboardAi.ts';
+import {
+  answerLectureBargeInDoubt,
+  generateInteractiveLecture,
+} from './server/jeetTeacherEngine.ts';
+import {
+  extractValidUserGeminiKey,
+  getUserGeminiKeyFromRequest,
+  runWithUserGeminiKey,
+} from './server/requestGeminiContext.ts';
+
+/**
+ * Resolves a per-request GoogleGenAI client in memory using the optional
+ * `x-user-gemini-key` header, falling back safely to `process.env.GEMINI_API_KEY`.
+ * NEVER logs or persists the user's API key.
+ */
+export function getGeminiClientForRequest(req: Request): GoogleGenAI {
+  const userKey = getUserGeminiKeyFromRequest(req);
+  const apiKey = userKey || (process.env.GEMINI_API_KEY || '').trim();
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
 import { generateVoiceSyncedBoardLesson } from './server/liveLessonGenerator.ts';
 import { detectStudentDepthMode } from './server/tutorPedagogyEngine.ts';
 import {
@@ -306,7 +336,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma,X-Requested-With'
+      'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma,X-Requested-With,x-user-gemini-key'
     );
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Max-Age', '86400');
@@ -323,11 +353,106 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
+  // Per-request in-memory BYOK routing (NEVER logs or persists user API keys)
+  app.use((req, _res, next) => {
+    const userKey = getUserGeminiKeyFromRequest(req);
+    runWithUserGeminiKey(userKey, () => next());
+  });
+
   const aiRateLimiter = createRateLimiter({
     windowMs: 5 * 60_000,
     max: 45,
     keyPrefix: 'ai',
     message: 'Too many AI requests right now. Please wait a minute and try again.',
+  });
+
+  // Live Key Verification Endpoint (NEVER log or persist req.body.apiKey)
+  app.post('/api/verify-user-key', aiRateLimiter, async (req, res) => {
+    const apiKey = extractValidUserGeminiKey(req.body?.apiKey);
+    if (!apiKey) {
+      return res.status(400).json({
+        valid: false,
+        error: 'API key is not working: Invalid format (must start with AQ. or AIza).',
+      });
+    }
+
+    const sanitize = (text: string): string => text.split(apiKey).join('[REDACTED]');
+    const endpoint =
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent';
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: 'OK' }] }],
+          generationConfig: { maxOutputTokens: 4 },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      const rawBody = await response.text();
+      type GeminiVerifyResponse = {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        error?: { code?: number; status?: string; message?: string; details?: unknown };
+      };
+      const parseVerifyResponse = (text: string): GeminiVerifyResponse | null => {
+        if (!text) return null;
+        try {
+          return JSON.parse(text) as GeminiVerifyResponse;
+        } catch {
+          return null;
+        }
+      };
+      const parsed = parseVerifyResponse(rawBody);
+
+      if (!response.ok) {
+        const googleStatus = parsed?.error?.status ? sanitize(String(parsed.error.status)) : '';
+        const googleMessage = parsed?.error?.message
+          ? sanitize(String(parsed.error.message))
+          : sanitize(rawBody.slice(0, 500) || response.statusText || 'Unknown error');
+        const loggedPayload = parsed
+          ? sanitize(JSON.stringify(parsed))
+          : sanitize(rawBody.slice(0, 1000));
+
+        console.error(
+          `[verify-user-key] Google API error (HTTP ${response.status}${googleStatus ? ` ${googleStatus}` : ''}): ${loggedPayload}`
+        );
+
+        const detail = googleStatus
+          ? `${googleStatus} (${response.status}): ${googleMessage}`
+          : `HTTP ${response.status}: ${googleMessage}`;
+
+        return res.status(401).json({
+          valid: false,
+          error: `API key is not working: ${detail}`,
+        });
+      }
+
+      if (Array.isArray(parsed?.candidates) && parsed.candidates.length > 0) {
+        return res.json({ valid: true });
+      }
+
+      console.error(
+        `[verify-user-key] Empty candidates in Google API response: ${sanitize(rawBody.slice(0, 500))}`
+      );
+      return res.status(401).json({
+        valid: false,
+        error: 'API key is not working: Empty response from Gemini API.',
+      });
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      const safeMsg = sanitize(rawMsg);
+      console.error(`[verify-user-key] Request error: ${safeMsg}`);
+      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      return res.status(401).json({
+        valid: false,
+        error: `API key is not working: ${isTimeout ? 'Verification request timed out. Please try again.' : safeMsg || 'Verification request failed.'}`,
+      });
+    }
   });
   const adminAuthLimiter = createRateLimiter({
     windowMs: 15 * 60_000,
@@ -4079,6 +4204,67 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to generate live board lesson.',
+      });
+    }
+  });
+
+  registerSmartboardRoutes(app);
+
+  // JEET AI-Style Interactive Teacher Mode endpoints
+  app.post('/api/tutor/interactive-lecture', aiRateLimiter, async (req, res) => {
+    markLiveUserActivity(15_000);
+    try {
+      const { topic, classLevel, language, imageBase64, imageMimeType } = req.body || {};
+      const userApiKey = String(req.header('x-user-gemini-key') || '').trim() || undefined;
+
+      const payload = await generateInteractiveLecture({
+        topic: String(topic || '').slice(0, 600),
+        classLevel: classLevel ? String(classLevel).slice(0, 120) : undefined,
+        language: language ? String(language).slice(0, 60) : undefined,
+        imageBase64: imageBase64 ? String(imageBase64) : undefined,
+        imageMimeType: imageMimeType ? String(imageMimeType).slice(0, 60) : undefined,
+        userApiKey,
+      });
+
+      return res.json(payload);
+    } catch (err: unknown) {
+      console.error('[JEET Interactive Lecture Error]:', err);
+      const formatted = formatApiError(err);
+      return res.status(formatted.status).json({
+        error: formatted.message || 'Failed to generate interactive lecture',
+      });
+    }
+  });
+
+  app.post('/api/tutor/lecture-doubt', aiRateLimiter, async (req, res) => {
+    markLiveUserActivity(15_000);
+    try {
+      const {
+        topicTitle,
+        currentSceneTitle,
+        currentBoardSteps,
+        doubtQuestion,
+        language,
+      } = req.body || {};
+      const userApiKey = String(req.header('x-user-gemini-key') || '').trim() || undefined;
+
+      const reply = await answerLectureBargeInDoubt({
+        topicTitle: String(topicTitle || '').slice(0, 200),
+        currentSceneTitle: String(currentSceneTitle || '').slice(0, 200),
+        currentBoardSteps: Array.isArray(currentBoardSteps)
+          ? currentBoardSteps.slice(0, 12).map((s) => String(s || '').slice(0, 400))
+          : [],
+        doubtQuestion: String(doubtQuestion || '').slice(0, 500),
+        language: language ? String(language).slice(0, 60) : undefined,
+        userApiKey,
+      });
+
+      return res.json(reply);
+    } catch (err: unknown) {
+      console.error('[JEET Lecture Doubt Error]:', err);
+      const formatted = formatApiError(err);
+      return res.status(formatted.status).json({
+        error: formatted.message || 'Failed to answer lecture doubt',
       });
     }
   });
