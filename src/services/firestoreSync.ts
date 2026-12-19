@@ -751,6 +751,9 @@ export function subscribeCloudSharedQuizzes(
   onQuizzes: (quizzes: QuizFile[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
+  if (isFirestoreQuotaPaused()) {
+    return () => {};
+  }
   const path = 'sharedQuizzes';
   const q = query(
     collection(db, 'sharedQuizzes'),

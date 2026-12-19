@@ -70,11 +70,39 @@ function purgeStaleFirestoreIndexedDbAsync(): void {
   }
 }
 
-// Silence non-fatal Firestore network timeout warnings in offline-first/sandboxed environments
-setLogLevel(isFirestoreQuotaPaused() ? 'silent' : 'error');
+// Suppress Firebase's built-in console handler because @firebase/logger invokes BOTH
+// _userLogHandler (onLog) AND _logHandler (default console output), which previously
+// duplicated every single SDK error. Passing { level: 'error' } to onLog ensures we
+// still receive 100% of error-level SDK logs and emit each genuine error exactly once.
+setLogLevel('silent');
 
 let firestoreNetworkPausedForQuota = false;
 let loggedQuotaPauseNoticeThisSession = false;
+let loggedOfflineNoticeThisSession = false;
+
+function isTransientFirestoreOfflineError(errorOrMessage: unknown): boolean {
+  const code =
+    typeof errorOrMessage === 'object' && errorOrMessage !== null && 'code' in errorOrMessage
+      ? String((errorOrMessage as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  if (code === 'unavailable' || code === 'firestore/unavailable') {
+    return true;
+  }
+  const text = (
+    errorOrMessage instanceof Error
+      ? errorOrMessage.message
+      : typeof errorOrMessage === 'string'
+        ? errorOrMessage
+        : ''
+  ).toLowerCase();
+  return (
+    text.includes('could not reach cloud firestore backend') ||
+    text.includes('[code=unavailable]') ||
+    text.includes('code=unavailable') ||
+    text.includes('the client is offline') ||
+    text.includes('failed to get document because the client is offline')
+  );
+}
 
 // Register Firebase SDK log interceptor BEFORE initializing Firestore so even the very first
 // orphaned IndexedDB mutation-queue replay hitting resource-exhausted immediately trips the
@@ -100,6 +128,16 @@ onLog(
         loggedQuotaPauseNoticeThisSession = true;
         console.warn(
           '[StudyQuiz AI] Firestore daily free-tier write quota reached; cloud sync paused locally until midnight Pacific.'
+        );
+      }
+      return;
+    }
+
+    if (isTransientFirestoreOfflineError(fullText)) {
+      if (!loggedOfflineNoticeThisSession) {
+        loggedOfflineNoticeThisSession = true;
+        console.warn(
+          '[StudyQuiz AI] Cloud Firestore temporarily unreachable; operating from local cache until connection returns.'
         );
       }
       return;
@@ -251,6 +289,10 @@ function initOfflineCapableFirestore(): Firestore {
     return initializeFirestore(
       app,
       {
+        // Force HTTP long-polling because streaming WebChannel (CI=0) frequently aborts
+        // and invalidates the session (404 / code=unavailable) behind proxies, iframes,
+        // and Android WebView networks.
+        experimentalForceLongPolling: true,
         localCache:
           quotaPaused || hadStaleQueue
             ? memoryLocalCache()
@@ -291,7 +333,10 @@ export async function pauseFirestoreNetworkForQuota(): Promise<void> {
 export async function resumeFirestoreNetworkAfterQuota(): Promise<void> {
   clearFirestoreQuotaPause();
   firestoreNetworkPausedForQuota = false;
-  setLogLevel('error');
+  loggedQuotaPauseNoticeThisSession = false;
+  loggedOfflineNoticeThisSession = false;
+  // Keep default SDK logHandler silent so our onLog handler remains the single deduplicated logger
+  setLogLevel('silent');
   try {
     await enableNetwork(db);
   } catch {
@@ -359,6 +404,8 @@ export function handleFirestoreError(
   };
   if (isFirestoreQuotaExceededError(error)) {
     console.warn('Firestore Quota Paused: ', JSON.stringify(errInfo));
+  } else if (isTransientFirestoreOfflineError(error)) {
+    console.warn('Firestore Offline: ', JSON.stringify(errInfo));
   } else {
     console.error('Firestore Error: ', JSON.stringify(errInfo));
   }
@@ -616,9 +663,10 @@ export function formatFirebaseAuthError(error: unknown): {
 async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (isFirestoreQuotaPaused()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeoutPromise = new Promise<never>((_, reject) => {
-      const timer = setTimeout(() => reject(new Error('the client is offline')), 2500);
+      timer = setTimeout(() => reject(new Error('the client is offline')), 4000);
       if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
         (timer as { unref: () => void }).unref();
       }
@@ -633,8 +681,15 @@ async function testConnection(): Promise<void> {
       void pauseFirestoreNetworkForQuota();
       return;
     }
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore currently in offline cache mode.');
+    if (isTransientFirestoreOfflineError(error)) {
+      if (!loggedOfflineNoticeThisSession) {
+        loggedOfflineNoticeThisSession = true;
+        console.warn('Firestore currently in offline cache mode.');
+      }
+    }
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
     }
   }
 }
