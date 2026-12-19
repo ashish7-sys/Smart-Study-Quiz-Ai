@@ -8,8 +8,8 @@ export function extractValidUserGeminiKey(raw: unknown): string | undefined {
   const value = Array.isArray(raw) ? raw[0] : raw || '';
   if (typeof value !== 'string') return undefined;
   const trimmed = value
-    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
-    .trim();
+    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+    .replace(/^[\s\u00A0\u202F]+|[\s\u00A0\u202F]+$/g, '');
   if (!trimmed || /\s/.test(trimmed)) return undefined;
   if (
     /^AQ\.[A-Za-z0-9._-]{35,140}$/.test(trimmed) ||

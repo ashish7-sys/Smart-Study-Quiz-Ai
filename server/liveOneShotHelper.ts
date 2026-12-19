@@ -5,6 +5,7 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
+import { createGeminiClientForRequest } from './aiClientFactory.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 // Clean, verified Gemini Live API fallback order (1M TPM most stable Live model first)
@@ -23,16 +24,7 @@ let cachedLiveOneShotKey = '';
 export function getLiveV1BetaClient(): GoogleGenAI {
   const userKey = getRequestUserGeminiKey();
   if (userKey) {
-    return new GoogleGenAI({
-      apiKey: userKey,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        apiVersion: 'v1beta',
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    return createGeminiClientForRequest(userKey, { apiVersion: 'v1beta' }).ai;
   }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
@@ -40,16 +32,9 @@ export function getLiveV1BetaClient(): GoogleGenAI {
   }
   if (!cachedLiveOneShotClient || cachedLiveOneShotKey !== apiKey) {
     cachedLiveOneShotKey = apiKey;
-    cachedLiveOneShotClient = new GoogleGenAI({
-      apiKey,
+    cachedLiveOneShotClient = createGeminiClientForRequest(undefined, {
       apiVersion: 'v1beta',
-      httpOptions: {
-        apiVersion: 'v1beta',
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    }).ai;
   }
   return cachedLiveOneShotClient;
 }

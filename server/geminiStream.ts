@@ -1,6 +1,8 @@
 import type { GoogleGenAI } from '@google/genai';
 import type { ChapterAiContext } from '../src/types.ts';
 import { buildStructuredMultiTurnContents, getGeminiClient } from './gemini.ts';
+import { maskGeminiKey } from './aiClientFactory.ts';
+import { buildOnDemandAppContext } from './appSelfAwareness.ts';
 import { FAST_CHAT_MODELS, trimChatHistory } from './fastModelRouter.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
@@ -289,9 +291,22 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
           pastChatsMemory: input.pastChatsMemory,
           chapterContext: input.chapterContext,
         });
-  const systemInstruction = hasVisualContext
-    ? `${baseSystemInstruction}\n\n${DEEP_VISION_INSPECTION_DIRECTIVE}`
-    : baseSystemInstruction;
+  const latestUserText =
+    [...input.messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
+  const activeUserKey = getRequestUserGeminiKey();
+  const appSelfAwarenessBlock = buildOnDemandAppContext({
+    userText: latestUserText,
+    isPersonalKey: Boolean(activeUserKey),
+    maskedPersonalKey: maskGeminiKey(activeUserKey),
+  });
+
+  const systemInstruction = [
+    baseSystemInstruction,
+    appSelfAwarenessBlock,
+    hasVisualContext ? DEEP_VISION_INSPECTION_DIRECTIVE : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const baseBackoff = typeof input.baseBackoffMs === 'number' ? input.baseBackoffMs : 0;
   let lastError: unknown = null;

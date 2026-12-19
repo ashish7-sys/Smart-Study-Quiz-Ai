@@ -2,6 +2,8 @@ import type http from 'node:http';
 import { Modality, type LiveServerMessage } from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { getGeminiClient } from './gemini.ts';
+import { maskGeminiKey } from './aiClientFactory.ts';
+import { buildOnDemandAppContext } from './appSelfAwareness.ts';
 import {
   extractValidUserGeminiKey,
   runWithUserGeminiKey,
@@ -273,11 +275,17 @@ export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServ
             },
           });
           if (typeof packet.text === 'string' && packet.text.trim()) {
+            const rawText = packet.text.trim().slice(0, 1000);
+            const appContext = buildOnDemandAppContext({
+              userText: rawText,
+              isPersonalKey: Boolean(socketUserKey),
+              maskedPersonalKey: maskGeminiKey(socketUserKey),
+            });
             session.sendClientContent({
               turns: [
                 {
                   role: 'user',
-                  parts: [{ text: packet.text.trim().slice(0, 1000) }],
+                  parts: [{ text: appContext ? `${appContext}\n\n${rawText}` : rawText }],
                 },
               ],
               turnComplete: true,
@@ -287,11 +295,17 @@ export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServ
         }
 
         if (packet.type === 'text' && typeof packet.text === 'string' && packet.text.trim()) {
+          const rawText = packet.text.trim().slice(0, 2000);
+          const appContext = buildOnDemandAppContext({
+            userText: rawText,
+            isPersonalKey: Boolean(socketUserKey),
+            maskedPersonalKey: maskGeminiKey(socketUserKey),
+          });
           session.sendClientContent({
             turns: [
               {
                 role: 'user',
-                parts: [{ text: packet.text.trim().slice(0, 2000) }],
+                parts: [{ text: appContext ? `${appContext}\n\n${rawText}` : rawText }],
               },
             ],
             turnComplete: true,

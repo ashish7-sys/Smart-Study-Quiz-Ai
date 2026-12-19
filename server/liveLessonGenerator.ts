@@ -1,21 +1,9 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { createGeminiClientForRequest } from './aiClientFactory.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 function getLessonClient(): GoogleGenAI {
-  const userKey = getRequestUserGeminiKey();
-  const apiKey = userKey || (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return createGeminiClientForRequest(getRequestUserGeminiKey(), { apiVersion: 'v1beta' }).ai;
 }
 
 export const FAST_LESSON_MODELS = [

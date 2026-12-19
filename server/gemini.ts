@@ -27,6 +27,8 @@ import {
 import { fetchLegalLiveWebContext } from './webSearch.ts';
 import { FAST_CHAT_MODELS, HEAVY_GENERATION_MODELS, trimChatHistory } from './fastModelRouter.ts';
 import { explainQuestionViaLive } from './liveOneShotHelper.ts';
+import { createGeminiClientForRequest, maskGeminiKey } from './aiClientFactory.ts';
+import { buildOnDemandAppContext } from './appSelfAwareness.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 // ---------------------------------------------------------------------------
@@ -397,22 +399,7 @@ export function getAiRouterStatusSnapshot(): AiPoolRuntimeInfo[] {
 // ---------------------------------------------------------------------------
 
 export function getGeminiClient(): GoogleGenAI {
-  const userKey = getRequestUserGeminiKey();
-  const apiKey = userKey || process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Add your free Gemini API key in Settings > Secrets to enable AI features.'
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return createGeminiClientForRequest(getRequestUserGeminiKey(), { apiVersion: 'v1beta' }).ai;
 }
 
 function isFatalAuthError(err: unknown): boolean {
@@ -987,7 +974,7 @@ async function extractSingleQuestionBatch(
   parts.push({ text: promptText });
 
   const hasImages = Boolean(input.images && input.images.length > 0);
-  const timeoutMs = batchCount >= 12 ? BATCH_GENERATE_TIMEOUT_MS : GENERATE_TIMEOUT_MS;
+  const timeoutMs = batchCount >= 12 ? Math.min(BATCH_GENERATE_TIMEOUT_MS, 24_000) : GENERATE_TIMEOUT_MS;
   const schemaConfig = {
     responseMimeType: 'application/json',
     responseSchema: EXTRACTION_RESPONSE_SCHEMA,
@@ -1001,10 +988,13 @@ async function extractSingleQuestionBatch(
   }> = [
     {
       pool: 'vision_quiz',
-      priorityIds: batchCount >= 15 ? [...HEAVY_GENERATION_MODELS] : undefined,
+      // Use fastest 15-RPM models with thinkingBudget: 0 so parallel 20+20+10 batches finish in 5-8s (before Render's 30s timeout)
+      priorityIds: [...FAST_CHAT_MODELS, ...HEAVY_GENERATION_MODELS],
       execute: async (spec) => {
         const config: Record<string, unknown> = { ...schemaConfig };
-        if (spec.thinkingLevel) {
+        if (/^gemini-/i.test(spec.id) && !/gemini-4/i.test(spec.id)) {
+          config.thinkingConfig = { thinkingBudget: 0 };
+        } else if (spec.thinkingLevel) {
           config.thinkingConfig = { thinkingLevel: spec.thinkingLevel };
         }
         try {
@@ -2659,11 +2649,19 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
       ].join('\n')
     : '';
 
+  const activeUserKey = getRequestUserGeminiKey();
+  const appSelfAwarenessBlock = buildOnDemandAppContext({
+    userText: latestText,
+    isPersonalKey: Boolean(activeUserKey),
+    maskedPersonalKey: maskGeminiKey(activeUserKey),
+  });
+
   const systemInstruction = fastAssistantMode
     ? [
         `You are an independent, free-thinking, fast, ultra-accurate AI device assistant helping ${studentLabel} across any app on their phone.`,
         buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
+        appSelfAwarenessBlock,
         webGroundingDirective,
         deepVisionDirective,
         RICH_FORMATTING_DIRECTIVE,
@@ -2677,6 +2675,7 @@ export async function chatWithStudyAiRouter(input: StudyAiChatInput): Promise<St
         `You are StudyQuiz AI, a smart, accurate, warm AI assistant inside the StudyQuiz AI app helping ${studentLabel}.`,
         buildStudentAcademicContext(input.studentClass, input.userName, input.pastChatsMemory),
         chapterContextDirective,
+        appSelfAwarenessBlock,
         webGroundingDirective,
         deepVisionDirective,
         RICH_FORMATTING_DIRECTIVE,

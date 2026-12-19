@@ -30,23 +30,17 @@ import {
   runWithUserGeminiKey,
 } from './server/requestGeminiContext.ts';
 
+import { createGeminiClientForRequest } from './server/aiClientFactory.ts';
+
 /**
  * Resolves a per-request GoogleGenAI client in memory using the optional
  * `x-user-gemini-key` header, falling back safely to `process.env.GEMINI_API_KEY`.
+ * Automatically sends `x-goog-api-key` cleanly for Google's new `AQ.` keys.
  * NEVER logs or persists the user's API key.
  */
 export function getGeminiClientForRequest(req: Request): GoogleGenAI {
   const userKey = getUserGeminiKeyFromRequest(req);
-  const apiKey = userKey || (process.env.GEMINI_API_KEY || '').trim();
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return createGeminiClientForRequest(userKey, { apiVersion: 'v1beta' }).ai;
 }
 import { generateVoiceSyncedBoardLesson } from './server/liveLessonGenerator.ts';
 import { detectStudentDepthMode } from './server/tutorPedagogyEngine.ts';
@@ -335,16 +329,26 @@ async function startServer() {
   app.disable('x-powered-by');
 
   // Permissive CORS before all routes and body parsers so cross-origin Android APK requests and preflights always succeed
+  const ALLOWED_CORS_HEADERS = [
+    'Content-Type',
+    'Authorization',
+    'x-user-gemini-key',
+    'X-Requested-With',
+    'X-StudyQuiz-Client-Id',
+    'Cache-Control',
+    'Pragma',
+  ].join(',');
   app.use((req, res, next) => {
-    const origin = req.headers.origin || '*';
-    res.setHeader('Access-Control-Allow-Origin', origin);
+    const requestOrigin = req.headers.origin;
+    if (requestOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type,Authorization,X-StudyQuiz-Client-Id,Cache-Control,Pragma,X-Requested-With,x-user-gemini-key'
-    );
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Headers', ALLOWED_CORS_HEADERS);
     res.setHeader('Access-Control-Max-Age', '86400');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');

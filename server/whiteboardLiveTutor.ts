@@ -8,6 +8,7 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
+import { createGeminiClientForRequest } from './aiClientFactory.ts';
 import {
   extractValidUserGeminiKey,
   getRequestUserGeminiKey,
@@ -81,16 +82,7 @@ let cachedLiveApiKey = '';
 function getWhiteboardLiveClient(): GoogleGenAI {
   const userKey = getRequestUserGeminiKey();
   if (userKey) {
-    return new GoogleGenAI({
-      apiKey: userKey,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        apiVersion: 'v1beta',
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    return createGeminiClientForRequest(userKey, { apiVersion: 'v1beta' }).ai;
   }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
@@ -98,16 +90,7 @@ function getWhiteboardLiveClient(): GoogleGenAI {
   }
   if (!cachedLiveClient || cachedLiveApiKey !== apiKey) {
     cachedLiveApiKey = apiKey;
-    cachedLiveClient = new GoogleGenAI({
-      apiKey,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        apiVersion: 'v1beta',
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    cachedLiveClient = createGeminiClientForRequest(undefined, { apiVersion: 'v1beta' }).ai;
   }
   return cachedLiveClient;
 }
@@ -711,15 +694,7 @@ let cachedTextApiKey = '';
 function getWhiteboardTextClient(): GoogleGenAI {
   const userKey = getRequestUserGeminiKey();
   if (userKey) {
-    return new GoogleGenAI({
-      apiKey: userKey,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    return createGeminiClientForRequest(userKey, { apiVersion: 'v1beta' }).ai;
   }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
@@ -727,14 +702,7 @@ function getWhiteboardTextClient(): GoogleGenAI {
   }
   if (!cachedTextClient || cachedTextApiKey !== apiKey) {
     cachedTextApiKey = apiKey;
-    cachedTextClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    cachedTextClient = createGeminiClientForRequest(undefined, { apiVersion: 'v1beta' }).ai;
   }
   return cachedTextClient;
 }

@@ -21,6 +21,7 @@ import {
 import { getActiveApiBaseUrl } from '../services/api';
 import { directJeetDoubt, directJeetLecture } from '../services/directUserGemini';
 import { buildSmartboardHeaders, resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+import { formatCleanMathText } from '../utils/formatCleanMathText';
 import { getPersonalGeminiKey } from '../utils/userApiKeyStore';
 
 export interface JeetLectureScene {
@@ -72,9 +73,37 @@ function toSafeSvgDataUri(rawSvg?: string): string | null {
   if (!rawSvg || typeof rawSvg !== 'string') return null;
   const trimmed = rawSvg.trim();
   if (!/^<svg[\s>]/i.test(trimmed) || !/<\/svg>$/i.test(trimmed)) return null;
-  const normalized = /xmlns\s*=/i.test(trimmed.slice(0, trimmed.indexOf('>') + 1))
-    ? trimmed
-    : trimmed.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  const openTagEnd = trimmed.indexOf('>');
+  if (openTagEnd === -1) return null;
+  let openTag = trimmed.slice(0, openTagEnd + 1);
+  let body = trimmed.slice(openTagEnd + 1);
+  if (!/xmlns\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (!/\bviewBox\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/>$/, ' viewBox="0 0 360 180">');
+  }
+  if (!/\bpreserveAspectRatio\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/>$/, ' preserveAspectRatio="xMidYMid meet">');
+  }
+  if (/\bwidth\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/\bwidth\s*=\s*(?:"[^"]*"|'[^']*')/i, 'width="100%"');
+  } else {
+    openTag = openTag.replace(/>$/, ' width="100%">');
+  }
+  if (/\bheight\s*=/i.test(openTag)) {
+    openTag = openTag.replace(/\bheight\s*=\s*(?:"[^"]*"|'[^']*')/i, 'height="auto"');
+  } else {
+    openTag = openTag.replace(/>$/, ' height="auto">');
+  }
+  body = body.replace(
+    /(<rect\b[^>]*\bfill\s*=\s*)(["'])(?:#fff|#ffffff|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))\2/gi,
+    '$1"#070518"'
+  );
+  if (!/<rect\b[^>]*\bfill\s*=\s*["']#070518["']/i.test(body.slice(0, 220))) {
+    body = `<rect x="0" y="0" width="100%" height="100%" fill="#070518"/>${body}`;
+  }
+  const normalized = openTag + body;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
 }
 
@@ -82,11 +111,12 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function renderHighlightedLine(text: string, terms: string[]): React.ReactNode {
+function renderHighlightedLine(rawText: string, terms: string[]): React.ReactNode {
+  const text = formatCleanMathText(rawText);
   const cleanTerms = Array.from(
     new Set(
       terms
-        .map((t) => String(t || '').trim())
+        .map((t) => formatCleanMathText(String(t || '')))
         .filter((t) => t.length >= 2 && t.length <= 48)
     )
   ).sort((a, b) => b.length - a.length);
@@ -551,7 +581,7 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="truncate font-display text-sm font-extrabold text-white sm:text-base">
-                  {lecture?.topicTitle || topic || 'Live AI Class'}
+                  {formatCleanMathText(lecture?.topicTitle || topic || 'Live AI Class')}
                 </h2>
                 <span className="hidden shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-200 sm:inline">
                   Jeet Mode
@@ -649,7 +679,9 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                       }`}
                     >
                       <span>{idx + 1}</span>
-                      <span className="hidden max-w-[110px] truncate sm:inline">{sc.title}</span>
+                      <span className="hidden max-w-[110px] truncate sm:inline">
+                        {formatCleanMathText(sc.title)}
+                      </span>
                     </button>
                   );
                 })}
@@ -666,7 +698,7 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                       data-testid="jeet-scene-title"
                       className="font-display text-base font-extrabold text-white sm:text-lg"
                     >
-                      {currentScene.title}
+                      {formatCleanMathText(currentScene.title)}
                     </h3>
                   </div>
 
@@ -739,23 +771,23 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                             key={term}
                             className="rounded-md border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200"
                           >
-                            {term}
+                            {formatCleanMathText(term)}
                           </span>
                         ))}
                       </div>
                     )}
                   </div>
 
-                  {/* Safe SVG Simulation rendered inside isolated <img> data URI */}
+                  {/* Safe SVG Simulation rendered inside isolated <img> data URI on dark cosmic #070518 canvas */}
                   {svgDataUri && (
                     <div
                       data-testid="jeet-svg-diagram"
-                      className="flex flex-col items-center justify-center rounded-2xl border border-cyan-400/25 bg-[#060918] p-3"
+                      className="flex w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-cyan-400/20 bg-[#070518] p-3"
                     >
                       <img
                         src={svgDataUri}
-                        alt={`${currentScene.title} visual diagram`}
-                        className="max-h-56 w-full max-w-md object-contain"
+                        alt={`${formatCleanMathText(currentScene.title)} visual diagram`}
+                        className="h-auto max-h-48 w-full max-w-md bg-[#070518] object-contain"
                       />
                       <span className="mt-1.5 text-[10px] font-semibold uppercase tracking-wide text-cyan-300/80">
                         Visual Board Diagram
@@ -770,7 +802,7 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                     <Sparkles className="h-3 w-3" />
                     <span>Teacher Narration</span>
                   </div>
-                  <p>{currentScene.speechText}</p>
+                  <p>{formatCleanMathText(currentScene.speechText)}</p>
                 </div>
 
                 {/* Pinned Barge-in Doubt Notes for Current Scene */}
@@ -781,10 +813,12 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                         key={note.id}
                         className="rounded-xl border border-emerald-400/35 bg-emerald-950/25 p-3 text-xs text-emerald-50"
                       >
-                        <p className="font-bold text-emerald-300">Doubt: {note.question}</p>
-                        <p className="mt-1 text-slate-100">{note.reply}</p>
+                        <p className="font-bold text-emerald-300">
+                          Doubt: {formatCleanMathText(note.question)}
+                        </p>
+                        <p className="mt-1 text-slate-100">{formatCleanMathText(note.reply)}</p>
                         <p className="mt-1.5 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2 py-1 font-semibold text-amber-200">
-                          Board Note: {note.boardNote}
+                          Board Note: {formatCleanMathText(note.boardNote)}
                         </p>
                       </div>
                     ))}
@@ -807,7 +841,7 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                     <span>Quick Concept Check</span>
                   </div>
                   <p className="mt-1.5 text-sm font-bold text-white">
-                    {currentScene.comprehensionCheck.question}
+                    {formatCleanMathText(currentScene.comprehensionCheck.question)}
                   </p>
 
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
@@ -836,7 +870,9 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-black/25 font-mono text-[11px] font-bold">
                             {String.fromCharCode(65 + idx)}
                           </span>
-                          <span className="min-w-0 flex-1 break-words">{option}</span>
+                          <span className="min-w-0 flex-1 break-words">
+                            {formatCleanMathText(option)}
+                          </span>
                         </button>
                       );
                     })}
@@ -852,7 +888,7 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
                               : 'text-amber-300'
                           }`}
                         />
-                        <p>{currentScene.comprehensionCheck.explanation}</p>
+                        <p>{formatCleanMathText(currentScene.comprehensionCheck.explanation)}</p>
                       </div>
                       <button
                         type="button"

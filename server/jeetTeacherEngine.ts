@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { createGeminiClientForRequest } from './aiClientFactory.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 export const TEACHER_MODELS = [
@@ -60,19 +61,7 @@ export function clearLectureCache(): void {
 
 function getClient(userApiKey?: string): GoogleGenAI {
   const resolvedUserKey = (userApiKey || '').trim() || getRequestUserGeminiKey();
-  const key = resolvedUserKey || (process.env.GEMINI_API_KEY || '').trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
-    throw new Error('Missing Gemini API key');
-  }
-  return new GoogleGenAI({
-    apiKey: key,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return createGeminiClientForRequest(resolvedUserKey, { apiVersion: 'v1beta' }).ai;
 }
 
 function stripDangerousSvgContent(rawSvg: string): string {
@@ -114,11 +103,44 @@ export function sanitizeSvg(rawSvg?: string): string | undefined {
     return undefined;
   }
 
-  // Ensure XML namespace exists so isolated <img> data-URI rendering works on every browser/WebView
-  if (!/xmlns\s*=/i.test(cleaned.slice(0, cleaned.indexOf('>') + 1))) {
-    return cleaned.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  // Ensure XML namespace, responsive viewBox scaling, and dark cosmic #070518 background
+  // so isolated <img> data-URI diagrams never crop or show white boxes on any WebView.
+  let normalized = cleaned;
+  const openTagEnd = normalized.indexOf('>');
+  if (openTagEnd !== -1) {
+    let openTag = normalized.slice(0, openTagEnd + 1);
+    let body = normalized.slice(openTagEnd + 1);
+
+    if (!/xmlns\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    if (!/\bviewBox\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/>$/, ' viewBox="0 0 360 180">');
+    }
+    if (!/\bpreserveAspectRatio\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/>$/, ' preserveAspectRatio="xMidYMid meet">');
+    }
+    if (/\bwidth\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/\bwidth\s*=\s*(?:"[^"]*"|'[^']*')/i, 'width="100%"');
+    } else {
+      openTag = openTag.replace(/>$/, ' width="100%">');
+    }
+    if (/\bheight\s*=/i.test(openTag)) {
+      openTag = openTag.replace(/\bheight\s*=\s*(?:"[^"]*"|'[^']*')/i, 'height="auto"');
+    } else {
+      openTag = openTag.replace(/>$/, ' height="auto">');
+    }
+    // Replace bright white canvas fills on background rects with dark cosmic #070518
+    body = body.replace(
+      /(<rect\b[^>]*\bfill\s*=\s*)(["'])(?:#fff|#ffffff|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))\2/gi,
+      '$1"#070518"'
+    );
+    if (!/<rect\b[^>]*\bfill\s*=\s*["']#070518["']/i.test(body.slice(0, 220))) {
+      body = `<rect x="0" y="0" width="100%" height="100%" fill="#070518"/>${body}`;
+    }
+    normalized = openTag + body;
   }
-  return cleaned;
+  return normalized;
 }
 
 function parseJsonResponse<T>(rawText: string): T {

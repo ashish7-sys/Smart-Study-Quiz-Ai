@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { createGeminiClientForRequest } from './aiClientFactory.ts';
 import { getGeminiClient } from './gemini.ts';
 import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 import { markLiveUserActivity } from './subjectsAi.ts';
@@ -10,11 +10,9 @@ function resolveSmartboardClient(userApiKey?: string): WaterfallClientLike {
     getRequestUserGeminiKey() ||
     '';
   if (cleaned) {
-    return new GoogleGenAI({
-      apiKey: cleaned,
+    return createGeminiClientForRequest(cleaned, {
       apiVersion: 'v1beta',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    }) as unknown as WaterfallClientLike;
+    }).ai as unknown as WaterfallClientLike;
   }
   return getGeminiClient() as unknown as WaterfallClientLike;
 }
