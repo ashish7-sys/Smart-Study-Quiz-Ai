@@ -39,8 +39,8 @@ function getNativePreferences(): CapacitorPreferencesLike | null {
  */
 export function sanitizeGeminiKeyInput(rawInput: string): string {
   const cleaned = String(rawInput || '')
-    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
-    .trim();
+    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+    .replace(/^[\s\u00A0\u202F]+|[\s\u00A0\u202F]+$/g, '');
   // Strip wrapping straight/smart quotes if copied from a JSON/env snippet
   if (
     cleaned.length >= 2 &&
@@ -49,7 +49,7 @@ export function sanitizeGeminiKeyInput(rawInput: string): string {
       (cleaned.startsWith('\u201C') && cleaned.endsWith('\u201D')) ||
       (cleaned.startsWith('\u2018') && cleaned.endsWith('\u2019')))
   ) {
-    return cleaned.slice(1, -1).trim();
+    return cleaned.slice(1, -1).replace(/^[\s\u00A0\u202F]+|[\s\u00A0\u202F]+$/g, '');
   }
   return cleaned;
 }

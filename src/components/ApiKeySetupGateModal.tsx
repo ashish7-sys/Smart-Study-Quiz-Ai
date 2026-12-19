@@ -12,6 +12,10 @@ import {
 } from 'lucide-react';
 import { getActiveApiBaseUrl, getCandidateApiBaseUrls } from '../services/api';
 import { verifyGeminiKeyDirectly } from '../services/directUserGemini';
+import {
+  isNativeHinataAssistantAvailable,
+  nativeHinataAssistant,
+} from '../services/nativeHinataAssistant';
 import { resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
 import {
   analyzeGeminiKeyFormat,
@@ -52,6 +56,23 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
   const [verifying, setVerifying] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputKeyRef = useRef('');
+  const isComposingRef = useRef(false);
+
+  const normalizePastedText = (raw: string): string =>
+    sanitizeGeminiKeyInput(raw.replace(/[\r\n]+/g, ''));
+
+  const syncKeyValue = (raw: string, opts?: { preserveDuringComposition?: boolean }) => {
+    const nextValue =
+      opts?.preserveDuringComposition && isComposingRef.current
+        ? raw
+        : normalizePastedText(raw);
+    if (nextValue !== inputKeyRef.current) {
+      inputKeyRef.current = nextValue;
+      setInputKey(nextValue);
+      setApiError(null);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen || allowSkip) return;
@@ -62,39 +83,85 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [allowSkip, isOpen, onClose]);
 
+  // Android WebView / Samsung Keyboard / Gboard clipboard chips insert pinned keys via
+  // InputConnection.commitText without reliably firing React's onChange or paste event.
+  // Poll the live DOM input value while the modal is open so the green tick and Verify
+  // button activate instantaneously after any clipboard paste.
+  useEffect(() => {
+    if (!isOpen) {
+      inputKeyRef.current = '';
+      isComposingRef.current = false;
+      return;
+    }
+    const id = window.setInterval(() => {
+      const domVal = inputRef.current?.value;
+      if (typeof domVal === 'string') {
+        const cleanDom = sanitizeGeminiKeyInput(domVal.replace(/[\r\n]+/g, ''));
+        const cleanState = sanitizeGeminiKeyInput(inputKeyRef.current.replace(/[\r\n]+/g, ''));
+        if (cleanDom !== cleanState) {
+          inputKeyRef.current = isComposingRef.current ? domVal : cleanDom;
+          setInputKey(inputKeyRef.current);
+          setApiError(null);
+        }
+      }
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [isOpen]);
+
   if (!isOpen || typeof document === 'undefined') return null;
 
   const cleanInputKey = sanitizeGeminiKeyInput(inputKey);
   const analysis = analyzeGeminiKeyFormat(cleanInputKey);
 
-  const normalizePastedText = (raw: string): string =>
-    sanitizeGeminiKeyInput(raw.replace(/[\r\n]+/g, ''));
-
   const handlePaste = async () => {
+    setApiError(null);
+
+    // 1. Native Android ClipboardManager bridge (100% reliable on Android APK!)
+    if (isNativeHinataAssistantAvailable()) {
+      const nativeText = await nativeHinataAssistant.readClipboard();
+      if (nativeText) {
+        isComposingRef.current = false;
+        syncKeyValue(nativeText);
+        return;
+      }
+    }
+
+    // 2. Standard browser Clipboard API
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        setInputKey(normalizePastedText(text));
-        setApiError(null);
+        isComposingRef.current = false;
+        syncKeyValue(text);
         return;
       }
     } catch {
       // Android WebView often blocks navigator.clipboard.readText()
     }
+
+    // 3. Fallback: focus input so the mobile keyboard clipboard bar pops right up
     inputRef.current?.focus();
     setApiError('Clipboard button blocked on this device — tap and hold inside the box above to Paste.');
   };
 
   const handleVerifyAndSave = async () => {
-    if (!analysis.isValidFormat || verifying) return;
+    const liveKey = sanitizeGeminiKeyInput(
+      (inputRef.current?.value || inputKey).replace(/[\r\n]+/g, '')
+    );
+    const liveAnalysis = analyzeGeminiKeyFormat(liveKey);
+    if (liveKey !== inputKeyRef.current) {
+      inputKeyRef.current = liveKey;
+      setInputKey(liveKey);
+    }
+    if (!liveAnalysis.isValidFormat || verifying) return;
     setVerifying(true);
     setApiError(null);
-    const keyToVerify = cleanInputKey;
+    const keyToVerify = liveKey;
     try {
       // 1. Direct verification to Google REST (works in BOTH Browser & Android APK even if Render is sleeping or on an older deploy)
       const directResult = await verifyGeminiKeyDirectly(keyToVerify);
       if (directResult.valid) {
         savePersonalGeminiKey(keyToVerify);
+        inputKeyRef.current = '';
         setInputKey('');
         onClose();
         return;
@@ -121,6 +188,7 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
           const data = (await res.json().catch(() => ({}))) as { valid?: boolean; error?: string };
           if (res.ok && data?.valid) {
             savePersonalGeminiKey(keyToVerify);
+            inputKeyRef.current = '';
             setInputKey('');
             onClose();
             return;
@@ -191,22 +259,49 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
               autoCorrect="off"
               spellCheck={false}
               onChange={(e) => {
-                setInputKey(sanitizeGeminiKeyInput(e.target.value));
-                setApiError(null);
+                syncKeyValue(e.target.value, { preserveDuringComposition: true });
+              }}
+              onInput={(e) => {
+                syncKeyValue((e.target as HTMLInputElement).value, {
+                  preserveDuringComposition: true,
+                });
+              }}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false;
+                syncKeyValue((e.target as HTMLInputElement).value);
+              }}
+              onKeyUp={(e) => {
+                syncKeyValue((e.target as HTMLInputElement).value, {
+                  preserveDuringComposition: true,
+                });
               }}
               onPaste={(e) => {
-                const pasted = e.clipboardData?.getData('text');
+                const pasted =
+                  e.clipboardData?.getData('text/plain') ||
+                  e.clipboardData?.getData('text') ||
+                  '';
                 if (pasted) {
                   e.preventDefault();
-                  setInputKey(normalizePastedText(pasted));
-                  setApiError(null);
+                  isComposingRef.current = false;
+                  syncKeyValue(pasted);
+                  return;
                 }
+                // Let native Android WebView paste complete, then sync live DOM value
+                window.requestAnimationFrame(() => {
+                  syncKeyValue(inputRef.current?.value ?? '');
+                });
+                window.setTimeout(() => {
+                  syncKeyValue(inputRef.current?.value ?? '');
+                }, 60);
               }}
               placeholder="Paste your AQ.... or AIza... Gemini API key"
               className="w-full rounded-2xl border border-white/15 bg-[#070518] py-3 pr-20 pl-3.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
             />
             <div className="absolute right-2.5 flex items-center gap-1.5">
-              {inputKey.trim().length > 0 &&
+              {cleanInputKey.length > 0 &&
                 (analysis.isValidFormat ? (
                   <CheckCircle2
                     data-testid="byok-format-valid"
