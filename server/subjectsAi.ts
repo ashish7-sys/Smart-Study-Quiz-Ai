@@ -49,6 +49,7 @@ import {
   getGeminiClient,
   isDisallowedModelId,
 } from './gemini.ts';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 import type { IncomingQuestionDraft } from './store.ts';
 import { subjectsStore } from './subjectsStore.ts';
 import { auditAndCleanChapterMarkdown } from './chapterContentQualityGuard.ts';
@@ -375,11 +376,16 @@ async function runRoleModelText(params: {
       ]
     : rawOrder;
 
+  const useSharedCooldowns = !getRequestUserGeminiKey();
   const now = Date.now();
   const readyIds: string[] = [];
   let earliestCooldownExpiry = Number.POSITIVE_INFINITY;
 
   for (const id of baseOrder) {
+    if (!useSharedCooldowns) {
+      readyIds.push(id);
+      continue;
+    }
     const cd = modelCooldowns.get(id);
     if (!cd || cd.cooldownUntilMs <= now) {
       if (cd) modelCooldowns.delete(id);
@@ -433,7 +439,7 @@ async function runRoleModelText(params: {
 
       const text = (resp.text ?? '').trim();
       if (text.length >= 25) {
-        modelCooldowns.delete(modelId);
+        if (useSharedCooldowns) modelCooldowns.delete(modelId);
         modelSuccessCounts.set(modelId, (modelSuccessCounts.get(modelId) ?? 0) + 1);
         return {
           text,
@@ -446,11 +452,13 @@ async function runRoleModelText(params: {
     } catch (err) {
       if (isFatalAuthError(err)) throw err;
       const classified = classifyModelError(err);
-      modelCooldowns.set(modelId, {
-        cooldownUntilMs: Date.now() + classified.cooldownMs,
-        reason: classified.reason,
-        lastError: classified.message,
-      });
+      if (useSharedCooldowns) {
+        modelCooldowns.set(modelId, {
+          cooldownUntilMs: Date.now() + classified.cooldownMs,
+          reason: classified.reason,
+          lastError: classified.message,
+        });
+      }
       if (classified.reason !== 'rate_limit' && classified.reason !== 'daily_quota' && classified.reason !== 'unsupported') {
         allHitQuota = false;
       }

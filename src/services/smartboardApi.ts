@@ -1,5 +1,7 @@
 import { getActiveApiBaseUrl } from './api';
 import { buildSmartboardHeaders, resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+import { getPersonalGeminiKey } from '../utils/userApiKeyStore';
+import { directSmartboardAnimate, directSmartboardSolve } from './directUserGemini';
 import type {
   WhiteboardInitialImage,
   WhiteboardLineKind,
@@ -60,6 +62,20 @@ export async function fetchSmartboardSolution(
   signal?: AbortSignal,
   options?: FetchSmartboardSolveOptions
 ): Promise<SmartboardSolveResponse> {
+  const userKey = getPersonalGeminiKey();
+  if (userKey) {
+    return directSmartboardSolve(
+      userKey,
+      {
+        question,
+        language,
+        userInstruction: options?.userInstruction,
+        images: options?.images,
+      },
+      signal
+    );
+  }
+
   const apiBase = getSmartboardApiBase(options?.isEmbeddedOverlay);
   const firstImg = options?.images?.[0];
 
@@ -93,6 +109,11 @@ export async function fetchSmartboardAnimation(
   signal?: AbortSignal,
   isEmbeddedOverlay?: boolean
 ): Promise<SmartboardAnimateResponse> {
+  const userKey = getPersonalGeminiKey();
+  if (userKey) {
+    return directSmartboardAnimate(userKey, { question, stepsSummary }, signal);
+  }
+
   const apiBase = getSmartboardApiBase(isEmbeddedOverlay);
 
   const res = await fetch(`${apiBase}/api/smartboard/animate`, {

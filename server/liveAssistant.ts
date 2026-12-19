@@ -2,6 +2,10 @@ import type http from 'node:http';
 import { Modality, type LiveServerMessage } from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { getGeminiClient } from './gemini.ts';
+import {
+  extractValidUserGeminiKey,
+  runWithUserGeminiKey,
+} from './requestGeminiContext.ts';
 
 const LIVE_ASSISTANT_MODEL = 'gemini-3.8-live';
 const MAX_CONCURRENT_LIVE_SESSIONS = 16;
@@ -15,6 +19,7 @@ interface ClientLivePacket {
   userName?: string;
   studentClass?: string;
   voiceName?: string;
+  userApiKey?: string;
 }
 
 const ALLOWED_VOICES = new Set(['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir']);
@@ -72,6 +77,7 @@ export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServ
     > | null = null;
     let closed = false;
     let lastImageSentMs = 0;
+    let socketUserKey: string | undefined;
 
     const closeAll = () => {
       if (closed) return;
@@ -100,7 +106,7 @@ export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServ
       voiceName?: string;
     }) => {
       if (sessionPromise) return sessionPromise;
-      const ai = getGeminiClient();
+      const ai = runWithUserGeminiKey(socketUserKey, () => getGeminiClient());
       const chosenVoice =
         opts?.voiceName && ALLOWED_VOICES.has(opts.voiceName) ? opts.voiceName : 'Zephyr';
 
@@ -216,6 +222,18 @@ export function attachLiveAssistantWebSocket(server: http.Server): WebSocketServ
 
       try {
         if (packet.type === 'config') {
+          if (typeof packet.userApiKey === 'string' && packet.userApiKey.trim()) {
+            const validKey = extractValidUserGeminiKey(packet.userApiKey);
+            if (!validKey) {
+              safeSend(clientWs, {
+                type: 'error',
+                message: 'Your saved personal Gemini API key appears invalid. Please update it in Settings > SECRETS.',
+              });
+              closeAll();
+              return;
+            }
+            socketUserKey = validKey;
+          }
           await ensureSession({
             userName: packet.userName,
             studentClass: packet.studentClass,

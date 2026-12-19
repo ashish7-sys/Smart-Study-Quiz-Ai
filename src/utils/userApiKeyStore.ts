@@ -32,8 +32,30 @@ function getNativePreferences(): CapacitorPreferencesLike | null {
   return null;
 }
 
+/**
+ * Strips invisible Unicode zero-width characters, BOM, and surrounding quotes
+ * that Android clipboards/keyboards (Gboard/Samsung Keyboard) occasionally inject.
+ * Preserves internal spaces so analyzeGeminiKeyFormat can still flag accidental extra text.
+ */
+export function sanitizeGeminiKeyInput(rawInput: string): string {
+  const cleaned = String(rawInput || '')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .trim();
+  // Strip wrapping straight/smart quotes if copied from a JSON/env snippet
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+      (cleaned.startsWith('\u201C') && cleaned.endsWith('\u201D')) ||
+      (cleaned.startsWith('\u2018') && cleaned.endsWith('\u2019')))
+  ) {
+    return cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
 export function analyzeGeminiKeyFormat(rawInput: string): KeyFormatAnalysis {
-  const key = (rawInput || '').trim();
+  const key = sanitizeGeminiKeyInput(rawInput);
   const charCount = key.length;
 
   if (!key) {
@@ -115,7 +137,7 @@ export async function hydratePersonalGeminiKeyFromDevice(): Promise<string> {
 export function getPersonalGeminiKey(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return (window.localStorage.getItem(PERSONAL_GEMINI_KEY_STORAGE) || '').trim();
+    return sanitizeGeminiKeyInput(window.localStorage.getItem(PERSONAL_GEMINI_KEY_STORAGE) || '');
   } catch {
     return '';
   }
@@ -142,7 +164,7 @@ export function getRemainingRevealSeconds(nowMs = Date.now()): number {
 export function savePersonalGeminiKey(apiKey: string): void {
   if (typeof window === 'undefined') return;
   try {
-    const clean = apiKey.trim();
+    const clean = sanitizeGeminiKeyInput(apiKey);
     const now = String(Date.now());
     window.localStorage.setItem(PERSONAL_GEMINI_KEY_STORAGE, clean);
     window.localStorage.setItem(PERSONAL_GEMINI_KEY_SAVED_AT_STORAGE, now);

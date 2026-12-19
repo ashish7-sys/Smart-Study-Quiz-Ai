@@ -1,5 +1,6 @@
 import { Type, type FunctionDeclaration } from '@google/genai';
 import { getGeminiClient } from './gemini.ts';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 import { runLiveOneShotTool } from './liveOneShotHelper.ts';
 import {
   isJeeAdvancedTrack,
@@ -224,10 +225,11 @@ async function callFreeTierModelJson<T>(
   const ai = getGeminiClient();
   const primaryModel = FREE_PASS_MODELS[passIndex] || 'gemini-3.5-flash-lite';
   const allCandidates = Array.from(new Set([primaryModel, ...FREE_TIER_FALLBACK_CHAIN]));
+  const useSharedCooldowns = !getRequestUserGeminiKey();
   const now = Date.now();
-  const activeCandidates = allCandidates.filter(
-    (m) => (pipelineModelCooldownUntil.get(m) ?? 0) <= now
-  );
+  const activeCandidates = useSharedCooldowns
+    ? allCandidates.filter((m) => (pipelineModelCooldownUntil.get(m) ?? 0) <= now)
+    : allCandidates;
   const modelsToTry = activeCandidates.length > 0 ? activeCandidates : allCandidates;
 
   let lastErr: unknown = null;
@@ -247,7 +249,7 @@ async function callFreeTierModelJson<T>(
         });
         const text = (resp.text ?? '').trim();
         if (!text) throw new Error(`${modelName} returned empty JSON.`);
-        pipelineModelCooldownUntil.delete(modelName);
+        if (useSharedCooldowns) pipelineModelCooldownUntil.delete(modelName);
         return { data: safeParseGeminiJson<T>(text), modelUsed: modelName };
       } catch (err) {
         lastErr = err;
@@ -259,12 +261,12 @@ async function callFreeTierModelJson<T>(
           status === 404 || /\b404\b|NOT_FOUND|not supported|deprecated/i.test(msg);
 
         if (isNotFound) {
-          pipelineModelCooldownUntil.set(modelName, Date.now() + 10 * 60_000);
+          if (useSharedCooldowns) pipelineModelCooldownUntil.set(modelName, Date.now() + 10 * 60_000);
           break; // Immediately move to next model in pool
         }
         if (is429) {
           sawRateLimitOrQuota = true;
-          pipelineModelCooldownUntil.set(modelName, Date.now() + 45_000);
+          if (useSharedCooldowns) pipelineModelCooldownUntil.set(modelName, Date.now() + 45_000);
           console.warn(
             `[SubjectsV3] Pass ${passIndex + 1} (${modelName}) hit 429; switching immediately to next model in pool.`
           );

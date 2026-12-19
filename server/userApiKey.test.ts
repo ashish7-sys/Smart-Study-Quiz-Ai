@@ -6,10 +6,13 @@ import {
   getMaskedGeminiKey,
   getRemainingRevealSeconds,
   PERSONAL_GEMINI_KEY_SAVED_AT_STORAGE,
+  sanitizeGeminiKeyInput,
 } from '../src/utils/userApiKeyStore.ts';
 import {
   extractValidUserGeminiKey,
   getRequestUserGeminiKey,
+  getUserKeyCooldownScope,
+  hasInvalidUserGeminiKeyHeader,
   runWithUserGeminiKey,
 } from './requestGeminiContext.ts';
 
@@ -87,4 +90,23 @@ test('getRemainingRevealSeconds enforces strict 60-second reveal window', () => 
       (globalThis as { window?: unknown }).window = origWindow;
     }
   }
+});
+
+test('sanitizeGeminiKeyInput cleans Android zero-width characters and wrapping quotes', () => {
+  const validAq = `AQ.${'Ab8Cd9Ef0Gh1Ij2Kl3Mn4Op5Qr6St7Uv8Wx9Yz0123456789'}`;
+  assert.equal(sanitizeGeminiKeyInput(`\u200B\uFEFF "${validAq}" \u200D`), validAq);
+  assert.equal(analyzeGeminiKeyFormat(`\u200B"${validAq}"\uFEFF`).isValidFormat, true);
+  assert.equal(analyzeGeminiKeyFormat(`'${validAq}'`).isValidFormat, true);
+  assert.equal(extractValidUserGeminiKey(`\u200B${validAq}\uFEFF`), validAq);
+});
+
+test('hasInvalidUserGeminiKeyHeader blocks malformed headers from falling back to owner key', () => {
+  const validAq = `AQ.${'Z'.repeat(42)}`;
+  assert.equal(hasInvalidUserGeminiKeyHeader({ headers: {} } as never), false);
+  assert.equal(hasInvalidUserGeminiKeyHeader({ headers: { 'x-user-gemini-key': '' } } as never), false);
+  assert.equal(hasInvalidUserGeminiKeyHeader({ headers: { 'x-user-gemini-key': validAq } } as never), false);
+  assert.equal(hasInvalidUserGeminiKeyHeader({ headers: { 'x-user-gemini-key': 'bad-key' } } as never), true);
+  assert.equal(getUserKeyCooldownScope(undefined), 'server');
+  const scope = getUserKeyCooldownScope(validAq);
+  assert.ok(scope.startsWith('user:') && !scope.includes(validAq));
 });

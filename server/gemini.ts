@@ -464,6 +464,11 @@ function orderEligibleModels(
     });
   }
 
+  // Users supplying their own personal Gemini key NEVER wait behind the server owner's quota cooldowns
+  if (getRequestUserGeminiKey()) {
+    return enabled;
+  }
+
   const ready = enabled.filter((m) => getCooldownRemainingSec(m.id) === 0);
   if (ready.length > 0) return ready;
 
@@ -498,8 +503,10 @@ async function runAcrossPools<T>(
       attemptedModels.push(spec.id);
       try {
         const result = await step.execute(spec);
-        // Clear stale cooldown on success
-        modelCooldowns.delete(spec.id);
+        // Clear stale cooldown on success (only for server-owner key)
+        if (!getRequestUserGeminiKey()) {
+          modelCooldowns.delete(spec.id);
+        }
         return {
           result,
           modelUsed: spec.id,
@@ -512,8 +519,10 @@ async function runAcrossPools<T>(
         if (isFatalAuthError(err)) {
           throw err;
         }
-        const reason = err instanceof Error ? err.message : String(err);
-        markModelCooldown(spec.id, reason);
+        if (!getRequestUserGeminiKey()) {
+          const reason = err instanceof Error ? err.message : String(err);
+          markModelCooldown(spec.id, reason);
+        }
       }
     }
   }
@@ -601,7 +610,9 @@ async function runHedgedAcrossPools<T>(
         .execute(item.spec)
         .then((result) => {
           inFlight -= 1;
-          modelCooldowns.delete(item.spec.id);
+          if (!getRequestUserGeminiKey()) {
+            modelCooldowns.delete(item.spec.id);
+          }
           if (settled) return;
           settled = true;
           clearHedgeTimer();

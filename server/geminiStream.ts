@@ -2,6 +2,7 @@ import type { GoogleGenAI } from '@google/genai';
 import type { ChapterAiContext } from '../src/types.ts';
 import { buildStructuredMultiTurnContents, getGeminiClient } from './gemini.ts';
 import { FAST_CHAT_MODELS, trimChatHistory } from './fastModelRouter.ts';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 export const FAST_STREAM_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 export const FAST_STREAM_FALLBACK_MODELS = FAST_CHAT_MODELS;
@@ -300,7 +301,7 @@ export async function streamFastStudyChat(input: StreamChatInput): Promise<Strea
 
   // Skip models currently on cooldown (404 / 429 / 503) in 0ms; if all are cooled down, try the full chain cleanly
   const now = Date.now();
-  const useCooldowns = !input.aiClient;
+  const useCooldowns = !input.aiClient && !getRequestUserGeminiKey();
   const activeModels = useCooldowns
     ? rawChain.filter((m) => (streamModelCooldownUntil.get(m) ?? 0) <= now)
     : [...rawChain];

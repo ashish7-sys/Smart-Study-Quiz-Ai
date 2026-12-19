@@ -33,6 +33,7 @@ import {
   wakeBackendHealth,
 } from '../utils/apiBase';
 import { compressImageForAi } from '../utils/imageCompress';
+import { getPersonalGeminiKey } from '../utils/userApiKeyStore';
 import { separateImagePromptInstruction } from '../utils/smartboardInstruction';
 import { VoicePacedBoardQueue, type QueuedBoardActionType } from '../utils/whiteboardActionQueue';
 import { useSmartboardController } from '../hooks/useSmartboardController';
@@ -1764,11 +1765,13 @@ export const WhiteboardTutorModal: React.FC<WhiteboardTutorModalProps> = ({
 
         ws.onopen = () => {
           if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+          const userKey = getPersonalGeminiKey();
           ws.send(
             JSON.stringify({
               type: 'config',
               studentContext: studentContextRef.current,
               voiceName: 'Puck',
+              ...(userKey ? { userApiKey: userKey } : {}),
             })
           );
         };

@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 
 export const TEACHER_MODELS = [
   'gemini-3.5-flash-lite',
@@ -58,7 +59,8 @@ export function clearLectureCache(): void {
 }
 
 function getClient(userApiKey?: string): GoogleGenAI {
-  const key = (userApiKey || '').trim() || (process.env.GEMINI_API_KEY || '').trim();
+  const resolvedUserKey = (userApiKey || '').trim() || getRequestUserGeminiKey();
+  const key = resolvedUserKey || (process.env.GEMINI_API_KEY || '').trim();
   if (!key || key === 'MY_GEMINI_API_KEY') {
     throw new Error('Missing Gemini API key');
   }

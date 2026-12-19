@@ -19,7 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { getActiveApiBaseUrl } from '../services/api';
+import { directJeetDoubt, directJeetLecture } from '../services/directUserGemini';
 import { buildSmartboardHeaders, resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
+import { getPersonalGeminiKey } from '../utils/userApiKeyStore';
 
 export interface JeetLectureScene {
   sceneNumber: number;
@@ -232,27 +234,43 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
     setIsPlaying(false);
 
     try {
-      const apiBase = getTutorApiBase();
-      const res = await fetch(`${apiBase}/api/tutor/interactive-lecture`, {
-        method: 'POST',
-        headers: buildSmartboardHeaders(),
-        body: JSON.stringify({
-          topic: cleanTopic || 'Explain the attached question image',
-          classLevel,
-          language,
-          imageBase64: hasImage ? imageBase64 : undefined,
-          imageMimeType: hasImage ? imageMimeType || 'image/jpeg' : undefined,
-        }),
-        signal: controller.signal,
-      });
+      const userKey = getPersonalGeminiKey();
+      let data: Partial<JeetInteractiveLecturePayload> & { error?: string; detail?: string };
+      if (userKey) {
+        data = (await directJeetLecture(
+          userKey,
+          {
+            topic: cleanTopic || 'Explain the attached question image',
+            classLevel,
+            language,
+            imageBase64: hasImage ? imageBase64 : undefined,
+            imageMimeType: hasImage ? imageMimeType || 'image/jpeg' : undefined,
+          },
+          controller.signal
+        )) as Partial<JeetInteractiveLecturePayload>;
+      } else {
+        const apiBase = getTutorApiBase();
+        const res = await fetch(`${apiBase}/api/tutor/interactive-lecture`, {
+          method: 'POST',
+          headers: buildSmartboardHeaders(),
+          body: JSON.stringify({
+            topic: cleanTopic || 'Explain the attached question image',
+            classLevel,
+            language,
+            imageBase64: hasImage ? imageBase64 : undefined,
+            imageMimeType: hasImage ? imageMimeType || 'image/jpeg' : undefined,
+          }),
+          signal: controller.signal,
+        });
 
-      const data = (await res.json().catch(() => ({}))) as Partial<JeetInteractiveLecturePayload> & {
-        error?: string;
-        detail?: string;
-      };
+        data = (await res.json().catch(() => ({}))) as Partial<JeetInteractiveLecturePayload> & {
+          error?: string;
+          detail?: string;
+        };
 
-      if (!res.ok) {
-        throw new Error(data?.error || data?.detail || `Class could not start (${res.status})`);
+        if (!res.ok) {
+          throw new Error(data?.error || data?.detail || `Class could not start (${res.status})`);
+        }
       }
 
       if (!Array.isArray(data.scenes) || data.scenes.length === 0) {
@@ -445,28 +463,44 @@ export const JeetInteractiveTutorModal: React.FC<JeetInteractiveTutorModalProps>
     setDoubtError(null);
 
     try {
-      const apiBase = getTutorApiBase();
-      const res = await fetch(`${apiBase}/api/tutor/lecture-doubt`, {
-        method: 'POST',
-        headers: buildSmartboardHeaders(),
-        body: JSON.stringify({
-          topicTitle: lecture.topicTitle,
-          currentSceneTitle: currentScene.title,
-          currentBoardSteps: currentScene.boardSteps,
-          doubtQuestion: q,
-          language,
-        }),
-      });
-
-      const data = (await res.json().catch(() => ({}))) as {
+      const userKey = getPersonalGeminiKey();
+      let data: {
         speechReply?: string;
         addedBoardNote?: string;
         highlightTerm?: string;
         error?: string;
       };
+      if (userKey) {
+        data = await directJeetDoubt(userKey, {
+          topicTitle: lecture.topicTitle,
+          currentSceneTitle: currentScene.title,
+          currentBoardSteps: currentScene.boardSteps,
+          doubtQuestion: q,
+          language,
+        });
+      } else {
+        const apiBase = getTutorApiBase();
+        const res = await fetch(`${apiBase}/api/tutor/lecture-doubt`, {
+          method: 'POST',
+          headers: buildSmartboardHeaders(),
+          body: JSON.stringify({
+            topicTitle: lecture.topicTitle,
+            currentSceneTitle: currentScene.title,
+            currentBoardSteps: currentScene.boardSteps,
+            doubtQuestion: q,
+            language,
+          }),
+        });
 
-      if (!res.ok || !data.speechReply) {
-        throw new Error(data.error || 'Could not answer your doubt right now.');
+        data = (await res.json().catch(() => ({}))) as typeof data;
+
+        if (!res.ok || !data.speechReply) {
+          throw new Error(data.error || 'Could not answer your doubt right now.');
+        }
+      }
+
+      if (!data.speechReply) {
+        throw new Error('Could not answer your doubt right now.');
       }
 
       const note: PinnedDoubtNote = {

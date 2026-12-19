@@ -31,7 +31,8 @@ import {
   nativeHinataAssistant,
   type HinataAssistantStatus,
 } from '../services/nativeHinataAssistant';
-import { getPersonalKeyHeaders } from '../utils/userApiKeyStore';
+import { getPersonalGeminiKey, getPersonalKeyHeaders } from '../utils/userApiKeyStore';
+import { directScreenAsk } from '../services/directUserGemini';
 
 export const MAX_POPUP_IMAGES = 10;
 
@@ -480,12 +481,14 @@ export function HinataLiveAssistant({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        const userKey = getPersonalGeminiKey();
         ws.send(
           JSON.stringify({
             type: 'config',
             userName: userName || undefined,
             studentClass: studentClass || undefined,
             voiceName: 'Zephyr',
+            ...(userKey ? { userApiKey: userKey } : {}),
           })
         );
         // Share all staged screen/gallery images into Live API
@@ -694,39 +697,50 @@ export function HinataLiveAssistant({
         let replyText = '';
         let replyModelLabel: string | undefined;
 
-        try {
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
-            body: JSON.stringify({
-              question: cleanQuestion,
-              imageBase64: targetImages[0]?.base64,
-              mimeType: targetImages[0]?.mimeType,
-              images: targetImages.map((img) => ({
-                data: img.base64,
-                mimeType: img.mimeType,
-              })),
-              extractedImageContext: extractedImageContext || undefined,
-              history,
-              userName: userName || undefined,
-              studentClass: studentClass || undefined,
-            }),
+        const savedUserKey = getPersonalGeminiKey();
+        if (savedUserKey) {
+          const directRes = await directScreenAsk(savedUserKey, {
+            question: cleanQuestion,
+            imageBase64: targetImages[0]?.base64,
+            imageMimeType: targetImages[0]?.mimeType,
           });
-          const data = (await res.json().catch(() => ({}))) as {
-            reply?: string;
-            error?: string;
-            modelLabel?: string;
-          };
-          if (res.ok && data.reply) {
-            replyText = data.reply;
-            replyModelLabel = data.modelLabel;
-          } else if (res.status !== 404 && data.error && !/404|not found|cannot post/i.test(data.error)) {
-            throw new Error(data.error);
-          }
-        } catch (primaryErr) {
-          const msg = primaryErr instanceof Error ? primaryErr.message : '';
-          if (msg && !/failed to fetch|networkerror|load failed|404|not found/i.test(msg)) {
-            throw primaryErr;
+          replyText = directRes.reply;
+          replyModelLabel = directRes.modelUsed;
+        } else {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
+              body: JSON.stringify({
+                question: cleanQuestion,
+                imageBase64: targetImages[0]?.base64,
+                mimeType: targetImages[0]?.mimeType,
+                images: targetImages.map((img) => ({
+                  data: img.base64,
+                  mimeType: img.mimeType,
+                })),
+                extractedImageContext: extractedImageContext || undefined,
+                history,
+                userName: userName || undefined,
+                studentClass: studentClass || undefined,
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              reply?: string;
+              error?: string;
+              modelLabel?: string;
+            };
+            if (res.ok && data.reply) {
+              replyText = data.reply;
+              replyModelLabel = data.modelLabel;
+            } else if (res.status !== 404 && data.error && !/404|not found|cannot post/i.test(data.error)) {
+              throw new Error(data.error);
+            }
+          } catch (primaryErr) {
+            const msg = primaryErr instanceof Error ? primaryErr.message : '';
+            if (msg && !/failed to fetch|networkerror|load failed|404|not found/i.test(msg)) {
+              throw primaryErr;
+            }
           }
         }
 

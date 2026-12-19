@@ -5,6 +5,7 @@ import type {
   VideoStudyAnalysisResult,
 } from '../types';
 import { getActiveApiBaseUrl } from './api';
+import { getPersonalKeyHeaders } from '../utils/userApiKeyStore';
 import { isNativeCapacitorApp } from '../firebase';
 import { isNativeAndroidOverlayAvailable, nativeFloatingOverlay } from './nativeFloatingOverlay';
 
@@ -170,7 +171,10 @@ export function dismissTrackedBackgroundJob(jobId: string): void {
   const target = base ? `${base}/api/jobs/${encodeURIComponent(jobId)}` : `/api/jobs/${encodeURIComponent(jobId)}`;
   void fetch(target, {
     method: 'DELETE',
-    headers: { 'X-StudyQuiz-Client-Id': getBackgroundClientKey() },
+    headers: {
+      'X-StudyQuiz-Client-Id': getBackgroundClientKey(),
+      ...getPersonalKeyHeaders(),
+    },
   }).catch(() => {
     // Ignore offline delete failure
   });
@@ -235,6 +239,7 @@ async function fetchJobEndpoint<T>(
         headers: {
           'Content-Type': 'application/json',
           'X-StudyQuiz-Client-Id': getBackgroundClientKey(),
+          ...getPersonalKeyHeaders(),
           ...(init.headers ?? {}),
         },
       });

@@ -1,10 +1,14 @@
 import type { Express, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { getGeminiClient } from './gemini.ts';
+import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
 import { markLiveUserActivity } from './subjectsAi.ts';
 
 function resolveSmartboardClient(userApiKey?: string): WaterfallClientLike {
-  const cleaned = typeof userApiKey === 'string' ? userApiKey.trim() : '';
+  const cleaned =
+    (typeof userApiKey === 'string' ? userApiKey.trim() : '') ||
+    getRequestUserGeminiKey() ||
+    '';
   if (cleaned) {
     return new GoogleGenAI({
       apiKey: cleaned,
@@ -178,7 +182,8 @@ export async function generateWithWaterfall<T = string>(
 
   let lastError: unknown = new Error('All Smartboard models failed');
 
-  const useCooldown = !options.aiClient;
+  const hasUserKey = Boolean(getRequestUserGeminiKey());
+  const useCooldown = !options.aiClient && !hasUserKey;
   const now = Date.now();
   const activeModels = useCooldown
     ? SMARTBOARD_MODEL_WATERFALL.filter((m) => (liveModelCooldownUntil.get(m) ?? 0) <= now)

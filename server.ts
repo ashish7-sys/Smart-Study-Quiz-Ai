@@ -26,6 +26,7 @@ import {
 import {
   extractValidUserGeminiKey,
   getUserGeminiKeyFromRequest,
+  hasInvalidUserGeminiKeyHeader,
   runWithUserGeminiKey,
 } from './server/requestGeminiContext.ts';
 
@@ -288,11 +289,16 @@ function createRateLimiter(options: {
   max: number;
   keyPrefix: string;
   message: string;
+  skipForValidUserKey?: boolean;
 }): express.RequestHandler {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   const MAX_BUCKETS = 5000;
 
   return (req, res, next) => {
+    if (options.skipForValidUserKey && getUserGeminiKeyFromRequest(req)) {
+      next();
+      return;
+    }
     const now = Date.now();
     if (buckets.size > MAX_BUCKETS) {
       for (const [key, entry] of buckets.entries()) {
@@ -353,8 +359,14 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-  // Per-request in-memory BYOK routing (NEVER logs or persists user API keys)
-  app.use((req, _res, next) => {
+  // Per-request in-memory BYOK routing (NEVER logs or persists user API keys; NEVER falls back to owner key on malformed header)
+  app.use((req, res, next) => {
+    if (hasInvalidUserGeminiKeyHeader(req)) {
+      res.status(401).json({
+        error: 'Your saved personal Gemini API key appears invalid. Please update or remove it in Settings > SECRETS.',
+      });
+      return;
+    }
     const userKey = getUserGeminiKeyFromRequest(req);
     runWithUserGeminiKey(userKey, () => next());
   });
@@ -364,6 +376,7 @@ async function startServer() {
     max: 45,
     keyPrefix: 'ai',
     message: 'Too many AI requests right now. Please wait a minute and try again.',
+    skipForValidUserKey: true,
   });
 
   // Live Key Verification Endpoint (NEVER log or persist req.body.apiKey)

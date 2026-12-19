@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
@@ -10,10 +10,12 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { getActiveApiBaseUrl } from '../services/api';
+import { getActiveApiBaseUrl, getCandidateApiBaseUrls } from '../services/api';
+import { verifyGeminiKeyDirectly } from '../services/directUserGemini';
 import { resolveSmartboardBackendHttpUrl } from '../utils/apiBase';
 import {
   analyzeGeminiKeyFormat,
+  sanitizeGeminiKeyInput,
   savePersonalGeminiKey,
   skipByokForCurrentSession,
 } from '../utils/userApiKeyStore';
@@ -28,8 +30,17 @@ interface ApiKeySetupGateModalProps {
 const AI_STUDIO_HOME_URL = 'https://aistudio.google.com';
 const AI_STUDIO_APIKEY_URL = 'https://aistudio.google.com/apikey';
 
-function resolveVerifyBaseUrl(): string {
-  return resolveSmartboardBackendHttpUrl({ activeApiBase: getActiveApiBaseUrl() }).replace(/\/$/, '');
+function resolveVerifyCandidateUrls(): string[] {
+  const candidates = getCandidateApiBaseUrls(getActiveApiBaseUrl());
+  const normalized = candidates
+    .map((c) => {
+      if (!c) {
+        return resolveSmartboardBackendHttpUrl({ activeApiBase: '' }).replace(/\/$/, '');
+      }
+      return c.replace(/\/$/, '');
+    })
+    .filter((u, idx, arr) => arr.indexOf(u) === idx);
+  return normalized.length > 0 ? normalized : [''];
 }
 
 export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
@@ -40,6 +51,7 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
   const [inputKey, setInputKey] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isOpen || allowSkip) return;
@@ -52,44 +64,76 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
 
   if (!isOpen || typeof document === 'undefined') return null;
 
-  const analysis = analyzeGeminiKeyFormat(inputKey);
+  const cleanInputKey = sanitizeGeminiKeyInput(inputKey);
+  const analysis = analyzeGeminiKeyFormat(cleanInputKey);
+
+  const normalizePastedText = (raw: string): string =>
+    sanitizeGeminiKeyInput(raw.replace(/[\r\n]+/g, ''));
 
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        setInputKey(text.trim());
+        setInputKey(normalizePastedText(text));
         setApiError(null);
+        return;
       }
     } catch {
-      setApiError('Clipboard access unavailable. Please paste manually into the input box.');
+      // Android WebView often blocks navigator.clipboard.readText()
     }
+    inputRef.current?.focus();
+    setApiError('Clipboard button blocked on this device — tap and hold inside the box above to Paste.');
   };
 
   const handleVerifyAndSave = async () => {
     if (!analysis.isValidFormat || verifying) return;
     setVerifying(true);
     setApiError(null);
+    const keyToVerify = cleanInputKey;
     try {
-      const base = resolveVerifyBaseUrl();
-      const res = await fetch(`${base}/api/verify-user-key`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: inputKey.trim() }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { valid?: boolean; error?: string };
-      if (!res.ok || !data?.valid) {
+      // 1. Direct verification to Google REST (works in BOTH Browser & Android APK even if Render is sleeping or on an older deploy)
+      const directResult = await verifyGeminiKeyDirectly(keyToVerify);
+      if (directResult.valid) {
+        savePersonalGeminiKey(keyToVerify);
+        setInputKey('');
+        onClose();
+        return;
+      }
+
+      // If Google explicitly responded (e.g. 401/403/400/429), show Google's exact error right away
+      if (!directResult.networkError) {
         setApiError(
-          data?.error ||
+          directResult.error ||
             'API key is not working. Please verify your key in Google AI Studio and try again.'
         );
         return;
       }
-      savePersonalGeminiKey(inputKey.trim());
-      setInputKey('');
-      onClose();
-    } catch {
-      setApiError('API key is not working: Unable to reach verification server.');
+
+      // 2. Fallback: only if direct Google request hit a network/firewall error, try backend candidates
+      let lastBackendError = directResult.error || 'Unable to reach verification server.';
+      for (const base of resolveVerifyCandidateUrls()) {
+        try {
+          const res = await fetch(`${base}/api/verify-user-key`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ apiKey: keyToVerify }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { valid?: boolean; error?: string };
+          if (res.ok && data?.valid) {
+            savePersonalGeminiKey(keyToVerify);
+            setInputKey('');
+            onClose();
+            return;
+          }
+          if (res.status !== 404 && data?.error) {
+            lastBackendError = data.error;
+            break;
+          }
+        } catch {
+          // try next backend candidate
+        }
+      }
+      setApiError(lastBackendError);
     } finally {
       setVerifying(false);
     }
@@ -138,14 +182,25 @@ export const ApiKeySetupGateModal: React.FC<ApiKeySetupGateModalProps> = ({
         <div className="space-y-2">
           <div className="relative flex items-center">
             <input
+              ref={inputRef}
               type="text"
               data-testid="byok-key-input"
               value={inputKey}
               autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
               spellCheck={false}
               onChange={(e) => {
-                setInputKey(e.target.value);
+                setInputKey(sanitizeGeminiKeyInput(e.target.value));
                 setApiError(null);
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text');
+                if (pasted) {
+                  e.preventDefault();
+                  setInputKey(normalizePastedText(pasted));
+                  setApiError(null);
+                }
               }}
               placeholder="Paste your AQ.... or AIza... Gemini API key"
               className="w-full rounded-2xl border border-white/15 bg-[#070518] py-3 pr-20 pl-3.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"

@@ -44,7 +44,8 @@ import {
 } from '../services/liveVisionClient';
 import { compressImageForAi } from '../utils/imageCompress';
 import { getApiBaseUrl } from '../utils/apiBase';
-import { getPersonalKeyHeaders } from '../utils/userApiKeyStore';
+import { getPersonalGeminiKey, getPersonalKeyHeaders } from '../utils/userApiKeyStore';
+import { directSendAiChat } from '../services/directUserGemini';
 import type { CapturedImagePayload } from '../utils/mediaCapture';
 import { RichAiText, stripRichAiMarkup } from './RichAiText';
 const WhiteboardTutorModal = lazy(() =>
@@ -644,44 +645,59 @@ export function AiStudyChatView({
             // JSON mechanism used by Hinata Pop-Up) before ever showing "Could not reach StudyQuiz AI server right now"!
             let fallbackSucceeded = false;
             try {
-              const apiBase = getApiBaseUrl();
-              const chatUrl = `${apiBase}/api/chat`;
-              const fbRes = await fetch(chatUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
-                body: JSON.stringify({
-                  messages: apiMessages,
-                  images: directVisionImages,
-                  extractedImageContext,
-                  chapterContext: chapterContext ?? undefined,
-                  forceQuiz: false,
-                }),
-                signal: streamAbort.signal,
-              });
-              if (fbRes.ok) {
-                const fbData = (await fbRes.json().catch(() => ({}))) as {
-                  reply?: string;
-                  modelUsed?: string;
-                  modelLabel?: string;
-                  chatTitle?: string;
-                };
-                if (fbData?.reply) {
-                  fallbackSucceeded = true;
-                  onSetMessages((prev) =>
-                    prev.map((m) =>
-                      m.id === aiMsgId
-                        ? {
-                            ...m,
-                            text: fbData.reply!.replace(/^\s*\[\[\s*CHAT_TITLE\s*:[^\]]*\]\]\s*/i, ''),
-                            modelUsed: fbData.modelUsed || 'gemini-3.5-flash-lite',
-                            modelLabel: fbData.modelLabel || 'Gemini 3.5 Flash Lite',
-                            ...(fbData.chatTitle ? { chatTitle: fbData.chatTitle } : {}),
-                            isError: false,
-                          }
-                        : m
-                    )
-                  );
+              const userKey = getPersonalGeminiKey();
+              let fbData: {
+                reply?: string;
+                modelUsed?: string;
+                modelLabel?: string;
+                chatTitle?: string;
+              } = {};
+              if (userKey) {
+                fbData = await directSendAiChat(
+                  userKey,
+                  {
+                    messages: apiMessages,
+                    images: directVisionImages,
+                    extractedImageContext,
+                    chapterContext: chapterContext ?? undefined,
+                  },
+                  streamAbort.signal
+                );
+              } else {
+                const apiBase = getApiBaseUrl();
+                const chatUrl = `${apiBase}/api/chat`;
+                const fbRes = await fetch(chatUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...getPersonalKeyHeaders() },
+                  body: JSON.stringify({
+                    messages: apiMessages,
+                    images: directVisionImages,
+                    extractedImageContext,
+                    chapterContext: chapterContext ?? undefined,
+                    forceQuiz: false,
+                  }),
+                  signal: streamAbort.signal,
+                });
+                if (fbRes.ok) {
+                  fbData = (await fbRes.json().catch(() => ({}))) as typeof fbData;
                 }
+              }
+              if (fbData?.reply) {
+                fallbackSucceeded = true;
+                onSetMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === aiMsgId
+                      ? {
+                          ...m,
+                          text: fbData.reply!.replace(/^\s*\[\[\s*CHAT_TITLE\s*:[^\]]*\]\]\s*/i, ''),
+                          modelUsed: fbData.modelUsed || 'gemini-3.5-flash-lite',
+                          modelLabel: fbData.modelLabel || 'Gemini 3.5 Flash Lite',
+                          ...(fbData.chatTitle ? { chatTitle: fbData.chatTitle } : {}),
+                          isError: false,
+                        }
+                      : m
+                  )
+                );
               }
             } catch {
               // fallback failed

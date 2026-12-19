@@ -8,7 +8,11 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
-import { getRequestUserGeminiKey } from './requestGeminiContext.ts';
+import {
+  extractValidUserGeminiKey,
+  getRequestUserGeminiKey,
+  runWithUserGeminiKey,
+} from './requestGeminiContext.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   HighlightAnnotationStyle,
@@ -1402,6 +1406,7 @@ interface ClientWhiteboardPacket {
   isContinuation?: boolean;
   studentContext?: WhiteboardStudentContext;
   voiceName?: string;
+  userApiKey?: string;
 }
 
 function safeSend(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -1825,15 +1830,19 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
         : new Error('All Gemini Live Whiteboard models are currently unavailable.');
     };
 
+    let socketUserKey: string | undefined;
+
     const ensureSession = (opts?: {
       studentContext?: WhiteboardStudentContext;
       voiceName?: string;
     }) => {
       if (sessionPromise) return sessionPromise;
-      sessionPromise = connectWithFallback(opts).catch((err) => {
-        sessionPromise = null;
-        throw err;
-      });
+      sessionPromise = runWithUserGeminiKey(socketUserKey, () => connectWithFallback(opts)).catch(
+        (err) => {
+          sessionPromise = null;
+          throw err;
+        }
+      );
       return sessionPromise;
     };
 
@@ -1851,6 +1860,18 @@ export function attachWhiteboardLiveTutorWebSocket(server: http.Server): WebSock
 
       try {
         if (packet.type === 'config') {
+          if (typeof packet.userApiKey === 'string' && packet.userApiKey.trim()) {
+            const validKey = extractValidUserGeminiKey(packet.userApiKey);
+            if (!validKey) {
+              safeSend(clientWs, {
+                type: 'error',
+                message: 'Your saved personal Gemini API key appears invalid. Please update it in Settings > SECRETS.',
+              });
+              closeAll();
+              return;
+            }
+            socketUserKey = validKey;
+          }
           await ensureSession({
             studentContext: packet.studentContext,
             voiceName: packet.voiceName,

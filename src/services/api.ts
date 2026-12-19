@@ -171,6 +171,8 @@ import {
   normalizeRemoteHttpBase,
   resolveSmartboardBackendHttpUrl,
 } from '../utils/apiBase';
+import { getPersonalGeminiKey } from '../utils/userApiKeyStore';
+import { directSendAiChat, directStreamAiChat } from './directUserGemini';
 
 function getEmbeddedAndroidApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
@@ -1030,6 +1032,26 @@ export const api = {
       avoidQuestions: avoidQuestions && avoidQuestions.length > 0 ? avoidQuestions : undefined,
     };
 
+    const userKey = getPersonalGeminiKey();
+    if (userKey && !likelyQuizPrompt) {
+      const directRes = await directSendAiChat(userKey, {
+        messages: payload.messages,
+        images: payload.images,
+        extractedImageContext: payload.extractedImageContext,
+        chapterContext: payload.chapterContext,
+      });
+      return {
+        mode: 'chat',
+        reply: directRes.reply,
+        chatTitle: directRes.chatTitle,
+        createdQuiz: null,
+        stats: currentProfile,
+        modelUsed: directRes.modelUsed,
+        modelLabel: directRes.modelLabel,
+        poolUsed: 'personal-byok',
+      };
+    }
+
     const { data: res } = await submitAndAwaitBackgroundJob<{
       mode: 'chat' | 'quiz';
       reply: string;
@@ -1083,6 +1105,21 @@ export const api = {
     },
     options?: { signal?: AbortSignal; inactivityTimeoutMs?: number }
   ): Promise<{ fullText: string; modelUsed: string; modelLabel: string; chatTitle?: string }> {
+    const userKey = getPersonalGeminiKey();
+    if (userKey) {
+      return directStreamAiChat(
+        userKey,
+        {
+          messages: payload.messages,
+          images: payload.images,
+          extractedImageContext: payload.extractedImageContext,
+          chapterContext: payload.chapterContext,
+        },
+        callbacks,
+        { signal: options?.signal }
+      );
+    }
+
     const timeoutMs = options?.inactivityTimeoutMs ?? 45_000;
     const controller = new AbortController();
 
